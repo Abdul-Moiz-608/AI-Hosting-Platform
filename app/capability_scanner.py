@@ -1,0 +1,398 @@
+"""Part E.1 - capability scanning.
+
+Runs after Gate 1 approval and *before* anything is written to the server.  The
+requirements are derived from the approved plan only, so a native Python project
+is never asked for Docker and a project with no GPU need is never asked for one.
+
+The scan is strictly read-only: one bounded probe collects facts, and every
+requirement is then evaluated in Python.  A blocking failure stops the run and
+reports exactly what has to be upgraded.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime
+from typing import Any
+
+try:
+    from .config import get_settings
+    from .execution_models import CapabilityCheck, CapabilityReport, CheckOutcome
+    from .execution_transport import Session, quote
+    from .runtime_matrix import ResolvedRuntime, normalize_runtimes
+except ImportError:  # Supports the existing direct `python main.py` entrypoint.
+    from config import get_settings
+    from execution_models import CapabilityCheck, CapabilityReport, CheckOutcome
+    from execution_transport import Session, quote
+    from runtime_matrix import ResolvedRuntime, normalize_runtimes
+
+logger = logging.getLogger(__name__)
+
+# Read-only probe. Every line is `key=value`; a missing tool yields an empty
+# value rather than a non-zero exit, so one absent binary cannot abort the scan.
+_PROBE = r"""
+# The release directory does not exist before the first deployment, so measure
+# free space on the deepest ancestor that does.
+probe_target=__TARGET__
+while [ -n "$probe_target" ] && [ "$probe_target" != "/" ] && [ ! -d "$probe_target" ]; do
+  probe_target=$(dirname "$probe_target")
+done
+[ -d "$probe_target" ] || probe_target=/
+echo "arch=$(uname -m 2>/dev/null)"
+echo "kernel=$(uname -r 2>/dev/null)"
+echo "os=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-}") || uname -s )"
+echo "ram_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+echo "disk_target=$probe_target"
+echo "disk_free_mb=$(df -Pm "$probe_target" 2>/dev/null | awk 'NR==2 {print $4}')"
+echo "release_writable=$( ([ -w "$probe_target" ] && echo yes) || echo no )"
+echo "cpu_cores=$(nproc 2>/dev/null)"
+echo "docker=$(docker --version 2>/dev/null | head -n1)"
+echo "docker_running=$(docker info --format '{{.ServerVersion}}' 2>/dev/null | head -n1)"
+echo "compose=$(docker compose version --short 2>/dev/null || docker-compose --version 2>/dev/null | head -n1)"
+echo "python3=$(python3 --version 2>&1 | head -n1 | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "pip3=$(python3 -m pip --version 2>/dev/null | grep -o '^pip [0-9.]*' | head -n1)"
+echo "node=$(node --version 2>/dev/null | tr -d v)"
+echo "npm=$(npm --version 2>/dev/null)"
+echo "go=$(go version 2>/dev/null | grep -o 'go[0-9.]*' | head -n1 | tr -d 'go')"
+echo "java=$(java -version 2>&1 | head -n1 | grep -o '[0-9][0-9._]*' | head -n1)"
+echo "mvn=$(mvn --version 2>/dev/null | head -n1 | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "gradle=$(gradle --version 2>/dev/null | grep -i '^Gradle' | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "php=$(php --version 2>/dev/null | head -n1 | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "composer=$(composer --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "ruby=$(ruby --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "cargo=$(cargo --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "dotnet=$(dotnet --version 2>/dev/null | head -n1)"
+echo "git=$(git --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -n1)"
+echo "systemd=$( (command -v systemctl >/dev/null 2>&1 && echo present) || echo '')"
+echo "curl=$( (command -v curl >/dev/null 2>&1 && echo present) || echo '')"
+echo "tar=$( (command -v tar >/dev/null 2>&1 && echo present) || echo '')"
+echo "gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"
+echo "pkg=$( (command -v apt-get >/dev/null 2>&1 && echo apt) || (command -v dnf >/dev/null 2>&1 && echo dnf) || (command -v yum >/dev/null 2>&1 && echo yum) || (command -v apk >/dev/null 2>&1 && echo apk) || echo '')"
+# Listening TCP ports: take the local-address column and keep the port only.
+echo "listening=$( (ss -H -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | awk '{print $4}' | sed 's/.*[:.]//' | grep -E '^[0-9]+$' | sort -un | tr '\n' ',' )"
+echo "selinux=$(getenforce 2>/dev/null)"
+"""
+
+# Runtime requirements are derived from app/runtime_matrix.py, so a composite
+# detection such as "java 21, node.js" is checked as two independent runtimes
+# instead of one identifier that matches nothing.
+
+_PACKAGE_MANAGER_PROBE: dict[str, tuple[str, str]] = {
+    "npm": ("npm", "npm"),
+    "yarn": ("npm", "npm (yarn falls back to the npm registry client)"),
+    "pnpm": ("npm", "npm (pnpm falls back to the npm registry client)"),
+    "pip": ("pip3", "pip"),
+    "poetry": ("python3", "Python 3 (poetry is installed by the runtime step)"),
+}
+
+_GPU_HINTS = ("cuda", "gpu", "nvidia", "torch", "tensorflow", "pytorch", "onnxruntime-gpu")
+_SUPPORTED_ARCH = {"x86_64", "amd64", "aarch64", "arm64"}
+
+
+def _parse_probe(text: str) -> dict[str, str]:
+    facts: dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        facts[key.strip()] = value.strip()
+    return facts
+
+
+def _listening_ports(value: str) -> set[int]:
+    return {int(part) for part in re.findall(r"\d+", value or "") if part.isdigit()}
+
+
+def _version_tuple(value: str) -> tuple[int, ...]:
+    parts = re.findall(r"\d+", value or "")
+    return tuple(int(p) for p in parts[:3]) or (0,)
+
+
+def _check(
+    key: str, label: str, required: str, detected: str, ok: bool,
+    remedy: str = "", blocking: bool = True,
+) -> CapabilityCheck:
+    return CapabilityCheck(
+        key=key, label=label, required=required, detected=detected or "not reported",
+        outcome=CheckOutcome.PASS if ok else (CheckOutcome.FAIL if blocking else CheckOutcome.WARN),
+        remedy="" if ok else remedy, blocking=blocking,
+    )
+
+
+def _needs_gpu(detection: dict[str, Any]) -> bool:
+    haystack = " ".join(str(detection.get(field) or "") for field in
+                        ("framework", "language", "runtime", "build_cmd", "start_cmd", "notes")).lower()
+    services = " ".join(str(s) for s in (detection.get("services") or [])).lower()
+    deps = " ".join(str(d) for d in (detection.get("dependencies") or [])).lower()
+    return any(hint in f"{haystack} {services} {deps}" for hint in _GPU_HINTS)
+
+
+def required_ram_mb(strategy: str) -> int:
+    settings = get_settings()
+    base = settings.execution_min_ram_mb
+    # A container build holds layers plus the build context in memory pressure;
+    # a native install does not.
+    return base + settings.execution_docker_extra_ram_mb if "DOCKER" in strategy else base
+
+
+def _runtime_check(runtime: ResolvedRuntime, facts: dict[str, str]) -> CapabilityCheck | None:
+    """Evaluate one runtime the project needs, independently of the others.
+
+    Three outcomes, and only the last one blocks:
+      * present on the server                      -> PASS
+      * absent, but a package set is registered    -> PASS, the runtime step installs it
+      * absent, and no package set is registered   -> FAIL before anything is written
+
+    A version floor is applied only when the detection named one ("java 21"),
+    because a project compiled for 21 cannot run on 17.
+    """
+    spec = runtime.spec
+    if not spec.needs_provisioning:
+        return None  # A static site needs no toolchain on the host.
+
+    # Every probe key must report a value: Node.js is not usable without npm.
+    missing_keys = [key for key in spec.probe_keys if not facts.get(key)]
+    detected = ", ".join(f"{key} {facts[key]}" for key in spec.probe_keys if facts.get(key))
+    key = f"runtime_{spec.probe_keys[0]}" if spec.probe_keys else f"runtime_{spec.id}"
+    required = f"{spec.label} {runtime.version}".strip() if runtime.version else spec.label
+
+    if missing_keys:
+        if spec.packages:
+            # Installable, so this is not a blocker: the runtime step provisions it
+            # and verifies it before the build runs.
+            return _check(
+                key, f"{spec.label} runtime", required,
+                "not installed (provisioned by the runtime step)", True,
+            )
+        return _check(
+            key, f"{spec.label} runtime", required, "not installed", False,
+            f"This project needs {spec.label}, but no {spec.label} installer is registered for this "
+            f"platform and the server does not provide it. {spec.install_hint.capitalize()} on the "
+            "server and retry, or deploy this project with the Docker strategy instead.",
+        )
+
+    if runtime.version:
+        # Use the comparable function to extract the meaningful parts of the
+        # version, then compare against the declared floor.  For Python this is
+        # major.minor (3.11), for Java it is the feature release (21), and for
+        # Node.js it is the major (20).
+        probe_value = facts.get(spec.probe_keys[0], "")
+        have_comparable = _version_tuple(probe_value)
+        # Build the expected comparable from the declared version string.
+        parts = [p for p in runtime.version.split(".") if p.isdigit()]
+        if parts:
+            expected = tuple(int(p) for p in parts[:len(have_comparable)])
+            if have_comparable < expected:
+                return _check(
+                    key, f"{spec.label} runtime", f"{spec.label} >= {runtime.version}",
+                    detected, False,
+                    f"This project targets {spec.label} {runtime.version}, but the server reports "
+                    f"{detected}. Install {spec.label} {runtime.version} or newer, then retry.",
+                )
+    elif runtime.major:
+        have = _version_tuple(facts.get(spec.probe_keys[0], ""))[0]
+        if have and have < runtime.major:
+            return _check(
+                key, f"{spec.label} runtime", f"{spec.label} >= {runtime.major}", detected, False,
+                f"This project targets {spec.label} {runtime.version}, but the server reports "
+                f"{detected}. Install {spec.label} {runtime.major} or newer, then retry.",
+            )
+    return _check(key, f"{spec.label} runtime", required, detected, True)
+
+
+def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[CapabilityCheck]:
+    """Evaluate only the requirements this approved plan actually places."""
+    settings = get_settings()
+    strategy = str(((plan.get("strategy") or {}).get("strategy")) or "NATIVE").upper()
+    detection = plan.get("detection") or {}
+    resources = plan.get("resources") or {}
+    checks: list[CapabilityCheck] = []
+
+    # ── CPU architecture ──────────────────────────────────────────────────
+    arch = (facts.get("arch") or "").lower()
+    checks.append(_check(
+        "cpu_arch", "CPU architecture", "x86_64 or arm64", facts.get("arch", ""),
+        arch in _SUPPORTED_ARCH,
+        "This platform builds for x86_64 and arm64 only. Use a server on one of those architectures.",
+    ))
+    cores = _version_tuple(facts.get("cpu_cores", ""))[0]
+    checks.append(_check(
+        "cpu_cores", "CPU cores", f">= {settings.execution_min_cpu_cores}", facts.get("cpu_cores", ""),
+        cores >= settings.execution_min_cpu_cores,
+        f"Resize the server to at least {settings.execution_min_cpu_cores} vCPU.",
+        blocking=False,
+    ))
+
+    # ── Memory ────────────────────────────────────────────────────────────
+    need_ram = required_ram_mb(strategy)
+    have_ram = _version_tuple(facts.get("ram_mb", ""))[0]
+    checks.append(_check(
+        "ram", "Usable RAM", f">= {need_ram} MB", f"{have_ram} MB" if have_ram else "",
+        have_ram >= need_ram,
+        f"Resize the server to at least {need_ram} MB RAM, or add swap, then retry.",
+    ))
+
+    # ── Disk ──────────────────────────────────────────────────────────────
+    need_disk = settings.execution_min_free_disk_mb
+    have_disk = _version_tuple(facts.get("disk_free_mb", ""))[0]
+    checks.append(_check(
+        "disk", "Free disk space", f">= {need_disk} MB free", f"{have_disk} MB free" if have_disk else "",
+        have_disk >= need_disk,
+        f"Free at least {need_disk} MB on the deployment filesystem "
+        f"({resources.get('deployment_path') or '/opt'}), then retry.",
+    ))
+
+    # ── Release directory permissions ────────────────────────────────────
+    # Measured on the deepest existing ancestor of the release path, because the
+    # release directory itself is only created during execution.
+    target = facts.get("disk_target") or (resources.get("deployment_path") or "/")
+    checks.append(_check(
+        "release_permissions", "Release directory permissions", f"writable at {target}",
+        "writable" if facts.get("release_writable") == "yes" else "not writable",
+        facts.get("release_writable") == "yes",
+        f"The deploying account cannot write to {target}, so the release directory "
+        f"{resources.get('release_directory') or ''} cannot be created. Grant write access, or "
+        "re-bootstrap the server so the deployment account has root.",
+    ))
+
+    # ── Container runtime, only when the plan needs one ───────────────────
+    if "DOCKER" in strategy:
+        docker = facts.get("docker", "")
+        running = facts.get("docker_running", "")
+        checks.append(_check(
+            "docker", "Docker engine", "installed", docker,
+            bool(docker),
+            "Install Docker Engine (for example: curl -fsSL https://get.docker.com | sh), then retry.",
+        ))
+        checks.append(_check(
+            "docker_daemon", "Docker daemon", "running and reachable", running,
+            bool(running),
+            "Start the Docker daemon (systemctl enable --now docker) and confirm this account can reach it.",
+        ))
+        if strategy == "DOCKER_COMPOSE":
+            checks.append(_check(
+                "compose", "Docker Compose", "installed", facts.get("compose", ""),
+                bool(facts.get("compose")),
+                "Install the Docker Compose plugin (docker-compose-plugin), then retry.",
+            ))
+    else:
+        # ── Native runtime + package manager ─────────────────────────────
+        # Every runtime the project needs is checked on its own. A composite
+        # detection used to collapse into a single unmatched identifier, which
+        # passed this gate while the toolchain was absent and only surfaced as
+        # exit 127 once the build ran.
+        runtime_set = normalize_runtimes(detection)
+        for runtime in runtime_set.runtimes:
+            check = _runtime_check(runtime, facts)
+            if check is not None:
+                checks.append(check)
+        for unknown in runtime_set.unsupported:
+            checks.append(_check(
+                f"runtime_unsupported_{re.sub(r'[^a-z0-9]+', '_', unknown)}",
+                f"Runtime '{unknown}'", "a supported runtime", unknown, False,
+                f"This platform has no installer and no verification for '{unknown}', so it cannot be "
+                "deployed natively. Add a Dockerfile and deploy with the Docker strategy, or correct the "
+                "detected runtime.",
+            ))
+        if not runtime_set.runtimes and not runtime_set.unsupported:
+            checks.append(_check(
+                "runtime", "Application runtime",
+                str(detection.get("runtime") or "unknown"), facts.get("pkg", ""),
+                bool(facts.get("pkg")),
+                "No package manager was found, so the runtime step cannot install the detected runtime. "
+                "Use a server image with apt, dnf, yum, or apk.",
+            ))
+        manager = str(detection.get("package_manager") or "").strip().lower()
+        pkg_probe = _PACKAGE_MANAGER_PROBE.get(manager)
+        if pkg_probe:
+            probe_key, display = pkg_probe
+            checks.append(_check(
+                f"pkgmgr_{probe_key}", f"{display} available", "installed", facts.get(probe_key, ""),
+                bool(facts.get(probe_key)),
+                f"Install {display} so the dependency step can install from the committed lockfile.",
+            ))
+        checks.append(_check(
+            "systemd", "Service manager", "systemd present", facts.get("systemd", ""),
+            facts.get("systemd") == "present",
+            "The native strategy installs a systemd unit. Use a systemd-based image, or choose the "
+            "Docker strategy instead.",
+        ))
+
+    # ── Ports the plan publishes ──────────────────────────────────────────
+    listening = _listening_ports(facts.get("listening", ""))
+    host_port = resources.get("host_port")
+    if isinstance(host_port, int):
+        occupied = host_port in listening
+        checks.append(_check(
+            "port_app", f"Published port {host_port}", "free", "in use" if occupied else "free",
+            not occupied,
+            f"Port {host_port} is already bound on this server. Stop the process using it, or re-plan "
+            "so a different port is assigned.",
+        ))
+    # The proxy step wants 80/443, but an existing proxy legitimately holds them.
+    for port in (80, 443):
+        checks.append(_check(
+            f"port_{port}", f"Reverse proxy port {port}", "free or proxy-owned",
+            "in use" if port in listening else "free", True,
+            "", blocking=False,
+        ))
+
+    # ── GPU, only when the project asks for one ───────────────────────────
+    if _needs_gpu(detection):
+        gpu = facts.get("gpu", "")
+        checks.append(_check(
+            "gpu", "GPU", "NVIDIA GPU visible to the host", gpu,
+            bool(gpu),
+            "This project's stack requires CUDA/GPU acceleration. Use a GPU server with the NVIDIA "
+            "driver installed (nvidia-smi must succeed), then retry.",
+        ))
+
+    # ── Plan-specific supporting tools ────────────────────────────────────
+    checks.append(_check(
+        "tar", "Archive tool", "tar present", facts.get("tar", ""),
+        facts.get("tar") == "present",
+        "Install tar so the release can be unpacked on the server.",
+    ))
+    checks.append(_check(
+        "curl", "HTTP client", "curl present", facts.get("curl", ""),
+        facts.get("curl") == "present",
+        "Install curl so the health verification step can probe the application.",
+        blocking=False,
+    ))
+    for name in detection.get("env_vars_required") or []:
+        checks.append(_check(
+            f"env_{name}", f"Environment variable {name}", "set before start", "provided at release time",
+            True, "", blocking=False,
+        ))
+    return checks
+
+
+def scan(session: Session, plan: dict[str, Any], server_id: str) -> CapabilityReport:
+    """Probe the server read-only and evaluate the approved plan's requirements."""
+    resources = plan.get("resources") or {}
+    target = str(resources.get("deployment_path") or "/")
+    script = _PROBE.replace("__TARGET__", quote(target))
+    strategy = str(((plan.get("strategy") or {}).get("strategy")) or "NATIVE").upper()
+
+    result = session.run(script, timeout=get_settings().execution_capability_timeout_seconds)
+    facts = _parse_probe(result.stdout)
+    if not facts:
+        return CapabilityReport(
+            server_id=server_id, strategy=strategy, outcome=CheckOutcome.FAIL,
+            required_upgrades=[
+                "The server did not answer the read-only capability probe. Confirm it is running and "
+                "reachable over SSH, then retry."
+            ],
+            scanned_at=datetime.utcnow(),
+        )
+
+    checks = build_checks(plan, facts)
+    blocking_failures = [c for c in checks if c.outcome is CheckOutcome.FAIL]
+    outcome = CheckOutcome.FAIL if blocking_failures else (
+        CheckOutcome.WARN if any(c.outcome is CheckOutcome.WARN for c in checks) else CheckOutcome.PASS
+    )
+    return CapabilityReport(
+        server_id=server_id, strategy=strategy, outcome=outcome, checks=checks,
+        required_upgrades=[f"{c.label}: {c.remedy}" for c in blocking_failures],
+        probe_source="ssh", scanned_at=datetime.utcnow(),
+    )

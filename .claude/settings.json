@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -s -m 15 -w \"\\\\nstatus=%{http_code}\\\\n\" http://localhost:8000/api/servers)",
+      "Bash(rm -f \"C:/Users/abdul/.claude/projects/c--Users-abdul-AI-Hosting-Platform/memory/hostwise-docker-migration-pending-reboot.md\")",
+      "Bash(grep -v \":0$\")",
+      "Bash(grep -n \"^button\\\\|button,\\\\|, button\\\\|button {\" styles.css)",
+      "Bash(python -c ' *)"
+    ]
+  }
+}

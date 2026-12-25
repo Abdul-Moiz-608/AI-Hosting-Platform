@@ -1,0 +1,105 @@
+# Sevus platform stack. This runs Sevus itself.
+#
+# It does NOT change how Sevus deploys customer applications. Customers still
+# choose Docker or Native in the dashboard; that selection is owned by
+# app/deployment_strategy.py and is untouched by this file.
+
+name: sevus
+
+services:
+  redis:
+    image: redis:7-alpine
+    # Preserves the existing Redis/BullMQ-style queue rather than replacing it
+    # with an in-memory queue. appendonly keeps queued jobs across restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Secrets stay in .env and are injected as environment variables. .env is in
+    # .dockerignore, so it is never baked into an image layer.
+    env_file:
+      - .env
+    environment:
+      # The only value overridden for Docker: 127.0.0.1 in .env refers to the
+      # container itself, so the queue must address the compose service name.
+      # Compose gives `environment` precedence over `env_file`.
+      REDIS_URL: redis://redis:6379/0
+      # Inside Compose, localhost is the API container itself. Use the Doctor
+      # service name so callbacks and control requests stay on the Docker network.
+      DOCTOR_URL: http://doctor:8010
+      DOCTOR_CALLBACK_BASE_URL: http://api:8000
+    ports:
+      - "${API_PORT:-8000}:${API_PORT:-8000}"
+    volumes:
+      # The live SQLite database, bind-mounted from the host so the existing
+      # ./data/onboarding.db is used in place and no data is migrated or copied.
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # Runs the consumer that app/deployment_queue.py already implements.
+    command: ["python", "docker/worker.py"]
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DOCTOR_URL: http://doctor:8010
+      DOCTOR_CALLBACK_BASE_URL: http://api:8000
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # The worker has no socket to probe; confirm the consumer process is alive.
+      test: ["CMD-SHELL", "pgrep -f docker/worker.py > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  doctor:
+    build:
+      context: ./ai-deployment-doctor
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      DOCTOR_HOST: 0.0.0.0
+      DOCTOR_PORT: 8010
+      PYTHON_API_BASE_URL: http://api:8000
+    expose:
+      - "8010"
+    ports:
+      - "127.0.0.1:8010:8010"
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8010/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  redis-data:

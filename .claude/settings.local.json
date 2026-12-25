@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(docker --version)",
+      "Bash(docker compose *)",
+      "Bash(docker info *)",
+      "Bash(awk -F/ '{print $1\"/\"$2}')",
+      "Read(//c/Program Files/**)",
+      "Read(//c/Users/abdul/AppData/Local/**)",
+      "Bash(winget --version)",
+      "Bash(wsl --status)",
+      "Bash(powershell.exe -NoProfile -Command '$id=[Security.Principal.WindowsIdentity]::GetCurrent\\(\\); $p=New-Object Security.Principal.WindowsPrincipal\\($id\\); Write-Output \\('\\\\''User: '\\\\''+$id.Name\\); Write-Output \\('\\\\''IsAdmin: '\\\\''+$p.IsInRole\\([Security.Principal.WindowsBuiltInRole]::Administrator\\)\\)')",
+      "Bash(powershell.exe -NoProfile -Command \"systeminfo | Select-String -Pattern 'Hyper-V','Virtualization','OS Name','System Type'\")",
+      "Bash(sha256sum app/static/index.html app/static/app.js app/static/styles.css app/deployment_strategy.py app/deployment_models.py app/deployment_planner.py app/deployment_artifacts.py app/main.py app/services.py app/deployment_queue.py app/config.py app/database.py)",
+      "Read(//tmp/**)",
+      "Bash(cd \"c:/Users/abdul/AI Hosting Platform\" && rm -rf .venv_broken app/.venv app/__pycache__ pinggy-diagnostic.err pinggy-diagnostic.out server-error.log server-output.log && echo \"deleted.\" && echo \"=== remaining LAPTOP GODAM references in project ===\" && grep -rl \"LAPTOP GODAM\" . 2>/dev/null | head -20; echo \"\\(none above = clean\\)\")"
+    ],
+    "additionalDirectories": [
+      "c:\\Users\\abdul\\AI Hosting Platform\\.venv_broken"
+    ]
+  }
+}

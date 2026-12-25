@@ -1,0 +1,1198 @@
+"""Part E.4 - the step runner.
+
+Executes the steps the approved ``DeploymentPlan`` already declared, in the order
+it declared them.  Every command comes from the fixed library in this module,
+keyed by the plan's own step ID: nothing is generated, inferred, or composed from
+model output, and every interpolated value is shell quoted.
+
+Guarantees preserved from the plan:
+  * commands are written to be idempotent, so a retry is safe;
+  * only steps marked retryable are retried, and only on a transient failure;
+  * long steps run detached so a dropped SSH session does not kill the work;
+  * a step with no safe implementation is SKIPPED with a reason, never faked.
+
+Timeout policy, which the plan no longer fixes:
+  * an install step has **no deployment-level deadline** by default.  A slow mirror
+    is not a deployment failure.  It is still supervised - silence past the stall
+    budget resumes it, and the process group is killed rather than orphaned.
+  * every other step keeps the timeout its plan step declared.
+
+Every step returns the same result contract: the exact command, its real exit
+code, duration, output summary, the runtime versions it ran against, and - on
+failure - one sentence naming what to change.
+"""
+from __future__ import annotations
+
+import logging
+import posixpath
+from typing import Any, Callable
+
+try:
+    from .config import get_settings
+    from .execution_models import (
+        CheckOutcome, ExecutionReport, StepOutcome, StepResult,
+    )
+    from .execution_transport import (
+        CommandResult, CommandTimeout, Session, quote, truncate_output,
+    )
+    from .install_progress import InstallProgressReporter, total_marker
+    from .runtime_matrix import (
+        RuntimeSet, artifact_discovery_snippet, launcher_script, normalize_runtimes,
+    )
+    from .runtime_provisioning import (
+        SHELL_HELPERS, package_manager_install, parse_reported_versions, provision_command,
+        python_interpreter, runtime_env_prelude,
+    )
+except ImportError:  # Supports the existing direct `python main.py` entrypoint.
+    from config import get_settings
+    from execution_models import (
+        CheckOutcome, ExecutionReport, StepOutcome, StepResult,
+    )
+    from execution_transport import (
+        CommandResult, CommandTimeout, Session, quote, truncate_output,
+    )
+    from install_progress import InstallProgressReporter, total_marker
+    from runtime_matrix import (
+        RuntimeSet, artifact_discovery_snippet, launcher_script, normalize_runtimes,
+    )
+    from runtime_provisioning import (
+        SHELL_HELPERS, package_manager_install, parse_reported_versions, provision_command,
+        python_interpreter, runtime_env_prelude,
+    )
+
+logger = logging.getLogger(__name__)
+
+
+class StepContext:
+    """Everything a command builder may read. It is never mutated by a builder."""
+
+    def __init__(self, plan: dict[str, Any], transfer: dict[str, Any] | None = None):
+        self.plan = plan
+        self.resources: dict[str, Any] = plan.get("resources") or {}
+        self.detection: dict[str, Any] = plan.get("detection") or {}
+        self.strategy = str(((plan.get("strategy") or {}).get("strategy")) or "NATIVE").upper()
+        self.transfer = transfer or {}
+        # A detection may name several runtimes in one string ("java 21, node.js").
+        # Resolved once here so every builder below provisions, installs and
+        # verifies exactly the same independent runtimes.
+        self.runtimes: RuntimeSet = normalize_runtimes(self.detection)
+
+    # Convenience accessors, all validated so a malformed plan cannot inject.
+    @property
+    def release(self) -> str:
+        return str(self.resources.get("release_directory") or "").rstrip("/")
+
+    @property
+    def deployment_path(self) -> str:
+        return str(self.resources.get("deployment_path") or "").rstrip("/")
+
+    @property
+    def current(self) -> str:
+        return str(self.resources.get("current_symlink") or "").rstrip("/")
+
+    @property
+    def env_file(self) -> str:
+        return str(self.resources.get("env_file_path") or "")
+
+    @property
+    def host_port(self) -> int:
+        value = self.resources.get("host_port")
+        return int(value) if isinstance(value, int) and 1 <= value <= 65535 else 0
+
+    @property
+    def app_port(self) -> int:
+        value = self.resources.get("app_port")
+        return int(value) if isinstance(value, int) and 1 <= value <= 65535 else 0
+
+    @property
+    def image(self) -> str:
+        return str(self.resources.get("image_name") or "")
+
+    @property
+    def container(self) -> str:
+        return str(self.resources.get("container_name") or "")
+
+    @property
+    def service(self) -> str:
+        return str(self.resources.get("service_name") or "")
+
+    @property
+    def slug(self) -> str:
+        return str(self.resources.get("app_slug") or "application")
+
+    @property
+    def health_path(self) -> str:
+        path = str(self.resources.get("health_check_path") or "/")
+        return path if path.startswith("/") else f"/{path}"
+
+
+class Skip(Exception):
+    """Raised by a builder when a step is already satisfied or not applicable."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+# ── Command library ────────────────────────────────────────────────────────
+# One entry per plan step ID. A builder returns the exact command to run, or
+# raises Skip with the reason it is not needed on this host.
+
+def _check_server(ctx: StepContext) -> str:
+    return (
+        f"test -d {quote(posixpath.dirname(ctx.deployment_path) or '/')} && "
+        f"echo 'deployment root writable: '$(test -w {quote(posixpath.dirname(ctx.deployment_path) or '/')} "
+        f"&& echo yes || echo no) && uname -a"
+    )
+
+
+def _create_release(ctx: StepContext) -> str:
+    shared = posixpath.dirname(ctx.env_file) or f"{ctx.deployment_path}/shared"
+    return (
+        f"mkdir -p {quote(ctx.release)} {quote(shared)} && "
+        f"touch {quote(ctx.env_file)} && chmod 600 {quote(ctx.env_file)} && "
+        f"echo 'release directory ready'"
+    )
+
+
+def _sync_source(ctx: StepContext) -> str:
+    # The transfer stage already placed the complete approved release here. This
+    # step verifies that rather than moving the same bytes twice.
+    raise Skip(
+        f"The full project transfer already delivered "
+        f"{ctx.transfer.get('total_files', 0)} files of commit "
+        f"{str(ctx.transfer.get('commit_sha') or '')[:12]} into the release directory."
+    )
+
+
+def _generate_artifacts(ctx: StepContext) -> str:
+    raise Skip(
+        f"{ctx.transfer.get('artifact_files', 0)} generated deployment artifact(s) were written during the "
+        "project transfer."
+    )
+
+
+def _validate_artifacts(ctx: StepContext) -> str:
+    raise Skip("The project validation stage already validated the release on this server.")
+
+
+def _provision_resources(ctx: StepContext) -> str:
+    parts = [f"mkdir -p {quote(ctx.deployment_path)}/data"]
+    if "DOCKER" in ctx.strategy:
+        for network in ctx.resources.get("networks") or []:
+            name = str(network)
+            if name and all(ch.isalnum() or ch in "-_" for ch in name):
+                parts.append(f"docker network inspect {quote(name)} >/dev/null 2>&1 || docker network create {quote(name)}")
+        for volume in ctx.resources.get("volumes") or []:
+            name = str((volume or {}).get("name") or "")
+            if name and all(ch.isalnum() or ch in "-_" for ch in name):
+                parts.append(f"docker volume inspect {quote(name)} >/dev/null 2>&1 || docker volume create {quote(name)}")
+    elif ctx.service and all(ch.isalnum() or ch in "-_" for ch in ctx.service):
+        # The generated native unit runs as this per-application identity.  It
+        # must exist before systemd sees the unit; otherwise systemd reports
+        # status=217/USER and the application never reaches ExecStart.
+        service = quote(ctx.service)
+        release = quote(ctx.release)
+        data = quote(f"{ctx.deployment_path}/data")
+        parts.extend([
+            f"getent group {service} >/dev/null 2>&1 || groupadd --system {service}",
+            f"id -u {service} >/dev/null 2>&1 || useradd --system --no-create-home --home-dir {release} --gid {service} --shell /usr/sbin/nologin {service}",
+            f"chown -R {service}:{service} {release} {data}",
+        ])
+        if ctx.env_file:
+            parts.append(f"chown {service}:{service} {quote(ctx.env_file)}")
+    if ctx.host_port:
+        parts.append(
+            f"if (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE '[:.]{ctx.host_port}\\b'; then "
+            f"echo 'port {ctx.host_port} is already bound' >&2; exit 1; fi"
+        )
+    parts.append("echo 'resources provisioned'")
+    return " && ".join(parts)
+
+
+def _build_image(ctx: StepContext) -> str:
+    if not ctx.image:
+        raise Skip("The plan assigned no image name.")
+    return f"cd {quote(ctx.release)} && docker build -t {quote(ctx.image)} ."
+
+
+def _compose_prefix(ctx: StepContext) -> str:
+    """``docker compose`` with the release's compose file and runtime env file.
+
+    ``--env-file`` points Compose's ``${VAR}`` interpolation at the generated
+    runtime environment file, which lives outside the release and is never part of
+    it. Without this, every ``${VAR}`` in a committed compose file would resolve to
+    empty and the project would start misconfigured.
+    """
+    compose = str(ctx.transfer.get("compose_file") or "docker-compose.yml")
+    env = f"--env-file {quote(ctx.env_file)} " if ctx.env_file else ""
+    return f"docker compose {env}-f {quote(compose)}"
+
+
+def _pull_images(ctx: StepContext) -> str:
+    return f"cd {quote(ctx.release)} && {_compose_prefix(ctx)} pull --ignore-pull-failures"
+
+
+def _build_compose(ctx: StepContext) -> str:
+    return f"cd {quote(ctx.release)} && {_compose_prefix(ctx)} build"
+
+
+def _start_container(ctx: StepContext) -> str:
+    if not ctx.image or not ctx.container:
+        raise Skip("The plan assigned no image or container name.")
+    env = f"--env-file {quote(ctx.env_file)} " if ctx.env_file else ""
+    networks = [str(n) for n in (ctx.resources.get("networks") or []) if str(n).replace("-", "").replace("_", "").isalnum()]
+    network = f"--network {quote(networks[-1])} " if networks else ""
+    ports = f"-p 127.0.0.1:{ctx.host_port}:{ctx.app_port} " if ctx.host_port and ctx.app_port else ""
+    return (
+        # Remove any container from a previous release first: that is what makes
+        # this step safe to retry.
+        f"docker rm -f {quote(ctx.container)} >/dev/null 2>&1 || true; "
+        f"docker run -d --name {quote(ctx.container)} --restart unless-stopped "
+        f"{ports}{network}{env}{quote(ctx.image)}"
+    )
+
+
+def _start_compose(ctx: StepContext) -> str:
+    return (
+        f"cd {quote(ctx.release)} && {_compose_prefix(ctx)} "
+        f"-p {quote(ctx.slug)} up -d --remove-orphans"
+    )
+
+
+def _install_packages(packages: dict[str, str]) -> str:
+    """Install one runtime's package set with whichever manager the host has.
+
+    Delegates to :mod:`app.runtime_provisioning`, which is the single owner of
+    every package-installation command the platform issues.
+    """
+    return package_manager_install(packages)
+
+
+def _install_runtime(ctx: StepContext) -> str:
+    """Provision and then verify every runtime this project needs, independently.
+
+    A composite detection used to match no package set at all, so this step
+    skipped, the dependency step skipped, and the build then failed with exit 127
+    on a toolchain that was never installed. Each runtime is now installed on its
+    own and, crucially, *verified* afterwards: the step fails here rather than
+    letting the build discover the missing toolchain.
+
+    Provisioning is version-aware. When the repository declared a version in one
+    of its own files, that version is the floor: a server that already satisfies
+    it installs nothing, a server that does not is brought up to it, and a server
+    that cannot be brought up to it fails here with what to do about it. The
+    exact version of every runtime is reported on a marker line and recorded in
+    the deployment events.
+    """
+    runtimes = ctx.runtimes
+    if runtimes.unsupported and not runtimes.runtimes:
+        # Defence in depth: the capability gate already blocks this before
+        # anything is written to the server.
+        unknown = ", ".join(runtimes.unsupported)
+        return (
+            f"echo 'No runtime installer or verification exists for {unknown}. The deployment was "
+            f"stopped before the build rather than building against a missing toolchain.' >&2; exit 1"
+        )
+
+    command = provision_command(runtimes)
+    if not command:
+        raise Skip(
+            f"{runtimes.describe()} needs no runtime toolchain on the server, so nothing was installed."
+        )
+    return command
+
+
+# Dependency installers, one per ecosystem. Each is run inside its own module
+# directory, so a repository that keeps its backend in backend/ and its frontend
+# in frontend/ has both installed correctly.
+
+def _java_dependencies() -> str:
+    """Resolve Maven or Gradle dependencies, preferring the committed wrapper."""
+    return (
+        "if [ -f \"$d/pom.xml\" ]; then found=1; ( cd \"$d\" && "
+        "if [ -x ./mvnw ]; then ./mvnw -q -B -DskipTests dependency:go-offline; "
+        "elif command -v mvn >/dev/null 2>&1; then mvn -q -B -DskipTests dependency:go-offline; "
+        "else echo 'a Maven project was found but neither ./mvnw nor mvn is available' >&2; exit 1; fi ) "
+        "|| exit 1; "
+        "elif [ -f \"$d/build.gradle\" ] || [ -f \"$d/build.gradle.kts\" ]; then found=1; ( cd \"$d\" && "
+        "if [ -x ./gradlew ]; then ./gradlew --quiet dependencies; "
+        "elif command -v gradle >/dev/null 2>&1; then gradle --quiet dependencies; "
+        "else echo 'a Gradle project was found but neither ./gradlew nor gradle is available' >&2; exit 1; fi ) "
+        "|| exit 1; fi"
+    )
+
+
+def _node_install(include_dev: bool) -> str:
+    """Install from whichever lockfile the repository actually committed.
+
+    The lockfile decides the package manager - ``package-lock.json`` means npm,
+    ``pnpm-lock.yaml`` means pnpm, ``yarn.lock`` means yarn - and the lockfile is
+    respected rather than regenerated. Corepack is preferred for pnpm and yarn
+    because it installs the version the project pinned in ``packageManager``
+    instead of whatever global happens to be newest.
+    """
+    if include_dev:
+        # A build-only frontend needs its devDependencies: vite, tsc and the like
+        # live there, and the build cannot run without them.
+        npm = "npm ci --no-audit --no-fund"
+        yarn = "yarn install --frozen-lockfile"
+        pnpm = "pnpm install --frozen-lockfile"
+        fallback = "npm install --no-audit --no-fund"
+    else:
+        npm = "npm ci --omit=dev --no-audit --no-fund"
+        yarn = "yarn install --production --frozen-lockfile"
+        pnpm = "pnpm install --prod --frozen-lockfile"
+        fallback = "npm install --omit=dev --no-audit --no-fund"
+    return (
+        f"if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then {npm}; "
+        f"elif [ -f yarn.lock ]; then "
+        f"if command -v yarn >/dev/null 2>&1; then {yarn}; "
+        f"elif command -v corepack >/dev/null 2>&1; then corepack enable && corepack yarn {yarn[5:]}; "
+        f"else echo 'yarn.lock is present but Yarn/Corepack is unavailable' >&2; exit 1; fi; "
+        f"elif [ -f pnpm-lock.yaml ]; then "
+        f"if command -v pnpm >/dev/null 2>&1; then {pnpm}; "
+        f"elif command -v corepack >/dev/null 2>&1; then corepack enable && corepack pnpm {pnpm[5:]}; "
+        f"else echo 'pnpm-lock.yaml is present but pnpm/Corepack is unavailable' >&2; exit 1; fi; "
+        f"else echo 'no lockfile is committed; installing from package.json'; {fallback}; fi"
+    )
+
+
+def _python_install(interpreter: str) -> str:
+    """Install Python dependencies with the manager the project's files declare.
+
+    ``uv.lock`` means uv, ``poetry.lock`` means Poetry, ``Pipfile.lock`` means
+    Pipenv, and a bare ``requirements.txt`` means pip. Each is installed into the
+    release's own virtualenv, built with the interpreter the project declared - so
+    a project asking for Python 3.11 does not get a 3.9 virtualenv because
+    ``python3`` still points at the distribution default.
+    """
+    # requirements.txt is the one manifest whose length is a real denominator, so
+    # the install can report a true percentage.
+    count = total_marker(
+        "pip",
+        "grep -cE '^[[:space:]]*[^#[:space:]-]' requirements.txt",
+    )
+    return (
+        f"{interpreter} -m venv .venv && "
+        ".venv/bin/python -m pip install --quiet --upgrade pip && "
+        'PATH="$PWD/.venv/bin:$PATH"; export PATH; '
+        'VIRTUAL_ENV="$PWD/.venv"; export VIRTUAL_ENV; '
+        "if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv sync --frozen; "
+        "elif [ -f poetry.lock ] || grep -q '\\[tool.poetry\\]' pyproject.toml 2>/dev/null; then "
+        ".venv/bin/python -m pip install --quiet poetry && "
+        ".venv/bin/poetry config virtualenvs.create false --local && "
+        ".venv/bin/poetry install --only main --no-interaction --no-ansi; "
+        "elif [ -f Pipfile.lock ] || [ -f Pipfile ]; then "
+        ".venv/bin/python -m pip install --quiet pipenv && "
+        ".venv/bin/pipenv install --deploy; "
+        f"elif [ -f requirements.txt ]; then {count}; "
+        # --progress-bar off keeps the log line-oriented so per-package progress
+        # can be parsed; the output is otherwise unchanged.
+        ".venv/bin/python -m pip install --progress-bar off -r requirements.txt; "
+        "elif [ -f pyproject.toml ]; then .venv/bin/python -m pip install --progress-bar off .; "
+        "elif [ -f setup.py ]; then .venv/bin/python -m pip install --progress-bar off .; "
+        "else echo 'no python dependency manifest present'; fi"
+    )
+
+
+def _in_modules(manifest_test: str, missing_note: str) -> str:
+    """Run an installer in every module dir at the release root or one below it."""
+    return (
+        f"found=0; for d in . */; do {manifest_test} done; "
+        f"[ \"$found\" = 1 ] || echo {quote(missing_note)}"
+    )
+
+
+def _install_dependencies(ctx: StepContext) -> str:
+    """Install dependencies for each detected ecosystem, independently.
+
+    Every ecosystem gets its own installer; none of them is skipped because
+    another one is also present. The runtime prelude runs first, so a versioned
+    JDK or a Go toolchain installed outside ``PATH`` by the provisioning step is
+    the one the install actually uses.
+    """
+    release = quote(ctx.release)
+    runtimes = ctx.runtimes
+    primary = runtimes.primary
+    parts: list[str] = []
+
+    if runtimes.has("java"):
+        # Module discovery, because a polyglot repository keeps its Java module in
+        # a subdirectory (backend/pom.xml) and the wrapper lives beside it. The
+        # previous root-only check echoed "no java build wrapper present" and
+        # succeeded without installing anything.
+        parts.append(_in_modules(
+            _java_dependencies(),
+            "no Maven or Gradle module was found in the release",
+        ))
+
+    if runtimes.has("node.js"):
+        node_is_primary = primary is not None and primary.id == "node.js"
+        install = _node_install(include_dev=not node_is_primary)
+        if node_is_primary:
+            # Single-runtime Node keeps its existing root-only production install.
+            parts.append(install)
+        else:
+            parts.append(_in_modules(
+                f"if [ -f \"$d/package.json\" ]; then found=1; ( cd \"$d\" && {install} ) || exit 1; fi",
+                "no package.json was found in the release",
+            ))
+
+    if runtimes.has("python"):
+        parts.append(_python_install(python_interpreter(runtimes)))
+
+    if runtimes.has("go"):
+        parts.append("go mod download")
+
+    if not parts:
+        raise Skip(
+            f"No dependency installer is registered for {runtimes.describe()}; "
+            "nothing was installed."
+        )
+    prelude = runtime_env_prelude(runtimes)
+    head = f"cd {release}" + (f" && {{ {prelude}; }}" if prelude else "")
+    return f"{head} && " + " && ".join(f"{{ {part}; }}" for part in parts)
+
+
+def _build_application(ctx: StepContext) -> str:
+    command = str(ctx.detection.get("build_cmd") or "").strip()
+    if not command and ctx.runtimes.has("java"):
+        # A Java project with no detected build command would otherwise produce no
+        # artifact at all, and the missing jar would only surface at start time.
+        command = (
+            "found=0; for d in . */; do "
+            "if [ -f \"$d/pom.xml\" ]; then found=1; ( cd \"$d\" && "
+            "if [ -x ./mvnw ]; then ./mvnw -q -B -DskipTests package; else mvn -q -B -DskipTests package; fi ) "
+            "|| exit 1; "
+            "elif [ -f \"$d/build.gradle\" ] || [ -f \"$d/build.gradle.kts\" ]; then found=1; ( cd \"$d\" && "
+            "if [ -x ./gradlew ]; then ./gradlew --quiet build -x test; else gradle --quiet build -x test; fi ) "
+            "|| exit 1; fi; done; "
+            "[ \"$found\" = 1 ] || { echo 'no Maven or Gradle module to build' >&2; exit 1; }"
+        )
+    if not command:
+        raise Skip("The plan detected no build command for this project.")
+    prefix = ""
+    if ctx.runtimes.has("python"):
+        # Use the release virtualenv the dependency step created.
+        prefix = 'PATH="$PWD/.venv/bin:$PATH" '
+    # Select the same toolchain the provisioning step installed: a versioned JDK
+    # installs beside the distribution default, and a Go tarball installs outside
+    # PATH entirely, so the build has to be pointed at them explicitly.
+    prelude = runtime_env_prelude(ctx.runtimes)
+    head = f"cd {quote(ctx.release)}" + (f" && {{ {prelude}; }}" if prelude else "")
+    return f"{head} && {prefix}bash -c {quote(command)}"
+
+
+def _generate_runtime_env(ctx: StepContext) -> str:
+    """Placeholder builder: this step is written over SFTP, never as a command.
+
+    The runtime environment file is generated by
+    :func:`app.execution_pipeline._write_runtime_env`, which uploads it with
+    :meth:`app.execution_transport.Session.upload`. Values must never appear in a
+    command line, where the host's process list and this platform's own command
+    audit trail would both capture them - so there is deliberately no command
+    here, and a run that reaches this builder without an env writer skips it
+    rather than inventing one.
+    """
+    raise Skip(
+        "The runtime environment file is written directly over SFTP by the environment stage, "
+        "so no shell command carries its values."
+    )
+
+
+def _verify_build_artifact(ctx: StepContext) -> str:
+    """Prove the build actually produced a runnable artifact before starting it.
+
+    Only the primary runtime is blocking here: it is the process that will be
+    supervised, and a jar whose name nobody knows yet cannot be started. An
+    interpreted primary runtime has no discoverable artifact, so it is recorded
+    as not applicable rather than faked.
+    """
+    primary = ctx.runtimes.primary
+    if primary is None or not primary.spec.compiled:
+        raise Skip(
+            f"{ctx.runtimes.describe()} runs from source, so there is no compiled artifact to verify. "
+            "The build step's own exit status is authoritative."
+        )
+    discovery = artifact_discovery_snippet(primary.id)
+    return (
+        f"cd {quote(ctx.release)} && {discovery} && "
+        f"if [ -z \"${{artifact:-}}\" ]; then echo 'The build completed but produced no runnable "
+        f"{primary.label} artifact, so there is nothing to start. Check the build output.' >&2; exit 1; fi && "
+        f"if [ ! -s \"$artifact\" ]; then echo 'The {primary.label} artifact '\"$artifact\"' is empty.' >&2; "
+        f"exit 1; fi && echo \"build artifact verified: $artifact ($(wc -c < \"$artifact\") bytes)\""
+    )
+
+
+
+def _unit_candidates(ctx: StepContext) -> list[str]:
+    """Release-relative paths the plan's systemd unit may have landed at.
+
+    The plan writes the unit to ``deploy/<app_slug>.service``, so the path is read
+    back off the plan's own artifact list rather than assumed. ``deploy/app.service``
+    stays in the list for plans generated before the unit was named per application.
+    """
+    candidates: list[str] = []
+    for artifact in ctx.plan.get("artifacts") or []:
+        if not isinstance(artifact, dict) or artifact.get("kind") != "SYSTEMD_SERVICE":
+            continue
+        path = str(artifact.get("path") or "").replace("\\", "/").lstrip("/")
+        if path and ".." not in path.split("/"):
+            candidates.append(path)
+    for fallback in (f"deploy/{ctx.slug}.service", "deploy/app.service"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    return candidates
+
+
+def _install_service_unit(ctx: StepContext) -> str:
+    if not ctx.service:
+        raise Skip("The plan assigned no service name.")
+    candidates = _unit_candidates(ctx)
+    unit_target = f"/etc/systemd/system/{ctx.service}.service"
+    parts = [f"cd {quote(ctx.release)}"]
+
+    # Start-command generation. This runs *after* the build and after the build
+    # artifact was verified, so the launcher resolves a file that exists instead
+    # of baking in a versioned filename nobody can know at planning time.
+    launcher = launcher_script(ctx.runtimes)
+    if launcher:
+        parts.append(
+            f"install -d -m 755 deploy && printf '%s' {quote(launcher)} > deploy/start.sh && "
+            f"chmod 755 deploy/start.sh && echo 'start command generated from the built artifact'"
+        )
+
+    # Locate the unit file in the release directory (NOT yet installed).
+    listed = " ".join(quote(path) for path in candidates)
+    parts.append(
+        f"unit=''; for candidate in {listed}; do "
+        f"if [ -f \"$candidate\" ]; then unit=\"$candidate\"; break; fi; done; "
+        f"if [ -z \"$unit\" ]; then echo 'the plan systemd unit was not found in the release "
+        f"(looked for: {', '.join(candidates)})' >&2; exit 1; fi"
+    )
+
+    # ── Validate BEFORE installing ──────────────────────────────────────────
+    # All validation runs against the unit file in the release directory.  The
+    # unit is only installed after every check passes, so a failure never leaves
+    # a broken unit behind.
+    unit_q = quote("$unit")
+
+    # 1. Verify the ExecStart command exists and is executable on the server.
+    #    For "/usr/bin/env <cmd> ..." or "/bin/sh <script>", check the actual
+    #    command.  For bare paths, check the binary itself.  When the command
+    #    lives inside a project virtual environment, resolve it there first.
+    release_q = quote(ctx.release)
+    parts.append(
+        # Extract the ExecStart line and the executable token.
+        "exec_line=$(grep -m1 '^ExecStart=' $unit | sed 's/^ExecStart=//') && "
+        "exec_first=$(echo \"$exec_line\" | awk '{print $1}') && "
+        "case \"$exec_first\" in "
+        "/usr/bin/env|/bin/sh|/bin/bash) exec_bin=$(echo \"$exec_line\" | awk '{print $2}') ;; "
+        "*) exec_bin=\"$exec_first\" ;; esac && "
+        # Resolve the executable: try project venv, then global PATH, then absolute path.
+        "exec_resolved='' && "
+        # Check common virtual-environment locations inside the release directory.
+        "for venv_dir in " + release_q + "/.venv " + release_q + "/venv " + release_q + "/env; do "
+        "if [ -x \"$venv_dir/bin/$exec_bin\" ]; then "
+        "exec_resolved=\"$venv_dir/bin/$exec_bin\"; break; fi; done && "
+        # If not in a venv, check global PATH.
+        "if [ -z \"$exec_resolved\" ] && command -v \"$exec_bin\" >/dev/null 2>&1; then "
+        "exec_resolved=$(command -v \"$exec_bin\"); fi && "
+        # If not in PATH, check if it is an absolute path that is executable.
+        "if [ -z \"$exec_resolved\" ] && [ -n \"$exec_bin\" ] && "
+        "case \"$exec_bin\" in /*) [ -x \"$exec_bin\" ] && exec_resolved=\"$exec_bin\" ;; esac; then "
+        "true; fi && "
+        # Block installation if no verified executable was found.
+        "if [ -z \"$exec_resolved\" ]; then "
+        "echo \"SEVUS_EXEC_MISSING: Service start command validation failed: '$exec_bin' does not exist "
+        "or is not executable. The systemd unit was not installed.\" >&2; "
+        "echo \"  Serving strategy: " + str(ctx.strategy) + "\" >&2; "
+        "echo \"  Expected start command: $exec_line\" >&2; "
+        "echo \"  Missing executable: $exec_bin\" >&2; "
+        "echo \"  Project path: " + str(ctx.release) + "\" >&2; "
+        "echo \"  Remediation: install '$exec_bin' on the server, or add it to the project's virtual "
+        "environment (e.g. pip install $exec_bin in .venv).\" >&2; "
+        "exit 1; fi && "
+        "echo \"ExecStart command verified: $exec_resolved\""
+    )
+
+    # 2. Verify WorkingDirectory exists.
+    parts.append(
+        "workdir=$(grep -m1 '^WorkingDirectory=' $unit | sed 's/^WorkingDirectory=//') && "
+        "if [ -n \"$workdir\" ] && [ ! -d \"$workdir\" ]; then "
+        "echo \"SEVUS_WORKDIR_MISSING: WorkingDirectory '$workdir' does not exist.\" >&2; exit 1; fi"
+    )
+
+    # 3. Verify EnvironmentFile exists (lines prefixed with '-' are optional).
+    parts.append(
+        "envline=$(grep -m1 '^EnvironmentFile=' $unit) && "
+        "envfile=$(echo \"$envline\" | sed 's/^EnvironmentFile=-//' | sed 's/^EnvironmentFile=//') && "
+        "optional_env=$(echo \"$envline\" | grep -c '^-') && "
+        "if [ \"$optional_env\" -eq 0 ] && [ -n \"$envfile\" ] && [ ! -f \"$envfile\" ]; then "
+        "echo \"SEVUS_ENVFILE_MISSING: EnvironmentFile '$envfile' does not exist.\" >&2; exit 1; fi"
+    )
+
+    # ── Install only after validation passes ────────────────────────────────
+    parts.append(
+        f"install -m 644 $unit {quote(unit_target)}"
+    )
+    parts.append(f"systemctl daemon-reload")
+
+    # 4. Run systemd-analyze verify for additional diagnostics (non-blocking).
+    parts.append(
+        f"if command -v systemd-analyze >/dev/null 2>&1; then "
+        f"systemd-analyze verify --no-pager {quote(unit_target)} 2>&1 || true; fi"
+    )
+
+    parts.append(f"echo 'unit installed and validated: {ctx.service}'")
+    return " && ".join(parts)
+
+
+
+def _start_service(ctx: StepContext) -> str:
+    if not ctx.service:
+        raise Skip("The plan assigned no service name.")
+    svc = quote(ctx.service)
+    unit_file = quote(f"/etc/systemd/system/{ctx.service}.service")
+    return (
+        # Attempt to enable and start the service.  Capture the exit code but
+        # do not abort yet – the service may still need a moment to initialise.
+        f"systemctl enable --now {svc} 2>&1 || true; "
+        f"sleep 2; "
+        # Confirm the service is actually running.
+        f"if systemctl is-active {svc} >/dev/null 2>&1; then "
+        f"  echo '{ctx.service} is active'; exit 0; fi; "
+        # ── Diagnostics: collect useful information before failing ──────────
+        f"echo '' >&2; "
+        f"echo '=== SERVICE STATUS ===' >&2; "
+        f"systemctl status {svc} --no-pager -l 2>&1; "
+        f"echo '=== JOURNAL (last 100 lines) ===' >&2; "
+        f"journalctl -u {svc} -n 100 --no-pager 2>&1; "
+        f"echo '=== UNIT FILE ===' >&2; "
+        f"cat {unit_file} 2>&1; "
+        f"echo '=== ExecStart ===' >&2; "
+        f"grep -m1 '^ExecStart=' {unit_file} 2>&1; "
+        f"exit 1"
+    )
+
+
+def _verify_health(ctx: StepContext) -> str:
+    if not ctx.host_port:
+        raise Skip("The plan published no host port, so there is no endpoint to probe.")
+    url = f"http://127.0.0.1:{ctx.host_port}{ctx.health_path}"
+    return (
+        f"for attempt in $(seq 1 30); do "
+        f"if curl -fsS -m 5 -o /dev/null {quote(url)}; then echo 'healthy after '$attempt' attempt(s)'; exit 0; fi; "
+        f"sleep 2; done; echo 'no healthy response from {url}' >&2; exit 1"
+    )
+
+
+def _attach_proxy(ctx: StepContext) -> str:
+    # Reconfiguring a reverse proxy this platform does not own could take
+    # unrelated sites down, so the config is staged and only a proxy that is
+    # already present and managed is reloaded.
+    caddy = posixpath.join(ctx.release, "deploy", "Caddyfile")
+    nginx = posixpath.join(ctx.release, "deploy", "nginx.conf")
+    return (
+        f"staged=''; "
+        f"if [ -f {quote(caddy)} ] && command -v caddy >/dev/null 2>&1; then "
+        f"install -d -m 755 /etc/caddy/conf.d && install -m 644 {quote(caddy)} "
+        f"/etc/caddy/conf.d/{quote(ctx.slug)}.caddy && staged=caddy; "
+        f"elif [ -f {quote(nginx)} ] && command -v nginx >/dev/null 2>&1; then "
+        f"install -d -m 755 /etc/nginx/conf.d && install -m 644 {quote(nginx)} "
+        f"/etc/nginx/conf.d/{quote(ctx.slug)}.conf && nginx -t && staged=nginx; fi; "
+        f"if [ \"$staged\" = caddy ]; then systemctl reload caddy || systemctl restart caddy; "
+        f"elif [ \"$staged\" = nginx ]; then systemctl reload nginx || systemctl restart nginx; "
+        f"else echo 'NO_MANAGED_PROXY'; fi"
+    )
+
+
+def _activate_release(ctx: StepContext) -> str:
+    if not ctx.current or not ctx.release:
+        raise Skip("The plan assigned no current symlink.")
+    # Atomic swap: create the new link beside the old one, then rename over it.
+    return (
+        f"ln -sfn {quote(ctx.release)} {quote(ctx.current + '.new')} && "
+        f"mv -Tf {quote(ctx.current + '.new')} {quote(ctx.current)} && "
+        f"readlink -f {quote(ctx.current)}"
+    )
+
+
+def _mark_success(ctx: StepContext) -> str:
+    marker = posixpath.join(ctx.deployment_path, "shared", "last-release")
+    return (
+        f"mkdir -p {quote(posixpath.dirname(marker))} && "
+        f"printf '%s\\n' {quote(ctx.release)} > {quote(marker)} && "
+        f"echo 'release recorded'"
+    )
+
+
+_COMMANDS: dict[str, Callable[[StepContext], str]] = {
+    "CHECK_SERVER": _check_server,
+    "CREATE_RELEASE": _create_release,
+    "SYNC_SOURCE": _sync_source,
+    "GENERATE_ARTIFACTS": _generate_artifacts,
+    "VALIDATE_ARTIFACTS": _validate_artifacts,
+    "PROVISION_RESOURCES": _provision_resources,
+    "BUILD_IMAGE": _build_image,
+    "PULL_IMAGES": _pull_images,
+    "INSTALL_RUNTIME": _install_runtime,
+    "INSTALL_DEPENDENCIES": _install_dependencies,
+    "BUILD_APPLICATION": _build_application,
+    "VERIFY_BUILD_ARTIFACT": _verify_build_artifact,
+    "INSTALL_SERVICE_UNIT": _install_service_unit,
+    # Written over SFTP by the environment stage, immediately before startup.
+    "GENERATE_RUNTIME_ENV": _generate_runtime_env,
+    # Native default. Both container strategies override this below, because the
+    # planner reuses one step ID for "start the systemd unit", "start the
+    # container", and "bring the compose project up".
+    "START_SERVICE": _start_service,
+    "VERIFY_HEALTH": _verify_health,
+    "ATTACH_PROXY": _attach_proxy,
+    "ACTIVATE_RELEASE": _activate_release,
+    "MARK_SUCCESS": _mark_success,
+}
+
+# Strategy-specific meanings of a shared step ID.
+_STRATEGY_OVERRIDES: dict[str, dict[str, Callable[[StepContext], str]]] = {
+    "DOCKER": {
+        "START_SERVICE": _start_container,
+    },
+    "DOCKER_COMPOSE": {
+        "BUILD_IMAGE": _build_compose,
+        "START_SERVICE": _start_compose,
+    },
+}
+
+# Step IDs that may be skipped when no command is registered for them, because
+# an earlier phase retired them. Anything NOT listed here is a required step: if
+# the approved plan asks for it and the library has no command, the deployment is
+# blocked rather than silently continuing with the step missing.
+_OBSOLETE_STEPS: frozenset[str] = frozenset()
+
+# Steps that start or supervise the application service. A container strategy
+# must never reach systemd through one of these.
+_SERVICE_STARTUP_STEPS = frozenset({"START_SERVICE", "INSTALL_SERVICE_UNIT"})
+
+# Steps that hold a shell open long enough that a dropped SSH session would
+# otherwise kill the work.
+_DETACHED_STEPS = frozenset({
+    "BUILD_IMAGE", "PULL_IMAGES", "INSTALL_RUNTIME", "INSTALL_DEPENDENCIES", "BUILD_APPLICATION",
+})
+
+# Steps whose duration is governed by the network and by how much a project
+# declares, not by anything this platform controls. They run under the install
+# timeout policy: no deployment-level deadline by default, but supervised, so a
+# genuinely stuck install is resumed and nothing is ever orphaned.
+#
+# The old behaviour applied a single 900s cap here, which killed correct installs
+# on slow mirrors and large lockfiles and reported them as deployment failures.
+_INSTALL_STEPS = frozenset({"INSTALL_RUNTIME", "INSTALL_DEPENDENCIES", "PULL_IMAGES"})
+
+# Steps whose output carries per-package install progress worth streaming.
+_PROGRESS_STEPS = frozenset({"INSTALL_RUNTIME", "INSTALL_DEPENDENCIES", "PULL_IMAGES", "BUILD_IMAGE"})
+
+# Steps that are safe to re-run verbatim after a transient failure. Anything
+# that changes what is live (activation, service start, proxy) is not retried.
+_RETRYABLE_STEPS = frozenset({
+    "CHECK_SERVER", "CREATE_RELEASE", "PROVISION_RESOURCES", "PULL_IMAGES",
+    "INSTALL_RUNTIME", "INSTALL_DEPENDENCIES", "BUILD_IMAGE",
+})
+
+# Transient markers worth one more attempt: network and lock contention only.
+_TRANSIENT_MARKERS = (
+    "temporary failure in name resolution", "could not resolve host", "connection reset by peer",
+    "connection timed out", "network is unreachable", "timeout was reached",
+    "could not get lock", "unable to acquire the dpkg frontend lock", "resource temporarily unavailable",
+    "tls handshake timeout", "i/o timeout", "503 service unavailable", "429 too many requests",
+)
+
+
+def _is_transient(result: CommandResult) -> bool:
+    haystack = result.output.lower()
+    return any(marker in haystack for marker in _TRANSIENT_MARKERS)
+
+
+def _builder_for(step_id: str, strategy: str) -> Callable[[StepContext], str] | None:
+    override = _STRATEGY_OVERRIDES.get(strategy, {}).get(step_id)
+    return override or _COMMANDS.get(step_id)
+
+
+class StrategyMismatch(Exception):
+    """Raised when a step would start the service the wrong way for this strategy.
+
+    The strategy the user approved decides how the application is started. If a
+    container plan somehow resolves a service-startup step to systemd, that is a
+    defect, and running it could install a unit for a container that systemd does
+    not manage. The run is stopped instead.
+    """
+
+
+def _assert_startup_matches_strategy(step_id: str, strategy: str, command: str) -> None:
+    if step_id not in _SERVICE_STARTUP_STEPS or "DOCKER" not in strategy:
+        return
+    if "systemctl" in command or "/etc/systemd" in command:
+        raise StrategyMismatch(
+            f"Step '{step_id}' resolved to a systemd command, but this plan was approved for the "
+            f"{strategy} strategy. The application must be started through "
+            f"{'Docker Compose' if strategy == 'DOCKER_COMPOSE' else 'Docker'}. "
+            "The deployment was stopped rather than starting the service the wrong way."
+        )
+
+
+# ── Actionable failure reasons ─────────────────────────────────────────────
+# Output markers mapped to the one sentence a user can act on. Ordered: the first
+# match wins, so the most specific cause is reported.
+_FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("no space left on device", "disk quota exceeded"),
+     "The server ran out of disk space. Free space on the deployment filesystem and retry."),
+    (("killed", "out of memory", "oom-killed", "cannot allocate memory", "signal 9"),
+     "The step was killed for using too much memory. Resize the server or add swap, then retry."),
+    (("temporary failure in name resolution", "could not resolve host", "name or service not known"),
+     "The server could not resolve a hostname, so packages could not be downloaded. Check its DNS "
+     "configuration and retry."),
+    (("connection timed out", "network is unreachable", "failed to connect", "no route to host"),
+     "The server could not reach the package registry. Check its outbound network access and retry."),
+    (("could not get lock", "unable to acquire the dpkg frontend lock", "another app is currently holding"),
+     "Another package operation is running on the server. Wait for it to finish, then retry."),
+    (("permission denied", "operation not permitted", "eacces"),
+     "The deploying account was refused permission. Grant it write access to the deployment path, or "
+     "re-bootstrap the server so it has root, then retry."),
+    (("address already in use", "port is already allocated", "bind: address already in use"),
+     "The published port is already bound on the server. Stop the process using it, or re-plan so a "
+     "different port is assigned."),
+    (("err_pnpm_outdated_lockfile", "lockfile does not match", "npm ci can only install packages when",
+      "your lockfile needs to be updated"),
+     "The committed lockfile does not match the manifest. Run the install locally and commit the "
+     "updated lockfile."),
+    (("no matching distribution found", "could not find a version that satisfies",
+      "404 not found - get https://registry.npmjs.org"),
+     "A declared dependency does not exist at the version the project pins. Correct the manifest and "
+     "commit it."),
+    (("resolutionimpossible", "conflicting peer dependency", "eresolve unable to resolve dependency tree"),
+     "The declared dependencies cannot be resolved together. Fix the version conflict in the project "
+     "and commit it."),
+    (("unsupported class file major version", "invalid target release", "class file has wrong version",
+      "requires java", "source option", "release version"),
+     "The project was built against the wrong Java release. Declare the version in pom.xml or "
+     "build.gradle so Sevus provisions it."),
+    (("syntaxerror", "cannot find module", "modulenotfounderror", "importerror", "ts1", "ts2"),
+     "The project's own source failed to compile. Fix the reported file and line, then retry."),
+    # ── systemd / service-startup hints (before generic "not found") ────────
+    (("sevus_exec_missing",),
+     "Service start command validation failed: the executable does not exist or is not executable. "
+     "Install the missing command on the server, or add it to the project's virtual environment."),
+    (("sevus_workdir_missing",),
+     "The WorkingDirectory specified by the service unit does not exist on the server."),
+    (("sevus_envfile_missing",),
+     "The EnvironmentFile specified by the service unit does not exist on the server."),
+    (("failed with result 'exit-code'", "failed to start", "unit .* entered failed state"),
+     "The systemd service failed to start. Check the diagnostics below for the journal "
+     "output and unit configuration."),
+    (("main process exited, code=", "process exited with status"),
+     "The application process started by systemd exited. Check the journal output for the "
+     "exact exit code and any error messages."),
+    (("command not found", "not found", "127"),
+     "A command the build needs is not installed on the server. Declare the runtime in the "
+     "repository so Sevus provisions it, or add the tool to the server."),
+)
+
+
+def _actionable_reason(step_id: str, result: CommandResult) -> str:
+    """One sentence naming what to change, derived from the real failure output."""
+    if result.cancelled:
+        return "The deployment was cancelled, and the remote process was stopped."
+    haystack = f"{result.stdout}\n{result.stderr}".lower()
+    for markers, hint in _FAILURE_HINTS:
+        if any(marker in haystack for marker in markers):
+            return hint
+    if result.stalled:
+        return (
+            "The step stopped producing output and could not be resumed. Check the server's network "
+            "access to its package registry, then retry."
+        )
+    if step_id == "VERIFY_HEALTH":
+        return (
+            "The application started but never answered its health check. The diagnosis below names "
+            "the most likely cause."
+        )
+    return (
+        f"The step failed with exit code {result.exit_code}. The command and its full output are "
+        "recorded above; fix the reported error and retry."
+    )
+
+
+def _effective_timeout(step_id: str, declared: int, settings) -> int:
+    """The timeout actually enforced for one step.
+
+    An install step is governed by ``DEPLOYMENT_INSTALL_TIMEOUT_SECONDS``, which is
+    ``0`` by default and means *no deployment-level deadline*. Everything else keeps
+    the timeout its plan step declared.
+    """
+    if step_id in _INSTALL_STEPS:
+        return max(0, int(settings.deployment_install_timeout_seconds))
+    return max(1, declared)
+
+
+def run_plan(
+    session: Session,
+    plan: dict[str, Any],
+    transfer: dict[str, Any] | None = None,
+    on_event: Callable[[str, str, dict], None] | None = None,
+    env_writer: Callable[[Session, StepContext], StepResult] | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    start_from: str | None = None,
+) -> ExecutionReport:
+    """Execute every step of the approved plan in order.
+
+    Stops at the first blocking failure and reports which step failed, its exact
+    command, its real exit code and its output. Steps already satisfied by an
+    earlier stage are recorded as SKIPPED with the reason.
+
+    ``env_writer`` generates the runtime environment file. It is a callback rather
+    than a command because environment values must never appear in a command line.
+    ``cancelled`` is polled while a long step runs; a cancelled step has its remote
+    process group killed rather than being left to finish unobserved.
+    """
+    settings = get_settings()
+    ctx = StepContext(plan, transfer)
+    steps = [s for s in (plan.get("steps") or []) if isinstance(s, dict)]
+    report = ExecutionReport(
+        ssh_user=session.user, host_key_fingerprint=session.host_key_fingerprint,
+        total_steps=len(steps),
+    )
+    notify = on_event or (lambda *_: None)
+    # Runtime versions accumulate across steps: the provisioning step discovers
+    # them and every later step reports the toolchain it actually ran against.
+    versions: dict[str, str] = {}
+
+    def finish(result: StepResult, step: dict) -> ExecutionReport | None:
+        """Record one step's contract, and stop the run when it failed."""
+        result.detected_runtime_version = dict(versions)
+        report.steps.append(result)
+        notify("step.end", result.step_id, result.model_dump(mode="json"))
+        if result.outcome is not StepOutcome.FAILED:
+            report.completed_steps += 1
+            return None
+        report.outcome = CheckOutcome.FAIL
+        report.failed_step_id = result.step_id
+        report.detected_runtime_version = dict(versions)
+        rollback = str(step.get("rollback") or "").strip()
+        report.error = " ".join(part for part in (
+            f"Step '{result.title}' failed: {result.note}",
+            result.actionable_failure_reason,
+            f"Documented rollback: {rollback}" if rollback else "",
+        ) if part).strip()
+        return report
+
+    for step in steps:
+        step_id = str(step.get("id") or "")
+        title = str(step.get("title") or step_id)
+        declared_timeout = int(step.get("timeout_seconds") or 60)
+        timeout = _effective_timeout(step_id, declared_timeout, settings)
+        risk = str(step.get("risk") or "LOW")
+        builder = _builder_for(step_id, ctx.strategy)
+
+        if cancelled is not None and cancelled():
+            result = StepResult(
+                step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk,
+                cancelled=True, note="The deployment was cancelled before this step started.",
+                actionable_failure_reason="The deployment was cancelled. Start a new run when ready.",
+            )
+            return finish(result, step) or report
+
+        # Step-level resume: skip steps before the target step (spec requirement #8).
+        if start_from and step_id != start_from:
+            result = StepResult(
+                step_id=step_id, title=title, outcome=StepOutcome.SKIPPED, risk=risk,
+                note=f"Step skipped: resuming from step '{start_from}'.",
+            )
+            finish(result, step)
+            continue
+        # Once we reach the target step, clear start_from so subsequent steps run normally.
+        if start_from and step_id == start_from:
+            start_from = None
+
+        # The runtime environment file is written over SFTP, never as a command,
+        # so its values cannot reach a command line or this platform's audit log.
+        if step_id == "GENERATE_RUNTIME_ENV" and env_writer is not None:
+            notify("step.start", step_id, {
+                "title": title, "timeout_seconds": timeout, "risk": risk, "detached": False,
+            })
+            try:
+                result = env_writer(session, ctx)
+            except Exception as exc:  # A writer failure must still be auditable.
+                logger.exception("The runtime environment file could not be written")
+                result = StepResult(
+                    step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk,
+                    note=f"The runtime environment file could not be written: {exc}",
+                    actionable_failure_reason=(
+                        "The runtime environment file could not be written to the server. Confirm the "
+                        "deployment account can write to the shared directory, then retry."
+                    ),
+                )
+            stopped = finish(result, step)
+            if stopped is not None:
+                return stopped
+            continue
+
+        if builder is None:
+            if step_id in _OBSOLETE_STEPS:
+                result = StepResult(
+                    step_id=step_id, title=title, outcome=StepOutcome.SKIPPED, risk=risk,
+                    note="This step is obsolete and is no longer part of the deployment library.",
+                )
+                finish(result, step)
+                continue
+            # A required step with no implementation cannot be skipped: doing so
+            # would deploy a plan the user never approved.
+            note = (
+                f"No command is registered for required step '{step_id}'. The deployment was stopped "
+                "instead of running an approved plan with a step missing."
+            )
+            result = StepResult(
+                step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk, note=note,
+                actionable_failure_reason=(
+                    "This plan asks for a step this version of Sevus cannot run. Re-plan the "
+                    "deployment so the plan matches the current step library."
+                ),
+            )
+            return finish(result, step) or report
+
+        try:
+            command = builder(ctx)
+            _assert_startup_matches_strategy(step_id, ctx.strategy, command)
+        except Skip as skip:
+            result = StepResult(
+                step_id=step_id, title=title, outcome=StepOutcome.SKIPPED, risk=risk, note=skip.reason,
+            )
+            finish(result, step)
+            continue
+        except StrategyMismatch as mismatch:
+            result = StepResult(
+                step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk, note=str(mismatch),
+                actionable_failure_reason=(
+                    "The plan and the approved strategy disagree about how to start the application. "
+                    "Re-plan the deployment with the strategy you intend to use."
+                ),
+            )
+            return finish(result, step) or report
+
+        detached = step_id in _DETACHED_STEPS
+        max_attempts = settings.execution_step_retry_attempts if step_id in _RETRYABLE_STEPS else 1
+        notify("step.start", step_id, {
+            "title": title, "timeout_seconds": timeout, "declared_timeout_seconds": declared_timeout,
+            "risk": risk, "detached": detached, "command": command,
+            # 0 is not "instant": it is this platform's way of saying the step has
+            # no deployment-level deadline at all.
+            "unbounded": timeout == 0,
+        })
+
+        attempt, outcome = 0, None
+        while attempt < max_attempts:
+            attempt += 1
+            reporter = InstallProgressReporter() if step_id in _PROGRESS_STEPS else None
+
+            def stream(chunk: str, _reporter=reporter, _step_id=step_id) -> None:
+                """Turn new install output into per-package progress events."""
+                if _reporter is None:
+                    return
+                for event in _reporter.feed(chunk):
+                    notify("install.progress", _step_id, {
+                        "message": event.describe(), **event.to_dict(),
+                    })
+
+            try:
+                if detached:
+                    command_result = session.run_detached(
+                        command, timeout=timeout, work_dir=ctx.release or "/tmp",
+                        tag=step_id.lower(), poll_seconds=settings.execution_progress_poll_seconds,
+                        on_progress=stream,
+                        stall_seconds=settings.execution_install_stall_seconds,
+                        resume_attempts=settings.execution_install_resume_attempts,
+                        cancelled=cancelled,
+                    )
+                    if reporter is not None:
+                        for event in reporter.flush():
+                            notify("install.progress", step_id, {
+                                "message": event.describe(), **event.to_dict(),
+                            })
+                else:
+                    command_result = session.run(command, timeout=max(1, timeout))
+            except CommandTimeout as exc:
+                outcome = StepResult(
+                    step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk,
+                    command=command, attempts=attempt, detached=detached, note=str(exc),
+                    output=truncate_output(str(exc)),
+                    actionable_failure_reason=(
+                        f"The step was stopped after {timeout}s. Raise "
+                        "DEPLOYMENT_INSTALL_TIMEOUT_SECONDS, or leave it at 0 for no deadline, then "
+                        "retry."
+                    ),
+                )
+                break
+
+            # Every runtime the provisioning step verified is recorded here, so a
+            # later build failure can always be traced to the exact toolchain.
+            reported = parse_reported_versions(command_result.stdout)
+            if reported:
+                versions.update(reported)
+                notify("runtime.version", step_id, {"versions": reported})
+
+            progress_summary = reporter.describe() if reporter is not None else ""
+            base = {
+                "step_id": step_id, "title": title, "risk": risk, "command": command,
+                "exit_code": command_result.exit_code, "attempts": attempt,
+                "detached": detached, "resumed": command_result.resumed,
+                "cancelled": command_result.cancelled, "stalled": command_result.stalled,
+                "started_at": command_result.started_at,
+                "duration_seconds": command_result.duration_seconds,
+                "output": command_result.output,
+                "stdout": truncate_output(command_result.stdout),
+                "stderr": truncate_output(command_result.stderr),
+                "signal": command_result.signal,
+            }
+
+            # ATTACH_PROXY reports a missing managed proxy in-band rather than
+            # reconfiguring a proxy this platform does not control.
+            if step_id == "ATTACH_PROXY" and "NO_MANAGED_PROXY" in command_result.stdout:
+                outcome = StepResult(**base, outcome=StepOutcome.SKIPPED, note=(
+                    "No platform-managed reverse proxy (caddy or nginx) is installed on this server, so "
+                    f"no proxy configuration was changed. The application is reachable on host port "
+                    f"{ctx.host_port}."
+                ))
+                break
+            if command_result.ok:
+                note = progress_summary and f"Installed {progress_summary}."
+                outcome = StepResult(**base, outcome=StepOutcome.SUCCEEDED, note=note or "")
+                break
+            if (
+                attempt < max_attempts
+                and not command_result.cancelled
+                and _is_transient(command_result)
+            ):
+                notify("step.retry", step_id, {
+                    "attempt": attempt, "reason": "a transient error was detected",
+                    "exit_code": command_result.exit_code,
+                })
+                continue
+            outcome = StepResult(
+                **base, outcome=StepOutcome.FAILED,
+                note=(
+                    "The deployment was cancelled while this step was running; the remote process "
+                    "was stopped." if command_result.cancelled
+                    else f"The step exited with code {command_result.exit_code}."
+                ),
+                actionable_failure_reason=_actionable_reason(step_id, command_result),
+            )
+            break
+
+        assert outcome is not None
+        stopped = finish(outcome, step)
+        if stopped is not None:
+            return stopped
+
+    report.outcome = CheckOutcome.PASS
+    report.detected_runtime_version = dict(versions)
+    return report

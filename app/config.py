@@ -1,0 +1,129 @@
+from functools import lru_cache
+from pathlib import Path
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8")
+    app_name: str = "Sevus"
+    environment: str = "development"
+    api_host: str = "0.0.0.0"
+    
+    api_port: int = 8000
+    # External URL used by VPS bootstrap jobs. There is intentionally no localhost fallback.
+    public_api_base_url: str = ""
+    pinggy_ssh_host: str = "free.pinggy.io"
+    pinggy_ssh_port: int = 443
+    pinggy_token: str = ""
+    pinggy_timeout_seconds: int = 45
+    pinggy_health_path: str = "/api/health"
+    vault_master_key: str
+    database_url: str = "sqlite:///./data/onboarding.db"
+    cors_origins: str = "http://localhost:8000"
+    github_token: str = ""
+    # Read from the REDIS_URL environment variable. The default is used only when
+    # REDIS_URL is absent; setting it to an empty string selects the in-memory queue.
+    # 127.0.0.1 rather than localhost: localhost is dual-stack, so a down Redis costs
+    # one connect attempt per address family before the refusal surfaces.
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-120b"
+    # Optional TypeScript AI Deployment Doctor service.
+    doctor_url: str = "http://127.0.0.1:8010"
+    doctor_callback_base_url: str = ""
+    analysis_timeout_seconds: int = 120
+    # GitHub API request timeout and retry behavior.  A single metadata request
+    # should not block longer than this; transient TLS/network failures are
+    # retried up to ``github_retry_attempts`` times with exponential backoff.
+    github_timeout_seconds: int = 30
+    github_retry_attempts: int = 3
+
+    # Part D - deployment planning. Every value below is a planning input only;
+    # nothing here executes on a server.
+    deployment_base_path: str = "/opt/sevus"
+    deployment_release_root: str = "releases"
+    deployment_port_range_start: int = 30000
+    deployment_port_range_end: int = 30999
+    deployment_proxy_domain: str = "apps.local"
+    deployment_network_prefix: str = "sevus"
+    deployment_health_path: str = "/"
+    deployment_build_timeout_seconds: int = 900
+    deployment_health_timeout_seconds: int = 180
+    deployment_step_timeout_seconds: int = 300
+    # Dependency installation has no deployment-level deadline by default. A slow
+    # mirror or a large lockfile is not a deployment failure, and the old 900s cap
+    # killed correct installs. 0 means "no deadline": the work still runs as a
+    # single supervised, cancellable, resumable detached process, so nothing is
+    # orphaned. Set a positive number of seconds to reinstate a hard cap.
+    deployment_install_timeout_seconds: int = 0
+    # The artifact generator only calls Groq when no internal template matches.
+    deployment_artifact_llm_enabled: bool = True
+
+    # Part E - deployment execution. These bound the capability scan, the project
+    # transfer and the step runner; none of them change the approved plan.
+    # The bootstrap script installs the key for $SUDO_USER, which differs per
+    # provider image, so the session is attempted against each name in order.
+    execution_ssh_users: str = "root,ubuntu,debian,admin,ec2-user,opc,azureuser"
+    execution_ssh_connect_timeout_seconds: int = 20
+    execution_capability_timeout_seconds: int = 120
+    execution_validation_timeout_seconds: int = 600
+    execution_transfer_timeout_seconds: int = 900
+    # Retries apply only to steps the runner marks idempotent.
+    execution_step_retry_attempts: int = 2
+    execution_detached_poll_seconds: float = 3.0
+    # Capability floors. The Docker figure is added on top for container builds.
+    execution_min_ram_mb: int = 512
+    execution_docker_extra_ram_mb: int = 512
+    execution_min_free_disk_mb: int = 2048
+    execution_min_cpu_cores: int = 1
+    # Transfer bounds. A release larger than this is refused rather than truncated.
+    execution_transfer_max_file_bytes: int = 25 * 1024 * 1024
+    execution_transfer_max_total_bytes: int = 512 * 1024 * 1024
+    execution_transfer_max_files: int = 20000
+    # How much of the file manifest is returned to the dashboard.
+    execution_manifest_preview_files: int = 200
+
+    # ── Long-running installs: progress, stall detection and resume ──────
+    # A detached step reports its progress this often. Each poll returns only the
+    # new log bytes, so package-by-package progress reaches the dashboard live.
+    execution_progress_poll_seconds: float = 5.0
+    # No new output at all for this long means the install is stuck (a dead
+    # mirror, a hung DNS lookup, a lost route). The step is then resumed rather
+    # than left hanging forever.
+    execution_install_stall_seconds: int = 600
+    # How many times a stalled or connection-dropped install is resumed. Resuming
+    # reattaches to the process already running on the host when it survived, and
+    # re-runs the idempotent install when it did not.
+    execution_install_resume_attempts: int = 3
+
+    # ── Runtime auto-provisioning ────────────────────────────────────────
+    # Version-targeted runtimes are installed from the vendor's own distribution
+    # (NodeSource, go.dev) when the distribution's own packages are too old.
+    # Disabling this restricts provisioning to distribution packages only; a
+    # project needing a newer runtime then fails with an actionable message
+    # instead of being built against an incompatible one.
+    runtime_provision_vendor_sources: bool = True
+    runtime_provision_timeout_seconds: int = 1800
+
+    # ── Environment discovery, validation and secret storage ─────────────
+    # A MEDIUM-confidence variable (found only in source code) is not enforced
+    # until the user confirms it. Disabling this enforces MEDIUM as if it were
+    # HIGH, which can block a deployment on a variable the project does not
+    # actually require.
+    environment_require_medium_confirmation: bool = True
+    # A `.env` committed to the repository is treated as sensitive and is never
+    # read, uploaded, logged or streamed unless this is explicitly enabled. Even
+    # then, only variable *names* are taken from it; values are always redacted.
+    environment_allow_repo_dotenv: bool = False
+    # Mode of the runtime environment file generated on the target server.
+    environment_runtime_file_mode: int = 0o600
+    # Log lines kept for health-check failure diagnosis.
+    execution_diagnostic_log_lines: int = 40
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

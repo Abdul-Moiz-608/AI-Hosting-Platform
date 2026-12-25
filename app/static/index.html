@@ -1,0 +1,644 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0d1a">
+  <title>sevus · AI-powered deployment</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="/static/styles.css" rel="stylesheet">
+</head>
+<body>
+
+  <!-- Ambient blobs -->
+  <div class="ambient ambient-one"></div>
+  <div class="ambient ambient-two"></div>
+  <div class="ambient ambient-three"></div>
+
+  <!-- ═══ TOPBAR ═══ -->
+  <nav class="topbar" id="topbar">
+    <div class="container-wide nav-inner">
+      <a class="brand" href="#" data-route="home">
+        <span class="brand-mark">
+          <svg viewBox="0 0 197.993783 195.369898" xmlns="http://www.w3.org/2000/svg" fill="currentColor" role="img" aria-label="Sevus logo">
+            <g transform="translate(-133.991568,209.804969) scale(0.100000,-0.100000)">
+              <path d="M1742 2080 c-399 -105 -537 -612 -247 -905 158 -160 394 -202 598
+              -105 92 44 147 107 331 384 181 274 217 315 292 336 223 63 404 -201 263 -382
+              -31 -40 -34 -48 -19 -48 27 0 130 -48 188 -87 75 -51 71 -53 118 39 56 110 69
+              296 29 413 -90 263 -370 422 -634 360 -135 -32 -241 -112 -332 -250 -25 -38
+              -103 -157 -173 -262 -150 -229 -169 -246 -281 -251 -228 -12 -332 269 -155
+              420 86 74 215 77 294 7 19 -16 38 -29 43 -29 6 0 45 53 88 117 89 133 89 129
+              -2 185 -115 73 -263 94 -401 58z"/>
+              <path d="M2676 1214 c-160 -39 -214 -92 -444 -434 -193 -286 -217 -312 -310
+              -330 -218 -41 -371 196 -245 383 34 50 33 66 -5 67 -21 0 -143 59 -178 85 -43
+              33 -44 32 -77 -19 -127 -201 -95 -472 77 -654 184 -194 473 -223 690 -68 70
+              50 88 74 299 391 179 268 202 290 311 289 232 -2 320 -305 128 -438 -78 -53
+              -201 -52 -278 3 -23 17 -45 31 -48 31 -6 0 -132 -184 -152 -222 -14 -26 -13
+              -27 49 -68 353 -231 826 33 827 462 1 341 -320 601 -644 522z"/>
+            </g>
+          </svg>
+        </span>
+        <span>Sevus</span>
+      </a>
+      <div class="nav-links">
+        <a class="nav-link" href="#" data-route="home">Home</a>
+        <a class="nav-link" href="#" data-route="servers">Servers</a>
+        <a class="nav-link" href="#" data-route="deploy">Deploy</a>
+      </div>
+      <div class="nav-actions">
+        <span class="connection-pill"><span class="live-dot"></span><span class="pill-text">Platform online</span></span>
+        <button id="theme-toggle" class="icon-button" aria-label="Toggle color theme" title="Toggle theme"><i data-lucide="moon"></i></button>
+        <div class="avatar" title="Account">A</div>
+      </div>
+      <button class="mobile-menu-btn icon-button" id="mobile-menu-btn" aria-label="Menu"><i data-lucide="menu"></i></button>
+    </div>
+    <!-- mobile nav drawer -->
+    <div class="mobile-nav" id="mobile-nav">
+      <a class="mobile-nav-link" href="#" data-route="home">Home</a>
+      <a class="mobile-nav-link" href="#" data-route="servers">Servers</a>
+      <a class="mobile-nav-link" href="#" data-route="deploy">Deploy</a>
+    </div>
+  </nav>
+
+  <!-- ═══════════════════════════════ PAGE: HOME ═══════════════════════════════ -->
+  <main id="page-home" class="page page-home">
+    <!-- Hero -->
+    <section class="hero-section">
+      <canvas id="star-canvas" class="star-canvas" aria-hidden="true"></canvas>
+      <div class="container-wide hero-content">
+        <div class="hero-eyebrow"><span class="eyebrow-dot"></span> AI-Automated Infrastructure</div>
+        <h1 class="hero-title">
+          Your code,<br>
+          deployed at the<br>
+          <span class="gradient-text">speed of thought.</span>
+        </h1>
+        <p class="hero-sub">Sevus reads your repository, fingerprints your stack, selects the optimal template, and ships — all without you touching a config file.</p>
+        <div class="hero-actions">
+          <button class="button button-primary button-hero" data-route="servers"><i data-lucide="rocket"></i><span>Start Deployment</span></button>
+        </div>
+        <div class="hero-stats">
+          <div class="stat-pill"><span class="stat-num">< 60s</span><span class="stat-label">Avg. analysis</span></div>
+          <div class="stat-divider"></div>
+          <div class="stat-pill"><span class="stat-num">12+</span><span class="stat-label">Frameworks detected</span></div>
+          <div class="stat-divider"></div>
+          <div class="stat-pill"><span class="stat-num">99.9%</span><span class="stat-label">Uptime SLA</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="features-section container-wide">
+      <div class="features-kicker"><span class="kicker-line"></span> How it works <span class="kicker-line"></span></div>
+      <h2 class="features-title">From push to production,<br>autonomously.</h2>
+      <div class="features-grid">
+        <div class="feature-card glass-card">
+          <div class="feature-icon-wrap" style="--ico-color:#6c63ff"><i data-lucide="github"></i></div>
+          <h3>Paste your repo URL</h3>
+          <p>Drop any public or private GitHub URL. Sevus validates access, reads your tree, and begins analysis immediately.</p>
+          <div class="feature-tag">Step 1</div>
+        </div>
+        <div class="feature-card glass-card">
+          <div class="feature-icon-wrap" style="--ico-color:#00e5c7"><i data-lucide="scan-search"></i></div>
+          <h3>AI stack detection</h3>
+          <p>Our Groq-powered engine fingerprints your framework, language, runtime, and build toolchain — no Dockerfile required.</p>
+          <div class="feature-tag">Step 2</div>
+        </div>
+        <div class="feature-card glass-card">
+          <div class="feature-icon-wrap" style="--ico-color:#ffb347"><i data-lucide="server-cog"></i></div>
+          <h3>Template matched</h3>
+          <p>The closest production template is selected and parameterised to your exact project specs, with zero manual overrides needed.</p>
+          <div class="feature-tag">Step 3</div>
+        </div>
+        <div class="feature-card glass-card">
+          <div class="feature-icon-wrap" style="--ico-color:#e96ef5"><i data-lucide="zap"></i></div>
+          <h3>Ship it</h3>
+          <p>Your VPS spins up, your code lands, and your app is live. You get a public URL in seconds, not hours.</p>
+          <div class="feature-tag">Step 4</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tunnel status card -->
+    <section class="tunnel-section container-wide">
+      <div class="glass-card tunnel-status-card">
+        <div class="tunnel-status-inner">
+          <div class="tunnel-icon-lg"><i data-lucide="radio"></i></div>
+          <div class="tunnel-text">
+            <div class="eyebrow tiny">Public tunnel</div>
+            <a id="tunnel-status-home" class="d-none tunnel-link" target="_blank" rel="noopener noreferrer"></a>
+            <span id="tunnel-offline-home" class="tunnel-offline">Connecting…</span>
+          </div>
+        </div>
+        <button class="button button-secondary" data-route="servers"><i data-lucide="plus"></i> Add server</button>
+      </div>
+    </section>
+
+    <!-- CTA strip -->
+    <section class="cta-section container-wide">
+      <div class="cta-card glass-card">
+        <div class="cta-glow"></div>
+        <div class="cta-content">
+          <h2>Ready to automate your deployments?</h2>
+          <p>Connect a VPS in minutes and deploy any GitHub project with a single click.</p>
+        </div>
+        <div class="cta-actions">
+          <button class="button button-primary" data-route="deploy"><i data-lucide="rocket"></i> Get started</button>
+          <button class="button button-ghost" data-route="servers"><i data-lucide="server-cog"></i> Infrastructure</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ═══════════════════════════════ PAGE: SERVERS ═══════════════════════════════ -->
+<main id="page-servers" class="page page-servers d-none">
+    <div class="container-wide page-shell">
+      <div class="flow-steps" aria-label="Deployment progress">
+        <span class="flow-step is-active"><span>1</span>Server</span>
+        <span class="flow-connector"></span>
+        <span class="flow-step"><span>2</span>Repository</span>
+        <span class="flow-connector"></span>
+        <span class="flow-step"><span>3</span>Deployment</span>
+      </div>
+      <header class="page-header">
+        <div>
+          <div class="page-kicker"><i data-lucide="server"></i> Infrastructure</div>
+          <h1 class="page-title">Your servers</h1>
+          <p class="page-desc">Connect and monitor your VPS fleet. All connections use public-key authentication — no passwords stored.</p>
+        </div>
+        <div class="header-badge glass-card">
+          <div class="tunnel-icon"><i data-lucide="radio"></i></div>
+          <div>
+            <div class="eyebrow tiny">Public tunnel</div>
+            <a id="tunnel-status" class="d-none tunnel-link" target="_blank" rel="noopener noreferrer"></a>
+            <span id="tunnel-offline" class="tunnel-offline">Connecting…</span>
+          </div>
+        </div>
+      </header>
+
+      <div class="server-layout">
+        <!-- Connect form -->
+        <aside class="server-form-card glass-card">
+          <div class="card-icon"><i data-lucide="server-cog"></i></div>
+          <h3>Connect a server</h3>
+          <p>Register your VPS securely. We generate an SSH key pair — you keep your password private.</p>
+          <form id="server-form" class="server-connect-form" novalidate>
+            <div class="field-group">
+              <label for="srv-provider">Where is your server hosted?</label>
+              <div class="input-with-icon">
+                <i data-lucide="cloud"></i>
+                <select id="srv-provider" name="provider" required>
+                  <option value="aws">AWS</option>
+                  <option value="digitalocean">DigitalOcean</option>
+                  <option value="oracle_cloud">Oracle Cloud</option>
+                  <option value="hostinger">Hostinger</option>
+                  <option value="byo_vps" disabled>Other BYO/VPS (Coming Soon)</option>
+                </select>
+              </div>
+              <p id="provider-info" class="provider-info" aria-live="polite"></p>
+            </div>
+            <div class="field-group">
+              <label for="srv-host">Server IP</label>
+              <div class="input-with-icon">
+                <i data-lucide="globe"></i>
+                <input id="srv-host" name="host" placeholder="203.0.113.10" required>
+              </div>
+            </div>
+            <div class="field-group">
+              <label for="srv-port">SSH port</label>
+              <div class="input-with-icon">
+                <i data-lucide="key-round"></i>
+                <input id="srv-port" name="ssh_port" type="number" value="22" min="1" max="65535" required>
+              </div>
+            </div>
+            <button class="button button-primary full-width" type="submit">
+              <i data-lucide="plug-zap"></i><span>Connect server</span>
+            </button>
+          </form>
+        </aside>
+
+        <!-- Server list -->
+        <div class="server-list-wrap">
+          <div class="server-list-header">
+            <span class="list-label">Connected servers</span>
+            <span class="server-count-badge" id="server-count">—</span>
+          </div>
+          <div id="server-list" class="server-grid">
+            <div class="skeleton-server glass-card"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div>
+            <div class="skeleton-server glass-card"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Onboarding panel -->
+      <section id="onboarding" class="onboarding-panel glass-card d-none">
+        <div class="onboarding-header">
+          <div class="card-icon success-icon"><i data-lucide="circle-check"></i></div>
+          <div>
+            <div class="section-kicker"><i data-lucide="circle-check"></i> Server connected</div>
+            <h2>Finish access setup</h2>
+            <p>Run the one-time bootstrap command. It installs the SSH key on your VPS automatically — the token expires in 10 minutes.</p>
+          </div>
+        </div>
+        <div class="onboarding-grid">
+          <div class="onboard-field">
+            <span class="field-label">Public API URL</span>
+            <a id="public-url" target="_blank" rel="noopener noreferrer" class="onboard-link"></a>
+          </div>
+          <div class="onboard-field bootstrap-field">
+            <span class="field-label">Bootstrap command</span>
+            <div class="code-block-wrap">
+              <pre id="bootstrap-command" class="code-block"></pre>
+              <button class="copy button button-secondary copy-btn" data-copy="bootstrap-command">
+                <i data-lucide="copy"></i><span>Copy command</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="onboarding-footer">
+          <span class="onboarding-note"><i data-lucide="shield-check"></i> Your SSH key stays protected by the existing secure flow.</span>
+          <button class="button button-primary" type="button" data-route="deploy" id="continue-to-repository" disabled><i data-lucide="arrow-right"></i><span>Continue to repository</span></button>
+        </div>
+      </section>
+
+      <div id="empty-state" class="d-none"></div>
+    </div>
+  </main>
+
+  <!-- ═══════════════════════════════ PAGE: DEPLOY ═══════════════════════════════ -->
+  <main id="page-deploy" class="page page-deploy d-none">
+    <div class="container-wide page-shell">
+      <div class="flow-steps" aria-label="Deployment progress">
+        <span class="flow-step is-complete"><span>1</span>Server</span>
+        <span class="flow-connector is-complete"></span>
+        <span class="flow-step is-active"><span>2</span>Repository</span>
+        <span class="flow-connector"></span>
+        <span class="flow-step"><span>3</span>Deployment</span>
+      </div>
+      <header class="page-header">
+        <div>
+          <div class="page-kicker"><i data-lucide="github"></i> Repository deployment</div>
+          <h1 class="page-title">Deploy from GitHub</h1>
+          <p class="page-desc">Paste a repository URL. Our AI analyzes your stack and queues a deployment automatically.</p>
+        </div>
+        <span class="secure-label glass-card"><i data-lucide="shield-check"></i> Secure by design</span>
+      </header>
+
+      <!-- Repository form -->
+      <div class="glass-card deploy-card">
+        <form id="repository-form" class="repo-form" novalidate>
+          <label for="repository-url">GitHub repository URL</label>
+          <div class="repo-input-wrap">
+            <div class="input-with-icon repo-url-input">
+              <i data-lucide="link-2"></i>
+              <input id="repository-url" name="repository_url" autocomplete="url"
+                placeholder="https://github.com/owner/repository" required>
+              <span id="url-valid-icon" class="input-valid-icon"></span>
+            </div>
+          </div>
+          <button class="button button-primary" type="submit">
+            <i data-lucide="search-check"></i><span>Validate repository</span>
+          </button>
+          <div class="input-hint"><i data-lucide="info"></i> HTTPS and SSH repository URLs are supported</div>
+        </form>
+
+        <!-- Error alert -->
+        <div id="repository-error" class="modern-alert alert-error d-none">
+          <i data-lucide="circle-alert"></i>
+          <div class="alert-copy">
+            <strong>We couldn't validate that repository.</strong>
+            <span class="alert-message"></span>
+          </div>
+          <button class="alert-retry d-none" type="button">Retry</button>
+        </div>
+
+        <!-- Loading skeleton -->
+        <div id="repository-loading" class="repo-loading d-none">
+          <div class="skeleton skeleton-title"></div>
+          <div class="skeleton skeleton-line"></div>
+          <div class="skeleton skeleton-line short"></div>
+        </div>
+
+        <!-- Repository card -->
+        <article id="repository-card" class="repository-card mt-3 d-none">
+          <div class="repo-card-top">
+            <div class="repo-identity">
+              <div id="repo-avatar" class="repo-avatar"><i data-lucide="github"></i></div>
+              <div>
+                <div id="repository-owner" class="repo-owner"></div>
+                <h3 id="repository-name" class="h5 mb-0"></h3>
+              </div>
+            </div>
+            <span id="repository-visibility" class="badge-modern"></span>
+          </div>
+          <p id="repository-description" class="repo-description"></p>
+          <div id="repository-details" class="repo-stats"></div>
+          <div id="repository-flags" class="repo-flags"></div>
+        </article>
+
+        <!-- Deployment method selection -->
+        <section id="deployment-selection" class="deployment-selection-card mt-4 d-none">
+          <div class="selection-header">
+            <div>
+              <div class="section-kicker"><i data-lucide="route"></i> Deployment method</div>
+              <h3>Choose deployment method</h3>
+              <p>Select how you want to deploy this repository</p>
+            </div>
+          </div>
+          <div class="deployment-options">
+            <button class="deployment-option" data-strategy="native">
+              <div class="option-icon"><i data-lucide="server-cog"></i></div>
+              <div class="option-content">
+                <h4>Native</h4>
+                <p>Deploy directly on your server with systemd services</p>
+              </div>
+              <div class="option-badge">Recommended</div>
+            </button>
+            <button class="deployment-option" data-strategy="docker">
+              <div class="option-icon"><i data-lucide="container"></i></div>
+              <div class="option-content">
+                <h4>Docker</h4>
+                <p>Containerized deployment with Docker or Docker Compose</p>
+              </div>
+            </button>
+            <button class="deployment-option disabled" disabled>
+              <div class="option-icon"><i data-lucide="cloud-cog"></i></div>
+              <div class="option-content">
+                <h4>PaaS</h4>
+                <p>Platform-as-a-Service deployment </p>
+              </div>
+              <div class="option-badge disabled-badge">Coming Soon</div>
+            </button>
+          </div>
+        </section>
+
+        <article id="deployment-result" class="repository-card mt-3 d-none">
+          <div id="job-result" class="job-result d-none"></div>
+
+          <!-- Deployment progress -->
+          <div id="deployment-progress" class="progress-card mt-4 d-none">
+            <div class="progress-header">
+              <div>
+                <div class="section-kicker"><i data-lucide="activity"></i> Live deployment</div>
+                <h3>Deployment status</h3>
+              </div>
+              <span class="live-badge"><span class="live-dot"></span> Live</span>
+            </div>
+            <div class="timeline">
+              <div class="timeline-line"></div>
+              <div class="status-step" data-step="QUEUED"><span class="step-icon">1</span><span>Queued</span></div>
+              <div class="status-step" data-step="CLONING"><span class="step-icon">2</span><span>Cloning</span></div>
+              <div class="status-step" data-step="ANALYZING"><span class="step-icon">3</span><span>Analyzing</span></div>
+              <div class="status-step" data-step="TEMPLATE_SELECTED"><span class="step-icon">4</span><span>Template</span></div>
+              <div class="status-step" data-step="PLANNING"><span class="step-icon">5</span><span>Planning</span></div>
+              <div class="status-step" data-step="READY"><span class="step-icon">6</span><span>Ready</span></div>
+              <div class="status-step" data-step="APPROVED"><span class="step-icon">7</span><span>Approved</span></div>
+            </div>
+            <div id="analysis-source" class="detection-source"></div>
+          </div>
+
+          <!-- Analysis result -->
+          <div id="analysis-result" class="analysis-card mt-4 d-none">
+            <div class="analysis-heading">
+              <div>
+                <div class="section-kicker"><i data-lucide="scan-search"></i> Repository analysis</div>
+                <h3>Ready for deployment</h3>
+              </div>
+              <span class="ready-badge"><i data-lucide="check"></i> Complete</span>
+            </div>
+            <div id="analysis-fields" class="analysis-grid"></div>
+            <div id="analysis-status" class="analysis-ready">
+              <i data-lucide="circle-check"></i> Analysis complete · Ready for deployment
+            </div>
+          </div>
+
+          <div id="doctor-status-card" class="analysis-card mt-4 d-none" aria-live="polite">
+            <div class="analysis-heading">
+              <div>
+                <div class="section-kicker"><i data-lucide="stethoscope"></i> AI Deployment Doctor</div>
+                <h3 id="doctor-status-title">Preparing audit</h3>
+              </div>
+              <span id="doctor-status-badge" class="badge-modern">Waiting</span>
+            </div>
+            <div id="doctor-status-detail" class="analysis-ready">The doctor checks the generated deployment plan before the next step.</div>
+            <div id="doctor-report" class="doctor-report d-none" aria-live="polite"></div>
+          </div>
+
+          <!-- ═══ PART D · Deployment planning ═══ -->
+          <section id="plan-result" class="plan-card mt-4 d-none" aria-live="polite">
+            <div class="plan-heading">
+              <div>
+                <div class="section-kicker"><i data-lucide="route"></i> Deployment planning</div>
+                <h3>Deployment plan</h3>
+              </div>
+              <div class="plan-heading-actions">
+                <span id="plan-validity" class="ready-badge"><i data-lucide="check"></i> Valid</span>
+                <button id="plan-copy" class="button button-ghost button-sm" type="button">
+                  <i data-lucide="copy"></i><span>Copy JSON</span>
+                </button>
+                <button id="plan-download" class="button button-ghost button-sm" type="button">
+                  <i data-lucide="download"></i><span>Download</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Animated planning progress -->
+            <div class="plan-progress">
+              <div class="plan-progress-track"><div id="plan-progress-bar" class="plan-progress-bar"></div></div>
+              <div id="plan-progress-label" class="plan-progress-label">Compiling deployment plan…</div>
+            </div>
+
+            <!-- Strategy card -->
+            <div id="plan-strategy" class="plan-strategy"></div>
+
+            <!-- Summary tiles -->
+            <div id="plan-summary" class="plan-summary"></div>
+
+            <!-- Artifacts: generation status + validation -->
+            <div class="plan-block plan-collapsible">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="false" aria-controls="plan-artifacts"><i data-lucide="file-code-2"></i><span class="plan-block-title">Artifacts</span><span id="plan-artifact-count" class="badge-modern"></span><span class="plan-toggle-label">Show more</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <div id="plan-artifacts" class="plan-artifacts" hidden></div>
+            </div>
+
+            <!-- Resource assignment -->
+            <div class="plan-block plan-collapsible">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="false" aria-controls="plan-resources"><i data-lucide="cpu"></i><span class="plan-block-title">Resource Assignment</span><span id="plan-resource-badge" class="badge-modern"></span><span class="plan-toggle-label">Show more</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <div id="plan-resources" class="plan-resources" hidden></div>
+            </div>
+
+            <!-- Deployment timeline -->
+            <div class="plan-block plan-collapsible">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="false" aria-controls="plan-timeline"><i data-lucide="list-ordered"></i><span class="plan-block-title">Deployment Timeline</span><span id="plan-step-count" class="badge-modern"></span><span class="plan-toggle-label">Show more</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <ol id="plan-timeline" class="plan-timeline" hidden></ol>
+            </div>
+
+            <!-- Warnings and errors -->
+            <div id="plan-warnings" class="plan-warnings d-none"></div>
+
+            <section id="environment-setup" class="plan-block d-none" aria-live="polite">
+              <div class="plan-block-head environment-heading">
+                <div>
+                  <div class="section-kicker"><i data-lucide="key-round"></i> Environment setup</div>
+                  <h4>Application environment</h4>
+                  <p id="environment-intro" class="environment-intro">Loading the repository's environment schema…</p>
+                </div>
+                <span id="environment-state" class="badge-modern">Loading</span>
+              </div>
+              <form id="environment-form" class="environment-form" novalidate>
+                <div id="environment-fields" class="environment-fields"></div>
+                <div class="environment-actions">
+                  <button id="environment-add" class="button button-ghost button-sm" type="button">
+                    <i data-lucide="plus"></i><span>Add variable</span>
+                  </button>
+                  <button id="environment-save" class="button button-secondary button-sm" type="submit">
+                    <i data-lucide="lock-keyhole"></i><span>Save securely</span>
+                  </button>
+                </div>
+                <p id="environment-note" class="environment-note">Values are encrypted at rest and are never shown in the plan, event stream, or logs.</p>
+              </form>
+            </section>
+
+            <div id="plan-review" class="plan-review d-none">
+              <div>
+                <div class="section-kicker"><i data-lucide="shield-check"></i> Gate 1</div>
+                <h4>Review deployment plan</h4>
+                <p id="plan-review-status">Confirm this plan before the next deployment phase.</p>
+              </div>
+              <div class="plan-review-actions">
+                <button id="plan-change-strategy" class="button button-ghost button-sm" type="button" data-default-text="Edit / Change strategy">
+                  <i data-lucide="undo-2"></i><span>Edit / Change strategy</span>
+                </button>
+                <button id="plan-approve" class="button button-primary button-sm" type="button" data-default-text="Approve">
+                  <i data-lucide="check"></i><span>Approve</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Artifact preview -->
+            <div class="plan-block d-none" id="plan-preview-block">
+              <div class="plan-block-head">
+                <h4><i data-lucide="eye"></i> Artifact preview</h4>
+                <div id="plan-preview-tabs" class="plan-tabs" role="tablist"></div>
+              </div>
+              <pre class="plan-preview"><code id="plan-preview-body"></code></pre>
+              <button id="plan-preview-copy" class="button button-ghost button-sm" type="button">
+                <i data-lucide="copy"></i><span>Copy artifact</span>
+              </button>
+            </div>
+
+            <!-- Raw JSON viewer -->
+            <details class="plan-json">
+              <summary><i data-lucide="braces"></i> Deployment plan JSON</summary>
+              <pre class="plan-preview"><code id="plan-json-body"></code></pre>
+            </details>
+          </section>
+
+          <section id="provider-adapter" class="plan-card mt-4 d-none" aria-live="polite">
+            <div class="plan-heading"><div><div class="section-kicker"><i data-lucide="cloud-cog"></i> F · Provider Adapter</div><h3>Provider Adapter</h3></div></div>
+            <div id="provider-adapter-summary" class="provider-adapter-summary"></div>
+            <ol id="provider-adapter-steps" class="plan-timeline"></ol>
+          </section>
+
+          <!-- ═══ PART E · Execution ═══ -->
+          <section id="execution" class="plan-card mt-4 d-none" aria-live="polite">
+            <div class="plan-heading">
+              <div>
+                <div class="section-kicker"><i data-lucide="rocket"></i> Gate 2 · Execution</div>
+                <h3>Deploy to server</h3>
+                <p id="exec-intro" class="exec-intro">Capability scan, full project transfer, preflight validation, then the build and the planned steps — in that order. Preflight validation checks the project without building it; the build runs once, during step execution.</p>
+                <div id="exec-current-stage" class="exec-current-stage" aria-live="polite"><i data-lucide="loader-circle"></i><span id="exec-current-stage-label">Waiting for deployment to start</span></div>
+              </div>
+              <div class="plan-heading-actions">
+                <span id="exec-status" class="badge-modern">Not started</span>
+                <button id="exec-preflight" class="button button-ghost button-sm" type="button" data-default-text="Run preflight check">
+                  <i data-lucide="stethoscope"></i><span>Run preflight check</span>
+                </button>
+                <button id="exec-start" class="button button-primary button-sm" type="button" data-default-text="Deploy to server">
+                  <i data-lucide="rocket"></i><span>Deploy to server</span>
+                </button>
+                <button id="exec-cancel" class="button button-ghost button-sm d-none" type="button" data-default-text="Cancel deployment">
+                  <i data-lucide="ban"></i><span>Cancel deployment</span>
+                </button>
+                <button id="exec-retry" class="button button-secondary button-sm d-none" type="button" data-default-text="Retry deployment">
+                  <i data-lucide="rotate-ccw"></i><span>Retry deployment</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Gated stages, in execution order -->
+            <ol id="exec-stages" class="exec-stages">
+              <li class="exec-stage" data-stage="SSH">
+                <span class="exec-stage-mark"><i data-lucide="minus"></i></span>
+                <span class="exec-stage-body"><strong>SSH session</strong><span class="exec-stage-note">Waiting</span></span>
+              </li>
+              <li class="exec-stage" data-stage="CAPABILITY">
+                <span class="exec-stage-mark"><i data-lucide="minus"></i></span>
+                <span class="exec-stage-body"><strong>Capability scan</strong><span class="exec-stage-note">Waiting</span></span>
+              </li>
+              <li class="exec-stage" data-stage="TRANSFER">
+                <span class="exec-stage-mark"><i data-lucide="minus"></i></span>
+                <span class="exec-stage-body"><strong>Project transfer</strong><span class="exec-stage-note">Waiting</span></span>
+              </li>
+              <li class="exec-stage" data-stage="VALIDATION">
+                <span class="exec-stage-mark"><i data-lucide="minus"></i></span>
+                <span class="exec-stage-body"><strong>Preflight validation</strong><span class="exec-stage-note">Waiting</span></span>
+              </li>
+              <li class="exec-stage" data-stage="EXECUTION">
+                <span class="exec-stage-mark"><i data-lucide="minus"></i></span>
+                <span class="exec-stage-body"><strong>Build &amp; step execution</strong><span class="exec-stage-note">Waiting</span></span>
+              </li>
+            </ol>
+
+            <!-- Stopped at a gate: what the user has to fix -->
+            <div id="exec-blocked" class="exec-blocked d-none">
+              <div class="exec-blocked-head">
+                <i data-lucide="octagon-alert"></i>
+                <strong id="exec-blocked-title">Deployment stopped</strong>
+              </div>
+              <p id="exec-blocked-message" class="exec-blocked-message"></p>
+              <ul id="exec-blocked-list" class="exec-blocked-list"></ul>
+            </div>
+
+            <!-- Proof the whole project moved, not just its packages -->
+            <div class="plan-block plan-collapsible d-none" id="exec-transfer-block">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="false" aria-controls="exec-transfer"><i data-lucide="package"></i><span class="plan-block-title">Transferred release</span><span id="exec-transfer-badge" class="badge-modern"></span><span class="plan-toggle-label">Show more</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <div id="exec-transfer" class="exec-transfer" hidden></div>
+            </div>
+
+            <!-- Per-step results -->
+            <div class="plan-block plan-collapsible d-none" id="exec-steps-block">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="true" aria-controls="exec-steps"><i data-lucide="list-checks"></i><span class="plan-block-title">Deployment steps</span><span id="exec-steps-badge" class="badge-modern"></span><span class="plan-toggle-label">Show less</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <ol id="exec-steps" class="exec-steps"></ol>
+            </div>
+
+            <!-- Transparency spine: redacted, append-only -->
+            <div class="plan-block plan-collapsible" id="exec-log-block">
+              <div class="plan-block-head">
+                <button class="plan-block-toggle" type="button" aria-expanded="false" aria-controls="exec-log"><i data-lucide="scroll-text"></i><span class="plan-block-title">Transparency log</span><span id="exec-log-badge" class="badge-modern"></span><span class="plan-toggle-label">Show more</span><i data-lucide="chevron-down"></i></button>
+              </div>
+              <div id="exec-log" class="exec-log" hidden></div>
+            </div>
+          </section>
+        </article>
+      </div>
+    </div>
+  </main>
+
+  <!-- Toast region -->
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

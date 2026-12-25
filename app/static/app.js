@@ -1,0 +1,1968 @@
+/* ═══════════════════════════════════════════════════════════════
+   SEVUS · app.js
+   SPA router + all original backend logic (untouched)
+   UI enhancements: micro-interactions, transitions, animations
+═══════════════════════════════════════════════════════════════ */
+
+/* ── Helpers ─────────────────────────────────────────────────── */
+const escapeHtml = value => {
+  const div = document.createElement('div');
+  div.textContent = value ?? '';
+  return div.innerHTML;
+};
+
+function refreshIcons() {
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function relativeTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return 'Unknown time';
+  const seconds = Math.max(1, Math.floor((Date.now() - date.getTime()) / 1000));
+  if (seconds < 60)    return 'Just now';
+  if (seconds < 3600)  return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+function showToast(message, icon = 'check-circle-2') {
+  const region = document.querySelector('#toast-region');
+  const toast  = document.createElement('div');
+  toast.className = 'toast';
+  toast.innerHTML = `<i data-lucide="${icon}"></i><span>${escapeHtml(message)}</span>`;
+  region.appendChild(toast);
+  refreshIcons();
+  setTimeout(() => {
+    toast.style.transition = 'opacity .25s, transform .25s';
+    toast.style.opacity    = '0';
+    toast.style.transform  = 'translateY(8px)';
+    setTimeout(() => toast.remove(), 280);
+  }, 3000);
+}
+
+function setButtonLoading(button, loadingText, loading) {
+  const label = button.querySelector('span');
+  if (label) label.textContent = loading ? loadingText : button.dataset.defaultText;
+  button.disabled = loading;
+  button.classList.toggle('is-loading', loading);
+}
+
+/* ── Theme ───────────────────────────────────────────────────── */
+const themeToggle = document.querySelector('#theme-toggle');
+const savedTheme  = localStorage.getItem('sevus-theme') ||
+  (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+document.documentElement.dataset.theme = savedTheme;
+themeToggle.innerHTML = `<i data-lucide="${savedTheme === 'dark' ? 'sun' : 'moon'}"></i>`;
+
+themeToggle.addEventListener('click', () => {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem('sevus-theme', theme);
+  themeToggle.innerHTML = `<i data-lucide="${theme === 'dark' ? 'sun' : 'moon'}"></i>`;
+  refreshIcons();
+});
+
+/* ── Sticky topbar shadow ────────────────────────────────────── */
+const topbar = document.querySelector('#topbar');
+window.addEventListener('scroll', () => {
+  topbar.classList.toggle('scrolled', window.scrollY > 10);
+}, { passive: true });
+
+/* ── Mobile menu ─────────────────────────────────────────────── */
+const mobileMenuBtn = document.querySelector('#mobile-menu-btn');
+const mobileNav     = document.querySelector('#mobile-nav');
+mobileMenuBtn.addEventListener('click', () => {
+  mobileNav.classList.toggle('open');
+  mobileMenuBtn.innerHTML = mobileNav.classList.contains('open')
+    ? '<i data-lucide="x"></i>'
+    : '<i data-lucide="menu"></i>';
+  refreshIcons();
+});
+
+/* ═══════════════════════════════════════════════════════════════
+   SPA ROUTER
+═══════════════════════════════════════════════════════════════ */
+const PAGES = {
+  home:    document.querySelector('#page-home'),
+  servers: document.querySelector('#page-servers'),
+  deploy:  document.querySelector('#page-deploy'),
+};
+
+let serverReady = false;
+
+function navigate(route) {
+  if (!PAGES[route]) route = 'home';
+  if (route === 'deploy' && !serverReady) route = 'servers';
+
+  // Hide all pages
+  Object.values(PAGES).forEach(p => p.classList.add('d-none'));
+
+  // Show target with animation
+  const target = PAGES[route];
+  target.classList.remove('d-none');
+  target.classList.remove('entering');
+  void target.offsetWidth; // reflow to retrigger animation
+  target.classList.add('entering');
+
+  // Update nav links
+  document.querySelectorAll('.nav-link, .mobile-nav-link').forEach(link => {
+    link.classList.toggle('active', link.dataset.route === route);
+  });
+
+  // Update hash without triggering hashchange loop
+  if (location.hash !== `#${route}`) {
+    history.replaceState(null, '', `#${route}`);
+  }
+
+  // Scroll to top on page switch (except home which has its own hero)
+  if (route !== 'home') window.scrollTo({ top: 0, behavior: 'smooth' });
+
+  // Close mobile nav if open
+  mobileNav.classList.remove('open');
+  mobileMenuBtn.innerHTML = '<i data-lucide="menu"></i>';
+
+  // Page-specific init
+  if (route === 'servers') loadServers();
+  if (route === 'home')    loadTunnelStatusHome();
+
+  refreshIcons();
+}
+
+// Handle all [data-route] clicks globally
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-route]');
+  if (!el || el.disabled) return;
+  e.preventDefault();
+  navigate(el.dataset.route);
+});
+
+// Hash-based routing on load
+window.addEventListener('hashchange', () => {
+  navigate(location.hash.replace('#', '') || 'home');
+});
+
+// Initial route
+navigate(location.hash.replace('#', '') || 'home');
+
+/* ═══════════════════════════════════════════════════════════════
+   STAR CANVAS (Home hero background)
+═══════════════════════════════════════════════════════════════ */
+(function initStarCanvas() {
+  const canvas = document.querySelector('#star-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  let stars = [];
+  let W, H, raf;
+
+  function resize() {
+    W = canvas.width  = canvas.offsetWidth;
+    H = canvas.height = canvas.offsetHeight;
+    buildStars();
+  }
+
+  function buildStars() {
+    const count = Math.floor((W * H) / 6000);
+    stars = Array.from({ length: count }, () => ({
+      x:     Math.random() * W,
+      y:     Math.random() * H,
+      r:     Math.random() * 1.2 + 0.2,
+      speed: Math.random() * 0.18 + 0.04,
+      alpha: Math.random() * 0.5 + 0.15,
+      drift: (Math.random() - 0.5) * 0.08,
+    }));
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    const isDark = document.documentElement.dataset.theme !== 'light';
+    stars.forEach(s => {
+      s.y -= s.speed;
+      s.x += s.drift;
+      if (s.y < -2) { s.y = H + 2; s.x = Math.random() * W; }
+      if (s.x < -2 || s.x > W + 2) { s.x = Math.random() * W; }
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fillStyle = isDark
+        ? `rgba(180,190,255,${s.alpha})`
+        : `rgba(80,90,180,${s.alpha * 0.5})`;
+      ctx.fill();
+    });
+    raf = requestAnimationFrame(draw);
+  }
+
+  const ro = new ResizeObserver(resize);
+  ro.observe(canvas);
+  resize();
+  draw();
+
+  // Pause when tab hidden
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cancelAnimationFrame(raf);
+    else draw();
+  });
+})();
+
+/* ═══════════════════════════════════════════════════════════════
+   TUNNEL STATUS (original logic — preserved exactly)
+═══════════════════════════════════════════════════════════════ */
+async function loadTunnelStatusHome() {
+  try {
+    const statusRes = await fetch('/api/tunnel');
+    if (!statusRes.ok) return;
+    const data = await statusRes.json();
+    const link    = document.querySelector('#tunnel-status-home');
+    const offline = document.querySelector('#tunnel-offline-home');
+    if (data.public_url) {
+      link.href = data.public_url;
+      link.textContent = data.public_url;
+      link.classList.remove('d-none');
+      if (offline) offline.classList.add('d-none');
+    } else {
+      link.classList.add('d-none');
+      if (offline) { offline.classList.remove('d-none'); offline.textContent = 'offline'; }
+    }
+  } catch (err) {
+    console.error('Tunnel status error:', err);
+  }
+}
+
+/* ── loadServers (original logic — preserved exactly, UI enhanced) ── */
+async function loadServers() {
+  // Update tunnel link in servers page header
+  try {
+    const statusRes = await fetch('/api/tunnel');
+    if (statusRes.ok) {
+      const statusData = await statusRes.json();
+      const statusLink  = document.querySelector('#tunnel-status');
+      const offlineSpan = document.querySelector('#tunnel-offline');
+      if (statusData.public_url) {
+        statusLink.href = statusData.public_url;
+        statusLink.textContent = statusData.public_url;
+        statusLink.classList.remove('d-none');
+        if (offlineSpan) offlineSpan.classList.add('d-none');
+      } else {
+        statusLink.classList.add('d-none');
+        if (offlineSpan) {
+          offlineSpan.classList.remove('d-none');
+          offlineSpan.textContent = 'offline';
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Error fetching tunnel status:', err);
+  }
+
+  const response = await fetch('/api/servers');
+  const servers  = await response.json();
+  serverReady = servers.some(s => (s.connection_status || s.status) === 'READY');
+  document.querySelector('#continue-to-repository').disabled = !serverReady;
+
+  const countBadge = document.querySelector('#server-count');
+  if (countBadge) countBadge.textContent = servers.length || '0';
+
+  document.querySelector('#server-list').innerHTML = servers.length
+    ? servers.map(s => {
+        // The backend reports DISCONNECTED for servers that stopped communicating.
+        const status  = s.connection_status || s.status;
+        const ready   = status === 'READY';
+        const offline = status === 'DISCONNECTED';
+        const facts   = s.facts || {};
+        const lastSeen = s.last_seen_at || s.created_at;
+        return `
+          <article class="server-card">
+            <div class="server-card-top">
+              <div>
+                <div class="server-name">${escapeHtml(s.label)}</div>
+                <div class="server-host">${escapeHtml(s.host)}:${s.ssh_port}</div>
+              </div>
+              ${ready ? `<button class="status-chip ready server-ready-action" type="button" data-route="deploy" aria-label="Continue to repository with ${escapeHtml(s.label)}">` : `<span class="status-chip ${offline ? 'offline' : 'waiting'}">`}
+                ${ready ? '<span class="live-dot"></span>' : ''}
+                ${escapeHtml(status)}
+              ${ready ? '<i data-lucide="arrow-right"></i></button>' : '</span>'}
+            </div>
+            <div class="server-facts">
+              <span class="fact-chip">OS · ${escapeHtml(facts.os || '—')}</span>
+              <span class="fact-chip">RAM · ${facts.ram_mb ? `${facts.ram_mb} MB` : '—'}</span>
+              <span class="fact-chip">CPU · —</span>
+              <span class="fact-chip">Disk · ${facts.disk_gb ? `${facts.disk_gb} GB` : '—'}</span>
+              <span class="fact-chip">Latency · —</span>
+            </div>
+            <div class="server-host" style="margin-top:12px;">
+              Last heartbeat · ${lastSeen ? relativeTime(lastSeen) : 'Not yet reported'}
+            </div>
+            <div class="server-card-actions">
+              ${ready ? `<button class="button button-ghost button-sm" type="button" data-server-action="disconnect" data-server-id="${s.id}"><i data-lucide="unplug"></i><span>Disconnect</span></button>` : ''}
+              ${offline ? `<button class="button button-ghost button-sm" type="button" data-server-action="reconnect" data-server-id="${s.id}"><i data-lucide="plug-zap"></i><span>Reconnect</span></button>` : ''}
+              <button class="button button-ghost button-sm server-action-danger" type="button" data-server-action="remove" data-server-id="${s.id}"><i data-lucide="trash-2"></i><span>Remove</span></button>
+            </div>
+          </article>`;
+      }).join('')
+    : `<div class="empty-state" style="grid-column:1/-1">
+         <i data-lucide="server-off"></i>
+         <strong>No servers connected yet</strong>
+         <p>Register a VPS on the left to see its health and resources here.</p>
+       </div>`;
+
+  refreshIcons();
+}
+
+/* ── Server card actions (remove / disconnect / reconnect) ───── */
+const SERVER_ACTIONS = {
+  remove: {
+    method:  'DELETE',
+    path:    id => `/api/servers/${encodeURIComponent(id)}`,
+    toast:   'Server removed',
+    icon:    'trash-2',
+    confirm: label => `Remove ${label}? This deletes only this server registration.`,
+  },
+  disconnect: {
+    method: 'POST',
+    path:   id => `/api/servers/${encodeURIComponent(id)}/disconnect`,
+    toast:  'Server disconnected',
+    icon:   'unplug',
+  },
+  reconnect: {
+    method: 'POST',
+    path:   id => `/api/servers/${encodeURIComponent(id)}/reconnect`,
+    toast:  'New bootstrap command generated',
+    icon:   'plug-zap',
+  },
+};
+
+document.querySelector('#server-list').addEventListener('click', async event => {
+  const button = event.target.closest('[data-server-action]');
+  if (!button) return;
+  const action = SERVER_ACTIONS[button.dataset.serverAction];
+  if (!action) return;
+
+  const label = button.closest('.server-card')?.querySelector('.server-name')?.textContent.trim() || 'this server';
+  if (action.confirm && !window.confirm(action.confirm(label))) return;
+
+  button.disabled = true;
+  try {
+    const response = await fetch(action.path(button.dataset.serverId), { method: action.method });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(typeof error.detail === 'string' ? error.detail : 'That server action could not be completed.');
+    }
+    // Reconnecting reissues a bootstrap token, so show the onboarding panel again.
+    if (button.dataset.serverAction === 'reconnect') showOnboarding(await response.json());
+    showToast(action.toast, action.icon);
+    await loadServers();
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+    button.disabled = false;
+  }
+});
+
+/* ── ensurePublicUrl (original — untouched) ─────────────────── */
+async function ensurePublicUrl() {
+  const response = await fetch('/api/tunnel', { method: 'POST' });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || 'Could not start the Pinggy public URL');
+  }
+  return response.json();
+}
+
+/* ── Server form (original logic — preserved exactly) ─────── */
+const form      = document.querySelector('#server-form');
+const onboarding = document.querySelector('#onboarding');
+const providerInfo = document.querySelector('#provider-info');
+const PROVIDER_INFO = {
+  aws: 'Amazon Web Services EC2 and Lightsail servers.',
+  digitalocean: 'DigitalOcean Droplets and managed VPS servers.',
+  oracle_cloud: 'Oracle Cloud Infrastructure compute instances.',
+  hostinger: 'Hostinger VPS servers.',
+  byo_vps: 'Generic VPS connection; provider-specific automation is coming soon.',
+};
+function updateProviderInfo() { providerInfo.textContent = PROVIDER_INFO[form.provider.value] || ''; }
+form.provider.addEventListener('change', updateProviderInfo);
+updateProviderInfo();
+
+/* Shared by registration and reconnect so both render the same panel. */
+function showOnboarding(server) {
+  serverReady = false;
+  document.querySelector('#continue-to-repository').disabled = true;
+  document.querySelector('#bootstrap-command').textContent = server.bootstrap_command;
+  const publicUrl = document.querySelector('#public-url');
+  publicUrl.href        = server.public_url;
+  publicUrl.textContent = server.public_url;
+
+  onboarding.classList.remove('d-none');
+  sessionStorage.setItem('sevus-connected-server-id', server.id);
+  document.querySelector('#empty-state').classList.add('d-none');
+  onboarding.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (form.provider.value === 'byo_vps') return;
+  const button = form.querySelector('button');
+  button.dataset.defaultText = 'Connect server';
+  setButtonLoading(button, 'Connecting… Verifying provider…', true);
+
+  try {
+    await ensurePublicUrl();
+    const data = Object.fromEntries(new FormData(form));
+    data.ssh_port = Number(data.ssh_port);
+
+    const response = await fetch('/api/servers', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify(data),
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      const detail = error.detail;
+      if (detail && typeof detail === 'object' && detail.code === 'PROVIDER_CONFLICT') {
+        throw new Error(`Selected: ${detail.selected}. Detected: ${detail.detected}. ${detail.message}`);
+      }
+      throw new Error(typeof detail === 'string' ? detail : 'Could not register server');
+    }
+    const server = await response.json();
+
+    showOnboarding(server);
+    form.reset();
+    showToast(server.provider_status === 'VERIFIED' ? `✓ ${server.resolved_provider === 'aws' ? 'AWS' : 'Provider'} verified` : 'Server connected', 'shield-check');
+    await loadServers();
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    setButtonLoading(button, 'Connect server', false);
+  }
+});
+
+/* ── Copy buttons (original logic — preserved, animation added) */
+document.querySelectorAll('.copy').forEach(button => {
+  button.addEventListener('click', async () => {
+    const target = document.querySelector(`#${button.dataset.copy}`);
+    await navigator.clipboard.writeText(target.textContent);
+    showToast('Copied to clipboard', 'copy-check');
+    button.classList.add('copy-success');
+    // Swap icon
+    const icon = button.querySelector('i');
+    if (icon) { icon.setAttribute('data-lucide', 'check'); refreshIcons(); }
+    setTimeout(() => {
+      button.classList.remove('copy-success');
+      if (icon) { icon.setAttribute('data-lucide', 'copy'); refreshIcons(); }
+    }, 1400);
+  });
+});
+
+/* ═══════════════════════════════════════════════════════════════
+   DEPLOY PAGE — Repository validation & deployment
+   (Original logic — preserved exactly)
+═══════════════════════════════════════════════════════════════ */
+const repositoryForm  = document.querySelector('#repository-form');
+const repositoryCard  = document.querySelector('#repository-card');
+const repositoryError = document.querySelector('#repository-error');
+let repositoryMetadata = null;
+
+function repositoryUrlLooksValid(value) {
+  return (
+    /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,38}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?\/?$/.test(value.trim()) ||
+    /^git@github\.com:[A-Za-z0-9][A-Za-z0-9_.-]{0,38}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?$/.test(value.trim()) ||
+    /^ssh:\/\/git@github\.com\/[A-Za-z0-9][A-Za-z0-9_.-]{0,38}\/[A-Za-z0-9_.-]{1,100}(?:\.git)?\/?$/.test(value.trim())
+  );
+}
+
+repositoryForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = repositoryForm.querySelector('button');
+  const value  = repositoryForm.repository_url.value.trim();
+
+  button.dataset.defaultText = 'Validate repository';
+  repositoryError.classList.add('d-none');
+  repositoryError.querySelector('.alert-retry').classList.add('d-none');
+  repositoryCard.classList.add('d-none');
+  document.querySelector('#deployment-selection').classList.add('d-none');
+  document.querySelector('#deployment-result').classList.add('d-none');
+  document.querySelector('#repository-loading').classList.add('d-none');
+  repositoryMetadata = null;
+  setButtonLoading(button, 'Checking…', true);
+
+  try {
+    if (!repositoryUrlLooksValid(value)) {
+      throw new Error('Enter a valid GitHub HTTPS or SSH repository URL.');
+    }
+
+    document.querySelector('#repository-loading').classList.remove('d-none');
+
+    const response = await fetch('/api/repositories/metadata', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({ repository_url: value }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not fetch repository metadata.');
+
+    repositoryMetadata = data;
+    document.querySelector('#continue-to-repository')?.classList.remove('d-none');
+
+    // Populate repository card (original logic)
+    const avatarEl = document.querySelector('#repo-avatar');
+    avatarEl.style.backgroundImage = `url(https://github.com/${encodeURIComponent(data.owner)}.png?size=80)`;
+    avatarEl.style.backgroundSize  = 'cover';
+    avatarEl.innerHTML = '';
+
+    document.querySelector('#repository-owner').textContent      = data.owner || 'Unknown owner';
+    document.querySelector('#repository-name').textContent       = `${data.owner}/${data.repo}`;
+    document.querySelector('#repository-visibility').textContent = data.visibility;
+    document.querySelector('#repository-description').textContent =
+      data.description || 'No repository description provided.';
+
+    const forks  = data.forks ?? '—';
+    const size   = data.size ? `${data.size} KB` : '—';
+    const branch = data.default_branch || '—';
+
+    document.querySelector('#repository-details').innerHTML = `
+      <span><i data-lucide="code-2"></i>${escapeHtml(data.language || 'Unknown')}</span>
+      <span><i data-lucide="star"></i>${Number(data.stars || 0).toLocaleString()} stars</span>
+      <span><i data-lucide="git-fork"></i>${escapeHtml(forks)} forks</span>
+      <span><i data-lucide="git-branch"></i>${escapeHtml(branch)}</span>
+      <span><i data-lucide="database"></i>${escapeHtml(size)}</span>
+      <span><i data-lucide="clock-3"></i>${data.last_commit ? relativeTime(data.last_commit) : 'Last commit unknown'}</span>`;
+
+    document.querySelector('#repository-flags').textContent =
+      `${data.archived ? 'Archived' : 'Active'} · ${data.empty_repo ? 'Empty repository' : 'Files detected'} · ${data.visibility || 'Public'}`;
+
+    repositoryCard.classList.remove('d-none');
+    document.querySelector('#deployment-selection').classList.remove('d-none');
+    refreshIcons();
+    showToast('Repository connected', 'check-circle-2');
+
+  } catch (error) {
+    repositoryError.querySelector('.alert-message').textContent = error.message;
+    repositoryError.querySelector('.alert-retry').classList.remove('d-none');
+    repositoryError.classList.remove('d-none');
+  } finally {
+    document.querySelector('#repository-loading').classList.add('d-none');
+    setButtonLoading(button, 'Validate repository', false);
+  }
+});
+
+document.querySelector('#repository-error .alert-retry').addEventListener('click', () => {
+  repositoryForm.requestSubmit();
+});
+
+/* ── Deployment progress (original logic — preserved exactly) ── */
+function renderDeploymentProgress(status) {
+  const order  = ['QUEUED', 'CLONING', 'ANALYZING', 'TEMPLATE_SELECTED', 'PLANNING', 'READY', 'APPROVED'];
+  const active = status === 'RUNNING' ? 'CLONING' : status;
+
+  document.querySelectorAll('.status-step').forEach(step => {
+    const index       = order.indexOf(step.dataset.step);
+    const activeIndex = order.indexOf(active);
+
+    const isComplete = activeIndex >= 0 &&
+      (index < activeIndex || (['READY', 'APPROVED'].includes(active) && index === activeIndex));
+    const isActive   = step.dataset.step === active && !['READY', 'APPROVED'].includes(active);
+
+    step.classList.toggle('step-complete', isComplete);
+    step.classList.toggle('step-active',   isActive);
+
+    const icon = step.querySelector('.step-icon');
+    if (icon) icon.textContent = isComplete ? '✓' : index + 1;
+  });
+}
+
+const DOCTOR_STATUS_LABELS = {
+  STARTED: 'AI Doctor started', CONTEXT_BUILT: 'Building bounded context', AUDITING: 'Auditing',
+  CLEAN: 'Audit clean', KNOWN_ISSUE: 'Known issue detected', DIAGNOSING: 'Diagnosing',
+  PRE_VALIDATING: 'Pre-validating server', REMEDIATING: 'Applying safe fix', POST_VALIDATING: 'Post-validating',
+  DEPLOYMENT_RESUMED: 'Deploying', CANARY_CHECK: 'Canary check', PROMOTING: 'Promoting',
+  RECOVERING: 'Recovering', COLLECTING_EVIDENCE: 'Collecting evidence', USER_ACTION_REQUIRED: 'Waiting for your action',
+  ESCALATED: 'Escalated', VERIFIED: 'Deployment verified', ROLLED_BACK: 'Rolled back', COMPLETED: 'Deployment verified',
+  POLICY_DECISION: 'Policy decision', WAITING_FOR_NEXT_STEP: 'Waiting for next step',
+  UNAVAILABLE: 'Doctor unavailable', FAILED: 'Doctor stopped',
+};
+
+function renderDoctorStatus(doctor, { log = true } = {}) {
+  if (!doctor || !doctor.status) return;
+  document.querySelector('#doctor-status-card')?.classList.remove('d-none');
+  const title = document.querySelector('#doctor-status-title');
+  const badge = document.querySelector('#doctor-status-badge');
+  const detail = document.querySelector('#doctor-status-detail');
+  if (title) title.textContent = DOCTOR_STATUS_LABELS[doctor.status] || doctor.status;
+  if (badge) badge.textContent = doctor.status.replaceAll('_', ' ');
+  if (detail) detail.textContent = doctor.detail || 'The doctor is processing this deployment job.';
+  const report = document.querySelector('#doctor-report');
+  if (report && doctor.report) {
+    const next = doctor.report.nextAction || 'Review the deployment report.';
+    report.classList.remove('d-none');
+    report.innerHTML = `<strong>${escapeHtml(doctor.outcome || 'Doctor report')}</strong><br>${escapeHtml(next)}`;
+  }
+  if (log && !document.querySelector('#execution')?.classList.contains('d-none')) appendDoctorLog(doctor);
+  if (!document.querySelector('#execution')?.classList.contains('d-none')) {
+    setCurrentActivity(`AI Doctor · ${DOCTOR_STATUS_LABELS[doctor.status] || doctor.status}${doctor.detail ? ` · ${doctor.detail}` : ''}`, 'doctor');
+  }
+  refreshIcons();
+}
+
+/* ── Analysis render (original logic — preserved exactly) ────── */
+function renderAnalysis(data) {
+  const analysis = data.analysis;
+  if (!analysis) return;
+
+  const value = key =>
+    analysis[key] === null || analysis[key] === undefined || analysis[key] === ''
+      ? 'Not specified'
+      : analysis[key];
+
+  document.querySelector('#analysis-fields').innerHTML = `
+    <div><strong>Framework</strong>${escapeHtml(value('framework'))}</div>
+    <div><strong>Language</strong>${escapeHtml(value('language'))}</div>
+    <div><strong>Runtime</strong>${escapeHtml(value('runtime'))}</div>
+    <div><strong>Package Manager</strong>${escapeHtml(value('package_manager'))}</div>
+    <div><strong>Build Command</strong><code>${escapeHtml(value('build_cmd'))}</code></div>
+    <div><strong>Start Command</strong><code>${escapeHtml(value('start_cmd'))}</code></div>
+    <div><strong>Port</strong>${escapeHtml(value('port'))}</div>
+    <div><strong>Confidence</strong>${Math.round(Number(value('confidence')) * 100)}%</div>`;
+
+  document.querySelector('#analysis-source').textContent =
+    data.analysis_source === 'groq' ? 'AI Assisted Analysis' : 'Rule Engine Detection';
+
+  document.querySelector('#analysis-result').classList.remove('d-none');
+
+  const framework = value('framework');
+  document.querySelector('#repository-flags').textContent =
+    `Detected Template: ${framework} · Confidence ${Math.round(Number(value('confidence')) * 100)}%`;
+
+  if (Number(value('confidence')) < 0.78) {
+    document.querySelector('#analysis-fields').insertAdjacentHTML(
+      'beforeend',
+      '<div class="alert alert-warning mt-3 mb-0" style="grid-column:1/-1">⚠ Could not confidently detect the project.<br>Possible: FastAPI, Flask, React, Custom</div>'
+    );
+  }
+}
+
+/* ── Poll job (original logic — preserved exactly) ───────────── */
+async function pollJob(jobId) {
+  const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(jobId)}`);
+  const data     = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || 'Could not read deployment status.');
+
+  renderDeploymentProgress(data.status);
+  renderDoctorStatus(data.doctor);
+  if (data.analysis) renderAnalysis(data);
+  if (data.run) await syncRunFromJob(data.run);
+  // Part D: the worker plans automatically once analysis completes.
+  if (data.status === 'PLANNING' && !currentPlan) showPlanPending();
+  if (data.plan) renderDeploymentPlan(data.plan);
+
+  const result = document.querySelector('#job-result');
+  result.innerHTML =
+    `Job ID: <code>${escapeHtml(data.jobId)}</code> ` +
+    `<span class="badge-modern" style="${
+      ['READY', 'APPROVED'].includes(data.status) ? 'color:var(--success);background:color-mix(in srgb,var(--success) 12%,transparent)' :
+      data.status === 'FAILED'  ? 'color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent)'   :
+                                  'color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent)'
+    }">${escapeHtml(data.status)}</span>`;
+
+  if (data.status === 'FAILED') throw new Error(data.error || 'Repository analysis failed.');
+  const doctorFinished = [
+    'WAITING_FOR_NEXT_STEP', 'UNAVAILABLE', 'FAILED', 'USER_ACTION_REQUIRED',
+    'ESCALATED', 'VERIFIED', 'ROLLED_BACK', 'COMPLETED',
+  ];
+  return (data.status === 'READY' || data.status === 'APPROVED') &&
+    (!data.doctor?.status || doctorFinished.includes(data.doctor.status));
+}
+
+/* ── Deployment method selection (Native / Docker) ──────────── */
+let selectedStrategy = null;
+let activeDeploymentJobId = sessionStorage.getItem('sevus-deployment-job-id');
+let strategyChangeMode = false;
+let planReviewBusy = false;
+
+function rememberDeploymentJob(jobId) {
+  activeDeploymentJobId = jobId;
+  sessionStorage.setItem('sevus-deployment-job-id', jobId);
+}
+
+function renderJobStatus(jobId, status) {
+  const result = document.querySelector('#job-result');
+  result.classList.remove('d-none');
+  result.innerHTML =
+    `Job ID: <code>${escapeHtml(jobId)}</code> ` +
+    `<span class="badge-modern" style="${
+      ['READY', 'APPROVED'].includes(status) ? 'color:var(--success);background:color-mix(in srgb,var(--success) 12%,transparent)' :
+      'color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent)'
+    }">${escapeHtml(status)}</span>`;
+}
+
+async function startDeployment(strategy, optionButton) {
+  if (strategyChangeMode) {
+    await changeDeploymentStrategy(strategy, optionButton);
+    return;
+  }
+  if (!repositoryMetadata?.url) {
+    showToast('Reconnect the repository before starting a new deployment.', 'circle-alert');
+    return;
+  }
+  const result   = document.querySelector('#job-result');
+  const deploySteps = document.querySelectorAll('#page-deploy .flow-step');
+  const deployConnectors = document.querySelectorAll('#page-deploy .flow-connector');
+  deploySteps[1]?.classList.remove('is-active');
+  deploySteps[1]?.classList.add('is-complete');
+  deploySteps[2]?.classList.add('is-active');
+  deployConnectors[1]?.classList.add('is-complete');
+  const progress = document.querySelector('#deployment-progress');
+  const options  = document.querySelectorAll('.deployment-option');
+
+  selectedStrategy = strategy;
+  options.forEach(option => {
+    option.classList.toggle('is-selected', option === optionButton);
+    if (!option.disabled) option.disabled = true;
+  });
+
+  document.querySelector('#deployment-result').classList.remove('d-none');
+  result.classList.remove('d-none');
+  progress.classList.remove('d-none');
+  renderDeploymentProgress('QUEUED');
+
+  try {
+    const response = await fetch('/api/deployment-jobs', {
+      method:  'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body:    JSON.stringify({
+        repository_url:      repositoryMetadata.url,
+        repository_metadata: repositoryMetadata,
+        strategy:            strategy,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not queue deployment.');
+    rememberDeploymentJob(data.jobId);
+
+    let finished = false;
+    while (!finished) {
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      finished = await pollJob(data.jobId);
+    }
+
+    showToast('Deployment analysis complete', 'rocket');
+  } catch (error) {
+    result.textContent  = error.message;
+    result.className    = 'small mt-3 text-danger';
+    result.style.color  = 'var(--danger)';
+  } finally {
+    options.forEach(option => {
+      if (option.dataset.strategy) option.disabled = false;
+    });
+  }
+}
+
+async function changeDeploymentStrategy(strategy, optionButton) {
+  if (!activeDeploymentJobId) return;
+  const options = document.querySelectorAll('.deployment-option[data-strategy]');
+  options.forEach(option => {
+    option.classList.toggle('is-selected', option === optionButton);
+    option.disabled = true;
+  });
+  try {
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/strategy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strategy }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not update the deployment strategy.');
+    selectedStrategy = strategy;
+    strategyChangeMode = false;
+    renderDeploymentProgress(data.status);
+    renderJobStatus(data.jobId, data.status);
+    renderDoctorStatus(data.doctor);
+    renderDeploymentPlan(data.plan);
+    showToast('Strategy updated and deployment plan rebuilt', 'route');
+    planCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    options.forEach(option => { option.disabled = false; });
+  }
+}
+
+document.querySelectorAll('.deployment-option[data-strategy]').forEach(option => {
+  option.addEventListener('click', () => startDeployment(option.dataset.strategy, option));
+});
+
+/* ── URL input live validation (enhanced UX) ─────────────────── */
+const urlInput     = document.querySelector('#repository-url');
+const urlValidIcon = document.querySelector('#url-valid-icon');
+
+if (urlInput && urlValidIcon) {
+  urlInput.addEventListener('input', () => {
+    const valid = repositoryUrlLooksValid(urlInput.value);
+    urlValidIcon.innerHTML = urlInput.value
+      ? valid
+        ? '<i data-lucide="check-circle-2" style="color:var(--success);width:17px"></i>'
+        : '<i data-lucide="x-circle" style="color:var(--danger);width:17px"></i>'
+      : '';
+    refreshIcons();
+  });
+}
+
+/* ── Periodic server refresh (original interval — preserved) ─── */
+// Only refresh server list when the servers page is visible
+setInterval(() => {
+  if (!document.querySelector('#page-servers').classList.contains('d-none')) {
+    loadServers();
+  }
+}, 10000);
+
+/* ═══════════════════════════════════════════════════════════════
+   PART D · DEPLOYMENT PLANNING
+   Renders the DeploymentPlan produced by the planning engine.
+   Existing UI logic above is untouched.
+═══════════════════════════════════════════════════════════════ */
+const planCard = document.querySelector('#plan-result');
+
+const STRATEGY_META = {
+  DOCKER:         { icon: 'container',   label: 'Docker' },
+  DOCKER_COMPOSE: { icon: 'layers',      label: 'Docker Compose' },
+  NATIVE:         { icon: 'server-cog',  label: 'Native deployment' },
+};
+
+const ARTIFACT_LABELS = {
+  DOCKERFILE:      'Dockerfile',
+  DOCKER_COMPOSE:  'Docker Compose file',
+  CADDYFILE:       'Caddyfile',
+  NGINX_CONF:      'nginx configuration',
+  SYSTEMD_SERVICE: 'systemd service unit',
+  PROCFILE:        'Procfile',
+};
+
+const STATUS_BADGE = {
+  REUSED:    { cls: 'badge-modern',  icon: 'recycle',      text: 'Reused' },
+  GENERATED: { cls: 'ready-badge',   icon: 'sparkles',     text: 'Generated' },
+  FAILED:    { cls: 'fail-badge',    icon: 'circle-alert', text: 'Failed' },
+};
+
+const SOURCE_TEXT = {
+  EXISTING:    'From repository',
+  TEMPLATE:    'Internal template',
+  LLM:         'LLM fallback',
+  UNAVAILABLE: 'Unavailable',
+};
+
+let currentPlan = null;
+let planPreviewArtifacts = [];
+
+function planLabel(kind) {
+  return ARTIFACT_LABELS[kind] || kind;
+}
+
+function humanDuration(seconds) {
+  const total = Number(seconds) || 0;
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+/* ── Animated progress ─────────────────────────────────────── */
+function setPlanProgress(percent, label, indeterminate = false) {
+  const bar     = document.querySelector('#plan-progress-bar');
+  const caption = document.querySelector('#plan-progress-label');
+  if (!bar || !caption) return;
+  bar.classList.toggle('indeterminate', indeterminate);
+  if (!indeterminate) bar.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  caption.textContent = label;
+}
+
+function showPlanPending() {
+  if (!planCard) return;
+  planCard.classList.remove('d-none');
+  setPlanProgress(0, 'Compiling deployment plan from the repository analysis…', true);
+  document.querySelector('#plan-validity').className = 'badge-modern';
+  document.querySelector('#plan-validity').textContent = 'Planning…';
+}
+
+/* ── Strategy ──────────────────────────────────────────────── */
+function renderPlanStrategy(strategy) {
+  const meta = STRATEGY_META[strategy.strategy] || { icon: 'route', label: strategy.strategy };
+  const chip = (list, cls, prefix) => list.map(kind =>
+    `<span class="${cls}">${escapeHtml(prefix)}${escapeHtml(planLabel(kind))}</span>`).join('');
+
+  document.querySelector('#plan-strategy').innerHTML = `
+    <div class="plan-strategy-top">
+      <div class="plan-strategy-name">
+        <i data-lucide="${meta.icon}"></i>${escapeHtml(meta.label)}
+      </div>
+      <span class="badge-modern">${escapeHtml(strategy.rule_id || '')}</span>
+    </div>
+    <p class="plan-strategy-reason">${escapeHtml(strategy.reason || '')}</p>
+    <div class="plan-strategy-chips">
+      ${chip(strategy.existing_artifacts || [], 'ready-badge', '✓ ')}
+      ${chip(strategy.missing_artifacts  || [], 'warn-badge',  '+ ')}
+    </div>`;
+}
+
+/* ── Summary tiles ─────────────────────────────────────────── */
+function renderPlanSummary(plan) {
+  const s = plan.summary || {};
+  const riskClass = { LOW: 'is-good', MEDIUM: 'is-warn', HIGH: 'is-bad' }[s.highest_risk] || '';
+  const tiles = [
+    { label: 'Steps',      value: s.total_steps ?? 0 },
+    { label: 'Artifacts',  value: s.total_artifacts ?? 0 },
+    { label: 'Generated',  value: s.generated_artifacts ?? 0, cls: 'is-good' },
+    { label: 'Reused',     value: s.reused_artifacts ?? 0 },
+    { label: 'Warnings',   value: s.total_warnings ?? 0, cls: (s.total_warnings ? 'is-warn' : '') },
+    { label: 'Errors',     value: s.total_errors ?? 0,   cls: (s.total_errors ? 'is-bad' : 'is-good') },
+    { label: 'Est. time',  value: humanDuration(s.estimated_duration_seconds) },
+    { label: 'Peak risk',  value: s.highest_risk || 'LOW', cls: riskClass },
+  ];
+  document.querySelector('#plan-summary').innerHTML = tiles.map(t => `
+    <div class="plan-tile">
+      <span class="plan-tile-label">${escapeHtml(t.label)}</span>
+      <span class="plan-tile-value ${t.cls || ''}">${escapeHtml(t.value)}</span>
+    </div>`).join('');
+}
+
+/* ── Artifacts + validation ────────────────────────────────── */
+function renderPlanArtifacts(plan) {
+  const artifacts = plan.artifacts || [];
+  document.querySelector('#plan-artifact-count').textContent =
+    `${artifacts.length} total · ${plan.summary?.generated_artifacts ?? 0} generated`;
+
+  const host = document.querySelector('#plan-artifacts');
+  if (!artifacts.length) {
+    host.innerHTML = '<div class="plan-empty">This strategy does not require any deployment artifacts.</div>';
+    return;
+  }
+
+  host.innerHTML = artifacts.map(a => {
+    const badge = STATUS_BADGE[a.status] || STATUS_BADGE.GENERATED;
+    const v = a.validation;
+    const invalid = v && v.valid === false;
+    const findings = v ? [
+      ...(v.errors   || []).map(m => ({ cls: 'is-error',   icon: 'circle-x',            text: m })),
+      ...(v.warnings || []).map(m => ({ cls: 'is-warning', icon: 'triangle-alert',      text: m })),
+    ] : [];
+
+    const validationBadge = !v
+      ? ''
+      : invalid
+        ? '<span class="fail-badge"><i data-lucide="shield-x"></i>Invalid</span>'
+        : (v.warnings || []).length
+          ? `<span class="warn-badge"><i data-lucide="shield-alert"></i>${v.warnings.length} warning${v.warnings.length > 1 ? 's' : ''}</span>`
+          : '<span class="ready-badge"><i data-lucide="shield-check"></i>Validated</span>';
+
+    return `
+      <div class="plan-artifact ${invalid ? 'is-invalid' : ''}">
+        <div class="plan-artifact-top">
+          <div class="plan-artifact-name">
+            <i data-lucide="file-code-2"></i>${escapeHtml(planLabel(a.kind))}
+          </div>
+          <div class="plan-artifact-badges">
+            <span class="${badge.cls}"><i data-lucide="${badge.icon}"></i>${escapeHtml(badge.text)}</span>
+            ${validationBadge}
+          </div>
+        </div>
+        <div class="plan-artifact-path">${escapeHtml(a.path)}</div>
+        <div class="plan-artifact-note">
+          ${escapeHtml(a.note || '')}
+          ${a.size_bytes ? ` · ${escapeHtml(a.size_bytes)} bytes · ${escapeHtml(SOURCE_TEXT[a.source] || a.source)}` : ''}
+        </div>
+        ${findings.length ? `<div class="plan-findings">${findings.map(f => `
+          <div class="plan-finding ${f.cls}"><i data-lucide="${f.icon}"></i><span>${escapeHtml(f.text)}</span></div>`).join('')}</div>` : ''}
+      </div>`;
+  }).join('');
+}
+
+/* ── Resource assignment ───────────────────────────────────── */
+function renderPlanResources(plan) {
+  const r = plan.resources || {};
+  document.querySelector('#plan-resource-badge').textContent =
+    r.reused_allocation ? 'Reused allocation' : 'New allocation';
+
+  const volumes  = (r.volumes || []).map(v => `${v.name} → ${v.target}`).join(', ') || 'None';
+  const networks = (r.networks || []).join(', ') || 'Default';
+
+  const rows = [
+    ['Service name',      r.service_name],
+    ['Container name',    r.container_name],
+    ['Image name',        r.image_name],
+    ['Application port',  r.app_port],
+    ['Published host port', r.host_port],
+    ['Reverse proxy host', r.reverse_proxy_host],
+    ['Deployment path',   r.deployment_path],
+    ['Release directory', r.release_directory],
+    ['Current symlink',   r.current_symlink],
+    ['Environment file',  r.env_file_path],
+    ['Health check path', r.health_check_path],
+    ['Networks',          networks],
+    ['Volumes',           volumes],
+  ];
+
+  document.querySelector('#plan-resources').innerHTML = rows.map(([label, value]) => `
+    <div>
+      <strong>${escapeHtml(label)}</strong>
+      <code>${escapeHtml(value ?? 'Not assigned')}</code>
+    </div>`).join('');
+}
+
+/* ── Deployment timeline ───────────────────────────────────── */
+function renderPlanTimeline(plan) {
+  const steps = plan.steps || [];
+  document.querySelector('#plan-step-count').textContent =
+    `${steps.length} operations · ${humanDuration(plan.summary?.estimated_duration_seconds)}`;
+
+  document.querySelector('#plan-timeline').innerHTML = steps.map((step, index) => `
+    <li class="plan-step risk-${escapeHtml((step.risk || 'LOW').toLowerCase())}"
+        style="animation-delay:${Math.min(index * 45, 500)}ms">
+      <div class="plan-step-top">
+        <span class="plan-step-title">${index + 1}. ${escapeHtml(step.title)}</span>
+        <span class="plan-step-id">${escapeHtml(step.id)}</span>
+      </div>
+      <p class="plan-step-desc">${escapeHtml(step.description)}</p>
+      <div class="plan-step-meta">
+        <span><i></i>Timeout ${escapeHtml(humanDuration(step.timeout_seconds))}</span>
+        <span class="risk-pill risk-${escapeHtml((step.risk || 'LOW').toLowerCase())}">Risk ${escapeHtml(step.risk || 'LOW')}</span>
+        <span>Depends on ${escapeHtml((step.dependencies || []).join(', ') || 'nothing')}</span>
+      </div>
+      <div class="plan-step-rollback"><strong>Rollback</strong> ${escapeHtml(step.rollback)}</div>
+    </li>`).join('');
+}
+
+/* ── Warnings & errors ─────────────────────────────────────── */
+function renderPlanWarnings(plan) {
+  const host = document.querySelector('#plan-warnings');
+  const errors   = plan.errors   || [];
+  const warnings = plan.warnings || [];
+  if (!errors.length && !warnings.length) {
+    host.classList.add('d-none');
+    host.innerHTML = '';
+    return;
+  }
+  host.classList.remove('d-none');
+  host.innerHTML = [
+    ...errors.map(m => `<div class="plan-alert is-error"><i data-lucide="circle-x"></i><span>${escapeHtml(m)}</span></div>`),
+    ...warnings.map(m => `<div class="plan-alert is-warning"><i data-lucide="triangle-alert"></i><span>${escapeHtml(m)}</span></div>`),
+  ].join('');
+}
+
+/* ── Artifact preview (tabbed) ─────────────────────────────── */
+function selectPlanPreview(index) {
+  const artifact = planPreviewArtifacts[index];
+  if (!artifact) return;
+  document.querySelector('#plan-preview-body').textContent = artifact.content || '';
+  document.querySelectorAll('#plan-preview-tabs .plan-tab').forEach((tab, i) => {
+    tab.classList.toggle('active', i === index);
+    tab.setAttribute('aria-selected', i === index ? 'true' : 'false');
+  });
+}
+
+function renderPlanPreview(plan) {
+  planPreviewArtifacts = (plan.artifacts || []).filter(a => a.content);
+  const block = document.querySelector('#plan-preview-block');
+  if (!planPreviewArtifacts.length) {
+    block.classList.add('d-none');
+    return;
+  }
+  block.classList.remove('d-none');
+  document.querySelector('#plan-preview-tabs').innerHTML = planPreviewArtifacts.map((a, i) => `
+    <button type="button" class="plan-tab ${i === 0 ? 'active' : ''}" role="tab"
+      data-preview-index="${i}" aria-selected="${i === 0}">${escapeHtml(planLabel(a.kind))}</button>`).join('');
+  selectPlanPreview(0);
+}
+
+document.addEventListener('click', event => {
+  const tab = event.target.closest('[data-preview-index]');
+  if (!tab) return;
+  selectPlanPreview(Number(tab.dataset.previewIndex));
+});
+
+document.addEventListener('click', event => {
+  const toggle = event.target.closest('.plan-block-toggle');
+  if (!toggle) return;
+  const content = document.querySelector(`#${toggle.getAttribute('aria-controls')}`);
+  if (!content) return;
+  const expanded = toggle.getAttribute('aria-expanded') === 'true';
+  toggle.setAttribute('aria-expanded', String(!expanded));
+  toggle.querySelector('.plan-toggle-label').textContent = expanded ? 'Show more' : 'Show less';
+  content.hidden = expanded;
+});
+
+/* ── Main render ───────────────────────────────────────────── */
+/* Environment schema: the response is names/metadata only; values never return. */
+let environmentReport = null;
+
+function environmentBadge(report) {
+  if (!report) return { cls: 'badge-modern', text: 'Loading' };
+  if (report.missing?.length) return { cls: 'warn-badge', text: `${report.missing.length} value(s) needed` };
+  return { cls: 'ready-badge', text: 'Ready' };
+}
+
+function environmentField(variable) {
+  const valueType = variable.is_secret ? 'password' : 'text';
+  const label = variable.label || variable.name;
+  const placeholder = `Enter ${label.toLowerCase()}`;
+  return `
+    <div class="environment-field">
+      <div class="environment-field-head"><label for="env-${escapeHtml(variable.name)}">${escapeHtml(variable.label || variable.name)} is missing</label></div>
+      <input id="env-${escapeHtml(variable.name)}" data-env-name="${escapeHtml(variable.name)}" type="${valueType}" autocomplete="off" placeholder="${escapeHtml(placeholder)}">
+      <div class="environment-meta">${escapeHtml(variable.is_secret ? 'Secure value — stored encrypted, never displayed again.' : 'Value is stored encrypted.')}</div>
+    </div>`;
+}
+
+function addManualEnvironmentField() {
+  const fields = document.querySelector('#environment-fields');
+  if (!fields) return;
+  const key = `manual-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  fields.insertAdjacentHTML('beforeend', `
+    <div class="environment-field environment-manual" data-manual-env="${key}">
+      <label>Name<input data-env-manual-name type="text" autocomplete="off" placeholder="VARIABLE_NAME"></label>
+      <label>Value<input data-env-manual-value type="password" autocomplete="off" placeholder="Enter securely"></label>
+      <button class="button button-ghost button-sm" data-remove-manual-env="${key}" type="button"><i data-lucide="x"></i><span>Remove</span></button>
+    </div>`);
+  refreshIcons();
+}
+
+function renderEnvironment(report) {
+  const block = document.querySelector('#environment-setup');
+  const fields = document.querySelector('#environment-fields');
+  const state = document.querySelector('#environment-state');
+  const intro = document.querySelector('#environment-intro');
+  if (!block || !fields || !state || !intro) return;
+  environmentReport = report;
+
+  const missing = report?.missing || [];
+  const missingVariables = (report?.variables || []).filter(v => missing.includes(v.name));
+
+  if (!missingVariables.length) {
+    block.classList.add('d-none');
+    return;
+  }
+
+  block.classList.remove('d-none');
+  const badge = environmentBadge(report);
+  state.className = badge.cls;
+  state.textContent = badge.text;
+  fields.innerHTML = missingVariables.map(environmentField).join('');
+  intro.textContent = missing.length === 1
+    ? `A required value is missing. Enter it below to continue deployment.`
+    : `${missing.length} required values are missing. Enter them below to continue deployment.`;
+  document.querySelector('#environment-note').textContent =
+    'Values are encrypted at rest and are never shown in the plan, event stream, or logs.';
+  refreshIcons();
+}
+
+async function loadEnvironmentSchema() {
+  if (!activeDeploymentJobId) return;
+  const expectedJob = activeDeploymentJobId;
+  try {
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(expectedJob)}/environment`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not load environment setup.');
+    if (expectedJob === activeDeploymentJobId) renderEnvironment(data.environment);
+  } catch (error) {
+    const block = document.querySelector('#environment-setup');
+    if (block) block.classList.add('d-none');
+    console.error('Could not load environment schema:', error);
+  }
+}
+
+document.querySelector('#environment-add')?.addEventListener('click', addManualEnvironmentField);
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-remove-manual-env]');
+  if (button) button.closest('[data-manual-env]')?.remove();
+});
+
+document.querySelector('#environment-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!activeDeploymentJobId) return;
+  const button = document.querySelector('#environment-save');
+  const values = {};
+  document.querySelectorAll('[data-env-name]').forEach(input => {
+    if (input.value) values[input.dataset.envName] = input.value;
+  });
+  document.querySelectorAll('[data-manual-env]').forEach(row => {
+    const name = row.querySelector('[data-env-manual-name]')?.value.trim();
+    const value = row.querySelector('[data-env-manual-value]')?.value;
+    if (name && value) values[name] = value;
+  });
+  setButtonLoading(button, 'Saving\u2026', true);
+  try {
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/environment`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not save environment values.');
+    renderEnvironment(data.environment);
+    showToast(data.environment.missing?.length ? 'Saved securely; required values are still missing' : 'Environment values saved securely', 'lock-keyhole');
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    setButtonLoading(button, button.dataset.defaultText || 'Save securely', false);
+  }
+});
+
+function renderDeploymentPlan(plan) {
+  if (!plan || !planCard) return;
+  currentPlan = plan;
+  planCard.classList.remove('d-none');
+
+  const validity = document.querySelector('#plan-validity');
+  if (plan.valid) {
+    validity.className = 'ready-badge';
+    validity.innerHTML = '<i data-lucide="check"></i> Valid plan';
+  } else {
+    validity.className = 'fail-badge';
+    validity.innerHTML = '<i data-lucide="circle-alert"></i> Needs attention';
+  }
+
+  renderPlanStrategy(plan.strategy || {});
+  renderPlanSummary(plan);
+  renderPlanArtifacts(plan);
+  renderPlanResources(plan);
+  renderPlanTimeline(plan);
+  renderPlanWarnings(plan);
+  renderPlanPreview(plan);
+  renderPlanReview(plan);
+  loadEnvironmentSchema();
+  document.querySelector('#plan-json-body').textContent = JSON.stringify(plan, null, 2);
+
+  setPlanProgress(100, `Plan ${plan.plan_id} compiled · ${plan.steps?.length || 0} operations ready`, false);
+  refreshIcons();
+}
+
+function renderPlanReview(plan) {
+  const review = document.querySelector('#plan-review');
+  const approve = document.querySelector('#plan-approve');
+  const change = document.querySelector('#plan-change-strategy');
+  const status = document.querySelector('#plan-review-status');
+  if (!review || !approve || !change || !status) return;
+
+  const approved = document.querySelector('#job-result')?.textContent.includes('APPROVED');
+  review.classList.toggle('d-none', !activeDeploymentJobId);
+  approve.disabled = !plan.valid || approved || planReviewBusy;
+  change.disabled = approved || planReviewBusy;
+  status.textContent = approved
+    ? 'Plan approved. It is ready for the next deployment phase; no deployment has started.'
+    : plan.valid
+      ? 'Confirm this plan before the next deployment phase.'
+      : 'Resolve the plan issues before it can be approved.';
+  approve.querySelector('span').textContent = approved ? 'Approved' : 'Approve';
+  refreshIcons();
+}
+
+document.querySelector('#plan-change-strategy')?.addEventListener('click', () => {
+  if (!activeDeploymentJobId || planReviewBusy) return;
+  strategyChangeMode = true;
+  currentPlan = null;
+  planCard.classList.add('d-none');
+  document.querySelector('#deployment-selection').classList.remove('d-none');
+  document.querySelectorAll('.deployment-option[data-strategy]').forEach(option => {
+    option.classList.remove('is-selected');
+    option.disabled = false;
+  });
+  document.querySelector('#deployment-selection').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  showToast('Select a strategy to rebuild the plan', 'undo-2');
+});
+
+async function showProviderAdapter() {
+  const serverId = sessionStorage.getItem('sevus-connected-server-id');
+  if (!serverId) return;
+  const response = await fetch(`/api/servers/${encodeURIComponent(serverId)}/provider-adapter`);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.detail || 'Could not open the Provider Adapter.');
+  const status = String(data.provider_status || 'UNKNOWN').replace('_', ' ');
+  document.querySelector('#provider-adapter-summary').innerHTML = [
+    `<span><strong>Provider:</strong> ${escapeHtml(data.provider)}</span>`,
+    `<span><strong>Status:</strong> ${escapeHtml(status)}</span>`,
+    `<span><strong>Server:</strong> ${escapeHtml(data.connection_status === 'READY' ? 'Connected' : data.connection_status)}</span>`,
+  ].join('');
+  document.querySelector('#provider-adapter-steps').innerHTML = (data.steps || []).map((step, index) => `
+    <li class="plan-step"><div class="plan-step-top"><span class="plan-step-title">${index + 21}. ${escapeHtml(step.title)}</span><span class="ready-badge">${escapeHtml(step.status)}</span></div></li>`).join('');
+  const adapter = document.querySelector('#provider-adapter');
+  adapter.classList.remove('d-none');
+  adapter.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  refreshIcons();
+}
+
+document.querySelector('#plan-approve')?.addEventListener('click', async event => {
+  if (!activeDeploymentJobId || !currentPlan?.valid || planReviewBusy) return;
+  const button = event.currentTarget;
+  planReviewBusy = true;
+  setButtonLoading(button, 'Approving…', true);
+  document.querySelector('#plan-change-strategy').disabled = true;
+  try {
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/approve`, {
+      method: 'POST',
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not approve the deployment plan.');
+    renderDeploymentProgress(data.status);
+    renderJobStatus(data.jobId, data.status);
+    renderDoctorStatus(data.doctor);
+    await showProviderAdapter();
+    // Gate 1 has closed, so the execution phase becomes available.
+    showExecution();
+    resetExecutionView();
+    setRunStatus('NONE');
+    void watchApprovedJob(activeDeploymentJobId);
+    showToast('Plan approved. Provider Adapter is ready.', 'shield-check');
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    planReviewBusy = false;
+    setButtonLoading(button, 'Approving…', false);
+    renderPlanReview(currentPlan);
+  }
+});
+
+/* ── Copy & download ───────────────────────────────────────── */
+document.querySelector('#plan-copy')?.addEventListener('click', async () => {
+  if (!currentPlan) return;
+  await navigator.clipboard.writeText(JSON.stringify(currentPlan, null, 2));
+  showToast('Deployment plan JSON copied', 'copy-check');
+});
+
+document.querySelector('#plan-preview-copy')?.addEventListener('click', async () => {
+  const body = document.querySelector('#plan-preview-body').textContent;
+  if (!body) return;
+  await navigator.clipboard.writeText(body);
+  showToast('Artifact copied to clipboard', 'copy-check');
+});
+
+document.querySelector('#plan-download')?.addEventListener('click', () => {
+  if (!currentPlan) return;
+  const blob = new Blob([JSON.stringify(currentPlan, null, 2)], { type: 'application/json' });
+  const url  = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `deployment-plan-${currentPlan.plan_id}.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  showToast('Deployment plan downloaded', 'download');
+});
+
+async function restoreDeploymentReview() {
+  if (!activeDeploymentJobId) return;
+  try {
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !['READY', 'APPROVED'].includes(data.status) || !data.plan) {
+      sessionStorage.removeItem('sevus-deployment-job-id');
+      activeDeploymentJobId = null;
+      return;
+    }
+    document.querySelector('#deployment-result').classList.remove('d-none');
+    document.querySelector('#deployment-progress').classList.remove('d-none');
+    renderJobStatus(data.jobId, data.status);
+    renderDeploymentProgress(data.status);
+    renderDoctorStatus(data.doctor);
+    if (data.analysis) renderAnalysis(data);
+    renderDeploymentPlan(data.plan);
+    if (data.status === 'APPROVED') showProviderAdapter().catch(() => {});
+  } catch (_) {
+    // Keep the existing first-run UI available if restoring an older job fails.
+  }
+}
+
+restoreDeploymentReview();
+
+/* ═══════════════════════════════════════════════════════════════
+   PART E · DEPLOYMENT EXECUTION
+   Capability scan -> project transfer -> project validation -> steps.
+   Reads the run API and the redacted SSE event stream. Existing UI
+   logic above is untouched.
+═══════════════════════════════════════════════════════════════ */
+const execSection  = document.querySelector('#execution');
+const execStatus   = document.querySelector('#exec-status');
+const execStartBtn = document.querySelector('#exec-start');
+const execRetryBtn = document.querySelector('#exec-retry');
+const execPreflightBtn = document.querySelector('#exec-preflight');
+const execCancelBtn = document.querySelector('#exec-cancel');
+const execLog      = document.querySelector('#exec-log');
+
+let activeRunId  = sessionStorage.getItem('sevus-run-id');
+let execStream   = null;
+let execLastSeq  = 0;
+let execLogLines = 0;
+let execHydratedRunId = null;
+let doctorLogMarker = '';
+
+const STAGE_ORDER = ['SSH', 'CAPABILITY', 'TRANSFER', 'VALIDATION', 'EXECUTION'];
+
+// The only steps that build the application. Preflight validation never builds.
+const BUILD_STEP_IDS = ['BUILD_IMAGE', 'BUILD_APPLICATION'];
+
+const RUN_STATUS_STYLE = {
+  NONE:      { cls: 'badge-modern', text: 'Not started' },
+  SUCCEEDED: { cls: 'ready-badge',  text: 'Deployed' },
+  FAILED:    { cls: 'fail-badge',   text: 'Failed' },
+  BLOCKED:   { cls: 'warn-badge',   text: 'Stopped at a gate' },
+  NEEDS_ENVIRONMENT: { cls: 'warn-badge', text: 'Environment values needed' },
+  RUNNING:   { cls: 'badge-modern', text: 'Running' },
+  PENDING:   { cls: 'badge-modern', text: 'Starting' },
+};
+
+function showExecution() {
+  if (execSection) execSection.classList.remove('d-none');
+}
+
+function setStage(stage, state, note) {
+  const row = document.querySelector(`.exec-stage[data-stage="${stage}"]`);
+  if (!row) return;
+  row.classList.remove('is-active', 'is-done', 'is-failed', 'is-warn');
+  if (state) row.classList.add(state);
+  const icon = { 'is-done': 'check', 'is-active': 'loader', 'is-failed': 'x', 'is-warn': 'triangle-alert' }[state] || 'minus';
+  row.querySelector('.exec-stage-mark').innerHTML = `<i data-lucide="${icon}"></i>`;
+  if (note !== undefined) row.querySelector('.exec-stage-note').textContent = note;
+  if (state === 'is-active') {
+    const title = row.querySelector('strong')?.textContent || stage;
+    setCurrentActivity(`${title} · ${note || 'In progress'}`, 'deployment');
+  }
+  refreshIcons();
+}
+
+function setCurrentActivity(message, source = 'deployment') {
+  const host = document.querySelector('#exec-current-stage');
+  const label = document.querySelector('#exec-current-stage-label');
+  if (!host || !label) return;
+  label.textContent = message || 'Waiting for deployment to start';
+  host.dataset.source = source;
+  host.classList.toggle('is-doctor', source === 'doctor');
+  host.querySelector('svg')?.classList.toggle('is-static', source !== 'deployment');
+}
+
+function resetExecutionView({ preserveLog = false } = {}) {
+  STAGE_ORDER.forEach(stage => setStage(stage, null, 'Waiting'));
+  document.querySelector('#exec-blocked').classList.add('d-none');
+  document.querySelector('#exec-blocked-list').innerHTML = '';
+  document.querySelector('#exec-steps').innerHTML = '';
+  document.querySelector('#exec-steps-block').classList.add('d-none');
+  document.querySelector('#exec-transfer-block').classList.add('d-none');
+  if (!preserveLog) {
+    execLog.innerHTML = '';
+    execLastSeq = 0;
+    execLogLines = 0;
+    doctorLogMarker = '';
+  } else {
+    execLastSeq = 0;
+  }
+  execHydratedRunId = null;
+  setCurrentActivity('Waiting for deployment to start');
+  execRetryBtn.classList.add('d-none');
+  execCancelBtn?.classList.add('d-none');
+}
+
+function setRunStatus(status) {
+  const style = RUN_STATUS_STYLE[status] || { cls: 'badge-modern', text: status || 'Not started' };
+  execStatus.className = style.cls;
+  execStatus.textContent = style.text;
+  const finished = ['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(status);
+  execStartBtn.classList.toggle('d-none', Boolean(status) && !['NONE', 'NEEDS_ENVIRONMENT'].includes(status));
+  execRetryBtn.classList.toggle('d-none', !['FAILED', 'BLOCKED'].includes(status));
+  execCancelBtn?.classList.toggle('d-none', !['PENDING', 'RUNNING'].includes(status));
+  // Preflight is read-only, so it stays available except while a run holds the
+  // session open.
+  execPreflightBtn?.classList.toggle('d-none', ['PENDING', 'RUNNING'].includes(status));
+  return finished;
+}
+
+/* ── Blocked gate: the actionable reason, never just "failed" ── */
+function renderBlocked(title, message, items) {
+  const host = document.querySelector('#exec-blocked');
+  document.querySelector('#exec-blocked-title').textContent = title;
+  document.querySelector('#exec-blocked-message').textContent = message || '';
+  document.querySelector('#exec-blocked-list').innerHTML = (items || [])
+    .map(item => `<li>${escapeHtml(item)}</li>`).join('');
+  host.classList.remove('d-none');
+  refreshIcons();
+}
+
+/* ── Transferred release summary ── */
+function renderTransfer(transfer) {
+  if (!transfer) return;
+  const block = document.querySelector('#exec-transfer-block');
+  block.classList.remove('d-none');
+  document.querySelector('#exec-transfer-badge').textContent =
+    `${transfer.total_files || 0} files · ${Math.round((transfer.total_bytes || 0) / 1024)} KB`;
+
+  const categories = Object.entries(transfer.categories || {});
+  const tiles = [
+    ['Commit', (transfer.commit_sha || '').slice(0, 12) || '—'],
+    ['Project files', transfer.repository_files || 0],
+    ['Generated artifacts', transfer.artifact_files || 0],
+    ['Withheld paths', transfer.excluded_count || 0],
+  ];
+  document.querySelector('#exec-transfer').innerHTML = `
+    <div class="exec-transfer-tiles">
+      ${tiles.map(([label, value]) => `
+        <div class="plan-tile">
+          <span class="plan-tile-label">${escapeHtml(label)}</span>
+          <span class="plan-tile-value">${escapeHtml(value)}</span>
+        </div>`).join('')}
+    </div>
+    ${categories.length ? `<div class="exec-transfer-cats">
+      ${categories.map(([name, count]) => `<span class="fact-chip">${escapeHtml(name)} · ${count}</span>`).join('')}
+    </div>` : ''}
+    <div class="exec-transfer-path"><strong>Release directory</strong> <code>${escapeHtml(transfer.release_directory || '—')}</code></div>
+    ${(transfer.warnings || []).map(w => `<div class="plan-finding is-warning"><i data-lucide="triangle-alert"></i><span>${escapeHtml(w)}</span></div>`).join('')}`;
+  refreshIcons();
+}
+
+/* ── Per-step results ── */
+const STEP_STYLE = {
+  SUCCEEDED: { cls: 'is-done',    icon: 'check' },
+  FAILED:    { cls: 'is-failed',  icon: 'x' },
+  SKIPPED:   { cls: 'is-skipped', icon: 'minus' },
+  RUNNING:   { cls: 'is-active',  icon: 'loader' },
+};
+
+function upsertStep(stepId, title, outcome, note, extra) {
+  const host = document.querySelector('#exec-steps');
+  document.querySelector('#exec-steps-block').classList.remove('d-none');
+  const style = STEP_STYLE[outcome] || STEP_STYLE.RUNNING;
+  const existing = host.querySelector(`[data-step-id="${stepId}"]`);
+  const html = `
+    <li class="exec-step ${style.cls}" data-step-id="${escapeHtml(stepId)}">
+      <span class="exec-step-mark"><i data-lucide="${style.icon}"></i></span>
+      <div class="exec-step-body">
+        <div class="exec-step-top">
+          <span class="exec-step-title">${escapeHtml(title || stepId)}</span>
+          ${extra ? `<span class="exec-step-meta">${escapeHtml(extra)}</span>` : ''}
+        </div>
+        ${note ? `<p class="exec-step-note">${escapeHtml(note)}</p>` : ''}
+      </div>
+    </li>`;
+  if (existing) existing.outerHTML = html;
+  else host.insertAdjacentHTML('beforeend', html);
+  document.querySelector('#exec-steps-badge').textContent =
+    `${host.querySelectorAll('.exec-step.is-done, .exec-step.is-skipped').length}/${host.children.length}`;
+  refreshIcons();
+}
+
+/* ── Transparency log ── */
+const LOG_LEVEL_CLASS = { ERROR: 'is-error', WARN: 'is-warning', INFO: '' };
+
+function appendLog(event) {
+  if (!event) return;
+  const time = event.created_at ? new Date(event.created_at).toLocaleTimeString() : '';
+  execLog.insertAdjacentHTML('beforeend', `
+    <div class="exec-log-line ${LOG_LEVEL_CLASS[event.level] || ''}">
+      <span class="exec-log-time">${escapeHtml(time)}</span>
+      <span class="exec-log-type">${escapeHtml(event.type || '')}</span>
+      <span class="exec-log-msg">${escapeHtml(event.message || '')}</span>
+    </div>`);
+  execLogLines += 1;
+  document.querySelector('#exec-log-badge').textContent = `${execLogLines} events`;
+  if (!execLog.hidden) execLog.scrollTop = execLog.scrollHeight;
+}
+
+function appendDoctorLog(doctor) {
+  if (!doctor?.status || !execLog) return;
+  const marker = `${doctor.updated_at || ''}|${doctor.status}|${doctor.detail || ''}`;
+  if (marker === doctorLogMarker) return;
+  doctorLogMarker = marker;
+  const terminal = ['FAILED', 'ESCALATED', 'USER_ACTION_REQUIRED'].includes(doctor.status);
+  appendLog({
+    created_at: doctor.updated_at,
+    type: `doctor.${doctor.status.toLowerCase()}`,
+    level: terminal ? 'ERROR' : 'INFO',
+    message: `${DOCTOR_STATUS_LABELS[doctor.status] || doctor.status}${doctor.detail ? `: ${doctor.detail}` : ''}`,
+  });
+}
+
+/* ── Event -> UI mapping ── */
+function applyEvent(event) {
+  if (!event || event.seq <= execLastSeq) return;
+  execLastSeq = event.seq;
+  appendLog(event);
+
+  switch (event.type) {
+    case 'job.start':
+      setStage('SSH', 'is-active', 'Connecting');
+      break;
+    case 'ssh.connected':
+      setStage('SSH', 'is-done', event.data?.user ? `Connected as ${event.data.user}` : 'Connected');
+      break;
+    case 'ssh.host_key_changed':
+      setStage('SSH', 'is-warn', 'Host key changed');
+      break;
+    case 'ssh.host_key_rejected':
+      setStage('SSH', 'is-failed', 'Host key does not match — deployment stopped');
+      break;
+    case 'ssh.host_key_trusted':
+      setStage('SSH', 'is-done', 'Connected · host key now trusted');
+      break;
+    case 'capability.start':
+      setStage('CAPABILITY', 'is-active', 'Scanning');
+      break;
+    case 'capability.end':
+      setStage('CAPABILITY', event.level === 'ERROR' ? 'is-failed' : 'is-done', event.message);
+      break;
+    case 'transfer.start':
+      setStage('TRANSFER', 'is-active', 'Transferring');
+      break;
+    case 'transfer.pack':
+      setStage('TRANSFER', 'is-active', `Packing ${event.data?.files || 0} files`);
+      break;
+    case 'transfer.done':
+      setStage('TRANSFER', 'is-done', `${event.data?.files || 0} files delivered`);
+      break;
+    case 'validation.start':
+      setStage('VALIDATION', 'is-active', 'Running preflight checks');
+      break;
+    case 'validation.end':
+      setStage('VALIDATION', event.level === 'ERROR' ? 'is-failed' : 'is-done',
+        event.level === 'ERROR' ? 'Preflight validation failed' : 'Preflight validation passed');
+      break;
+    case 'execution.start':
+      setStage('EXECUTION', 'is-active', 'Running steps');
+      break;
+    case 'step.start':
+      upsertStep(event.step_id, event.data?.title, 'RUNNING', '',
+        event.data?.detached ? 'detached' : '');
+      break;
+    case 'step.end':
+      upsertStep(
+        event.step_id, event.data?.title, event.data?.outcome, event.data?.note,
+        event.data?.duration_seconds ? `${event.data.duration_seconds}s` : '',
+      );
+      // The build happens once, here — never during preflight validation.
+      if (BUILD_STEP_IDS.includes(event.step_id) && event.data?.outcome === 'SUCCEEDED') {
+        setStage('EXECUTION', 'is-active', 'Build completed successfully');
+      }
+      break;
+    case 'done':
+      setStage('EXECUTION', 'is-done', 'All steps complete');
+      setCurrentActivity('Deployment complete', 'deployment');
+      break;
+    case 'doctor.status': {
+      const doctor = {
+        status: event.data?.status,
+        detail: event.data?.detail || event.message,
+        updated_at: event.created_at,
+      };
+      doctorLogMarker = `${doctor.updated_at || ''}|${doctor.status}|${doctor.detail || ''}`;
+      renderDoctorStatus(doctor, { log: false });
+      setCurrentActivity(`AI Doctor · ${DOCTOR_STATUS_LABELS[doctor.status] || doctor.status}${doctor.detail ? ` · ${doctor.detail}` : ''}`, 'doctor');
+      break;
+    }
+    case 'doctor.result':
+      setCurrentActivity(`AI Doctor · ${event.message || 'Final report ready'}`, 'doctor');
+      break;
+    case 'error':
+      setCurrentActivity(`Deployment stopped · ${event.message || 'See the deployment log for details.'}`, 'deployment');
+      break;
+    case 'blocked':
+      setCurrentActivity(`Deployment blocked · ${event.message || 'A deployment gate is closed.'}`, 'deployment');
+      break;
+    default:
+      break;
+  }
+}
+
+/* ── Run state rendering (used for both restore and completion) ── */
+function renderRun(run) {
+  if (!run) return false;
+  activeRunId = run.run_id;
+  showExecution();
+  const finished = setRunStatus(run.status);
+
+  if (run.transfer) renderTransfer(run.transfer);
+  (run.execution?.steps || []).forEach(step => upsertStep(
+    step.step_id, step.title, step.outcome, step.note,
+    step.duration_seconds ? `${step.duration_seconds}s` : '',
+  ));
+
+  if (run.status === 'BLOCKED') {
+    const capability = run.capability;
+    const validation = run.validation;
+    const blockedOnCapability = capability && capability.outcome === 'FAIL';
+    renderBlocked(
+      blockedOnCapability ? 'Server requirements not met' : 'The transferred project has errors',
+      run.error || '',
+      blockedOnCapability ? (capability.required_upgrades || []) : (validation?.failures || []),
+    );
+    setStage(blockedOnCapability ? 'CAPABILITY' : 'VALIDATION', 'is-failed', 'Blocked');
+  } else if (run.status === 'NEEDS_ENVIRONMENT') {
+    setStage('TRANSFER', 'is-failed', 'Environment values needed');
+    setCurrentActivity('Waiting for required environment values', 'deployment');
+    loadEnvironmentSchema();
+  } else if (run.status === 'FAILED') {
+    renderBlocked('Deployment failed', run.error || '', run.execution?.failed_step_id
+      ? [`Failed step: ${run.execution.failed_step_id}`] : []);
+    setCurrentActivity(`Deployment failed · ${run.error || 'See the deployment log for details.'}`, 'deployment');
+  } else if (run.status === 'BLOCKED') {
+    setCurrentActivity(`Deployment blocked · ${run.error || 'A deployment gate is closed.'}`, 'deployment');
+  }
+  return finished;
+}
+
+/* ── SSE subscription ── */
+function subscribeRun(runId) {
+  if (execStream) { execStream.close(); execStream = null; }
+  execStream = new EventSource(`/api/deployment-runs/${encodeURIComponent(runId)}/events?after=${execLastSeq}`);
+
+  const handle = message => {
+    let event = null;
+    try { event = JSON.parse(message.data); } catch (_) { return; }
+    applyEvent(event);
+    if (['done', 'error', 'blocked'].includes(event.type)) {
+      execStream.close();
+      execStream = null;
+      refreshRun(runId);
+    }
+  };
+
+  // Named SSE events need explicit listeners; onmessage only sees unnamed ones.
+  ['job.start', 'ssh.connected', 'ssh.host_key_changed', 'ssh.host_key_rejected', 'ssh.host_key_trusted',
+   'capability.start', 'capability.check',
+   'capability.end', 'transfer.start', 'transfer.fetch', 'transfer.pack', 'file.write',
+   'transfer.done', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
+   'execution.start', 'step.start', 'step.retry', 'step.end', 'doctor.status', 'doctor.result', 'done', 'error', 'blocked',
+  ].forEach(name => execStream.addEventListener(name, handle));
+  execStream.onmessage = handle;
+  execStream.onerror = () => {
+    // The browser retries automatically; a closed run is reconciled by polling.
+    if (execStream && execStream.readyState === EventSource.CLOSED) {
+      execStream = null;
+      refreshRun(runId);
+    }
+  };
+}
+
+async function refreshRun(runId) {
+  try {
+    const response = await fetch(`/api/deployment-runs/${encodeURIComponent(runId)}?after=${execLastSeq}`);
+    if (!response.ok) return;
+    const run = await response.json();
+    (run.events || []).forEach(applyEvent);
+    renderRun(run);
+    if (run.status === 'SUCCEEDED') showToast('Deployment complete', 'rocket');
+    if (run.status === 'FAILED')    showToast('Deployment failed — see the reason below', 'circle-alert');
+    if (run.status === 'BLOCKED')   showToast('Deployment stopped before any change', 'octagon-alert');
+    if (run.status === 'NEEDS_ENVIRONMENT') showToast('Required environment values are missing — enter them below to resume', 'key-round');
+  } catch (error) {
+    console.error('Could not refresh deployment run:', error);
+  }
+}
+
+async function attachRun(runId) {
+  if (!runId) return;
+  if (execHydratedRunId === runId) {
+    await refreshRun(runId);
+    return;
+  }
+  const response = await fetch(`/api/deployment-runs/${encodeURIComponent(runId)}?after=0`);
+  if (!response.ok) return;
+  const run = await response.json();
+  resetExecutionView({ preserveLog: execLogLines > 0 });
+  execHydratedRunId = runId;
+  activeRunId = runId;
+  sessionStorage.setItem('sevus-run-id', runId);
+  (run.events || []).forEach(applyEvent);
+  renderRun(run);
+  if (['PENDING', 'RUNNING'].includes(run.status)) subscribeRun(runId);
+}
+
+async function syncRunFromJob(run) {
+  if (!run?.run_id) return;
+  showExecution();
+  await attachRun(run.run_id);
+}
+
+async function watchApprovedJob(jobId) {
+  if (!jobId) return;
+  const token = `${jobId}:${Date.now()}`;
+  watchApprovedJob.token = token;
+  for (let attempt = 0; attempt < 360 && watchApprovedJob.token === token; attempt += 1) {
+    try {
+      const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(jobId)}`);
+      if (!response.ok) break;
+      const data = await response.json();
+      renderDoctorStatus(data.doctor);
+      if (data.run) await syncRunFromJob(data.run);
+      const doctorDone = ['WAITING_FOR_NEXT_STEP', 'UNAVAILABLE', 'FAILED', 'USER_ACTION_REQUIRED', 'ESCALATED', 'VERIFIED', 'ROLLED_BACK', 'COMPLETED'].includes(data.doctor?.status);
+      const runDone = !data.run || ['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(data.run.status);
+      if (doctorDone && runDone) break;
+    } catch (error) {
+      console.error('Could not follow AI Doctor progress:', error);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+watchApprovedJob.token = '';
+
+async function startExecution(url, button, loadingText) {
+  button.dataset.defaultText = button.dataset.defaultText || button.querySelector('span').textContent;
+  setButtonLoading(button, loadingText, true);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server_id: sessionStorage.getItem('sevus-connected-server-id') || null }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data.detail;
+      if (detail && typeof detail === 'object' && detail.run_id) {
+        // A run is already going: attach to it instead of starting a second one.
+        sessionStorage.setItem('sevus-run-id', detail.run_id);
+        execLastSeq = 0;
+        await refreshRun(detail.run_id);
+        subscribeRun(detail.run_id);
+        return;
+      }
+      throw new Error(typeof detail === 'string' ? detail : 'The deployment could not be started.');
+    }
+    resetExecutionView();
+    sessionStorage.setItem('sevus-run-id', data.run_id);
+    activeRunId = data.run_id;
+    setRunStatus(data.status || 'PENDING');
+    subscribeRun(data.run_id);
+    showToast('Deployment started', 'rocket');
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    setButtonLoading(button, button.dataset.defaultText, false);
+  }
+}
+
+execStartBtn?.addEventListener('click', () => {
+  if (!activeDeploymentJobId) return;
+  startExecution(
+    `/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/execute`,
+    execStartBtn, 'Starting…',
+  );
+});
+
+/* ── Read-only preflight: verifies the server, changes nothing ── */
+const CHECK_OUTCOME_CLASS = { PASS: 'is-done', WARN: 'is-warn', FAIL: 'is-failed', SKIPPED: 'is-skipped' };
+
+function renderPreflight(result) {
+  const capability = result.capability || {};
+  const checks = capability.checks || [];
+  const blocking = checks.filter(c => c.outcome === 'FAIL');
+  document.querySelector('#exec-steps-block').classList.remove('d-none');
+  document.querySelector('#exec-steps').innerHTML = checks.map(check => `
+    <li class="exec-step ${CHECK_OUTCOME_CLASS[check.outcome] || ''}">
+      <span class="exec-step-mark"><i data-lucide="${
+        { PASS: 'check', WARN: 'triangle-alert', FAIL: 'x' }[check.outcome] || 'minus'
+      }"></i></span>
+      <div class="exec-step-body">
+        <div class="exec-step-top">
+          <span class="exec-step-title">${escapeHtml(check.label)}</span>
+          <span class="exec-step-meta">${escapeHtml(check.detected || '')}</span>
+        </div>
+        <p class="exec-step-note">Needs ${escapeHtml(check.required || '')}${
+          check.remedy ? ` · ${escapeHtml(check.remedy)}` : ''}</p>
+      </div>
+    </li>`).join('');
+  document.querySelector('#exec-steps-badge').textContent =
+    `${checks.length - blocking.length}/${checks.length} ready`;
+
+  setStage('SSH', 'is-done', `Preflight connected as ${result.ssh_user || 'unknown'}${
+    result.host_key_trusted ? ' · host key verified' : ' · host key now trusted'}`);
+  setStage('CAPABILITY', blocking.length ? 'is-failed' : 'is-done',
+    blocking.length ? `${blocking.length} requirement(s) not met` : 'All requirements met (read-only check)');
+
+  if (blocking.length) {
+    renderBlocked(
+      'Preflight found unmet server requirements',
+      'Nothing was installed, started, or changed on the server.',
+      capability.required_upgrades || [],
+    );
+  } else {
+    document.querySelector('#exec-blocked').classList.add('d-none');
+    showToast('Preflight passed — the server can run this plan', 'check-circle-2');
+  }
+  refreshIcons();
+}
+
+execPreflightBtn?.addEventListener('click', async () => {
+  if (!activeDeploymentJobId) return;
+  setButtonLoading(execPreflightBtn, 'Checking…', true);
+  try {
+    const response = await fetch(
+      `/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/preflight`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ server_id: sessionStorage.getItem('sevus-connected-server-id') || null }),
+      },
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = data.detail;
+      if (detail && typeof detail === 'object' && detail.code === 'HOST_KEY_MISMATCH') {
+        setStage('SSH', 'is-failed', 'Host key does not match');
+        renderBlocked('SSH host key does not match', detail.message, [
+          `Trusted fingerprint: ${detail.expected}`,
+          `Presented fingerprint: ${detail.presented}`,
+          'If the server was rebuilt intentionally, reconnect it to trust the new key.',
+        ]);
+        return;
+      }
+      throw new Error(typeof detail === 'string' ? detail : 'The preflight check could not be completed.');
+    }
+    resetExecutionView();
+    renderPreflight(data);
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    setButtonLoading(execPreflightBtn, execPreflightBtn.dataset.defaultText, false);
+  }
+});
+
+execRetryBtn?.addEventListener('click', () => {
+  if (!activeRunId) return;
+  startExecution(`/api/deployment-runs/${encodeURIComponent(activeRunId)}/retry`, execRetryBtn, 'Retrying…');
+});
+
+execCancelBtn?.addEventListener('click', async () => {
+  if (!activeRunId) return;
+  setButtonLoading(execCancelBtn, 'Cancelling…', true);
+  try {
+    const response = await fetch(`/api/deployment-runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || 'Could not cancel the deployment.');
+    showToast('Cancellation requested; the active server process will be stopped safely.', 'ban');
+  } catch (error) {
+    showToast(error.message, 'circle-alert');
+  } finally {
+    setButtonLoading(execCancelBtn, execCancelBtn.dataset.defaultText || 'Cancel deployment', false);
+  }
+});
+
+/* ── Restore an in-flight or finished run on page load ── */
+async function restoreExecution() {
+  if (!activeDeploymentJobId) return;
+  try {
+    // Gate 2 only opens once Gate 1 has closed, so check the job first.
+    const jobResponse = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`);
+    if (!jobResponse.ok) return;
+    const job = await jobResponse.json();
+    if (job.status !== 'APPROVED') return;
+    showExecution();
+    setRunStatus('NONE');
+
+    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/run`);
+    if (!response.ok) return;  // Approved, but never executed yet.
+    const run = await response.json();
+    resetExecutionView();
+    execHydratedRunId = run.run_id;
+    (run.events || []).forEach(applyEvent);
+    renderRun(run);
+    sessionStorage.setItem('sevus-run-id', run.run_id);
+    if (['PENDING', 'RUNNING'].includes(run.status)) subscribeRun(run.run_id);
+    void watchApprovedJob(activeDeploymentJobId);
+  } catch (error) {
+    console.error('Could not restore the deployment run:', error);
+  }
+}
+
+restoreExecution();
+
+/* ── Initial icon render ─────────────────────────────────────── */
+refreshIcons();

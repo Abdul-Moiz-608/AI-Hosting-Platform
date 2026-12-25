@@ -1,0 +1,59 @@
+// The host application may provide Node's type declarations; keep this optional
+// integration compilable when @types/node is not part of the project.
+// @ts-ignore -- runtime dependency is Node.js, but its declarations are optional.
+import { createServer, type IncomingMessage, type ServerResponse } from "http";
+import { DoctorService, type DoctorRequest } from "../doctor/service.js";
+import type { DoctorExecutor } from "../types.js";
+
+const jobs = new Map<string, Promise<unknown>>();
+const results = new Map<string, unknown>();
+const requests = new Map<string, DoctorRequest>();
+const json = (res: ServerResponse, status: number, body: unknown) => { res.statusCode = status; res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(body)); };
+const body = async (req: IncomingMessage): Promise<any> => { let data = ""; for await (const chunk of req) data += chunk; return JSON.parse(data || "{}"); };
+
+export function createDoctorServer(doctor?: DoctorService, executor?: DoctorExecutor) {
+  const service = doctor ?? new DoctorService(undefined, undefined, undefined, executor);
+  const submit = (request: DoctorRequest) => {
+    requests.set(request.deploymentJobId, request);
+    let correlatedRunId = request.deploymentRunId;
+    const job = service.run(request, async (status, detail, deploymentRunId) => {
+      if (deploymentRunId) correlatedRunId = deploymentRunId;
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, detail, deploymentRunId: correlatedRunId }) }).catch(() => {});
+    });
+    jobs.set(request.deploymentJobId, job);
+    void job.then(async (result) => {
+      results.set(request.deploymentJobId, result);
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...result as object, deploymentRunId: correlatedRunId }) }).catch(() => {});
+    }).catch(async (error) => {
+      const result = { deploymentJobId: request.deploymentJobId, status: "FAILED", outcome: "FAILED", error: String(error) };
+      results.set(request.deploymentJobId, result);
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "FAILED", detail: "AI Doctor failed; existing deployment flow remains available.", deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...result, deploymentRunId: correlatedRunId }) }).catch(() => {});
+    });
+    return job;
+  };
+  return createServer(async (req: { url: any; method: string; }, res: any) => {
+    try {
+      const path = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok" });
+      if (req.method === "POST" && path === "/doctor/jobs") {
+        const request = await body(req) as DoctorRequest;
+        if (!request.deploymentJobId) return json(res, 422, { error: "deploymentJobId is required" });
+        submit(request);
+        return json(res, 202, { deploymentJobId: request.deploymentJobId, status: "STARTED" });
+      }
+      const continueMatch = path.match(/^\/doctor\/jobs\/([^/]+)\/continue$/);
+      if (req.method === "POST" && continueMatch) {
+        const id = decodeURIComponent(continueMatch[1]);
+        const original = requests.get(id);
+        if (!original) return json(res, 404, { error: "doctor job not found" });
+        const update = await body(req) as Partial<DoctorRequest>;
+        submit({ ...original, ...update, deploymentJobId: id, approved: true });
+        return json(res, 202, { deploymentJobId: id, status: "STARTED" });
+      }
+      const match = path.match(/^\/doctor\/jobs\/([^/]+)$/);
+      if (req.method === "GET" && match) { const id = decodeURIComponent(match[1]); if (results.has(id)) return json(res, 200, results.get(id)); if (jobs.has(id)) return json(res, 202, { deploymentJobId: id, status: "RUNNING" }); return json(res, 404, { error: "doctor job not found" }); }
+      return json(res, 404, { error: "not found" });
+    } catch (error) { return json(res, 400, { error: String(error) }); }
+  });
+}
