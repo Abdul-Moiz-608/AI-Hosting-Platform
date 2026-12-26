@@ -25,6 +25,7 @@ try:
     from .deployment_strategy import ARTIFACT_LABELS, select_strategy
     from .env_schema import classify as classify_environment, schema_from_detection
     from .models import DeploymentPlanRecord
+    from .plan_consistency import validate_plan_consistency
     from .runtime_matrix import is_unsafe_start_command, normalize_runtimes
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
@@ -37,6 +38,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from deployment_strategy import ARTIFACT_LABELS, select_strategy
     from env_schema import classify as classify_environment, schema_from_detection
     from models import DeploymentPlanRecord
+    from plan_consistency import validate_plan_consistency
     from runtime_matrix import is_unsafe_start_command, normalize_runtimes
 
 logger = logging.getLogger(__name__)
@@ -416,6 +418,18 @@ def build_deployment_plan(
     for step in steps:
         if _RISK_ORDER[step.risk] > _RISK_ORDER[highest_risk]:
             highest_risk = step.risk
+
+    # Pre-execution consistency: no step may assume a path no earlier step
+    # creates (e.g. a unit WorkingDirectory under the `current` pointer,
+    # which only exists after activation). Fail at planning time, not on
+    # the user's server.
+    plan_dict = {
+        "strategy": selection.model_dump(mode="json"),
+        "resources": resources.model_dump(mode="json"),
+        "steps": [step.model_dump(mode="json") for step in steps],
+        "artifacts": [artifact.model_dump(mode="json") for artifact in artifacts],
+    }
+    errors.extend(validate_plan_consistency(plan_dict))
 
     summary = PlanSummary(
         total_steps=len(steps),

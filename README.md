@@ -135,6 +135,14 @@ capped at 32 characters), existing identities/directories are reused, a
 port already bound by the application's own running service is reused, and
 step failures report the actual error line instead of a bare exit code.
 
+The systemd unit always runs the concrete release directory being deployed,
+never the `current` symlink: that pointer is only repointed after the health
+check passes, so it does not exist on a first deployment and still points at
+the previous release on a redeploy. A missing or dangling `current` pointer
+is repaired automatically during unit install, and every generated plan is
+checked for consistency before execution — no step may assume a path that
+no earlier step creates.
+
 What still stops a deployment, with a clear explanation: insufficient RAM
 or disk, an unsupported CPU architecture, a missing GPU, a published port
 already in use by another process, and errors in your own application code.

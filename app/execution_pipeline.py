@@ -38,6 +38,7 @@ try:
     )
     from .execution_transport import HostKeyMismatch, TransportError, connect
     from .models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, Server
+    from .plan_consistency import validate_plan_consistency
     from .project_transfer import TransferError, transfer_project
     from .project_validation import validate_project
     from .step_runner import run_plan
@@ -55,6 +56,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     )
     from execution_transport import HostKeyMismatch, TransportError, connect
     from models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, Server
+    from plan_consistency import validate_plan_consistency
     from project_transfer import TransferError, transfer_project
     from project_validation import validate_project
     from step_runner import run_plan
@@ -460,26 +462,63 @@ def execute_run(run_id: str) -> None:
             f"Running {len(plan.get('steps') or [])} planned steps in order."
             + (f" Resuming from step '{resume_from_step}'." if resume_from_step else "")
         ), phase=RunPhase.EXECUTION.value)
-        transfer_context = {
-            **transfer.model_dump(mode="json"),
-            "compose_file": _compose_file_name(plan),
-        }
-        execution = run_plan(
-            session, plan, transfer_context,
-            on_event=lambda kind, step_id, data: emit(
-                run_id, kind, _step_message(kind, step_id, data),
-                phase=RunPhase.EXECUTION.value, step_id=step_id,
-                level=EventLevel.ERROR if data.get("outcome") == "FAILED" else EventLevel.INFO,
-                data=data,
-            ),
-            # The runtime environment file is written over SFTP by this callback,
-            # so no environment value is ever placed on a command line.
-            env_writer=lambda active_session, _ctx: write_runtime_env(
-                db, active_session, plan, job.repository_url, environment,
-            ),
-            cancelled=lambda: is_cancelled(run_id),
-            start_from=resume_from_step,
-        )
+        # Plan consistency audit: plans generated before a consistency fix
+        # may reference paths no earlier step creates (e.g. a unit
+        # WorkingDirectory under the `current` pointer). The step runner
+        # self-heals those, so warn in the transparency log instead of
+        # blocking a retry the user was told would work.
+        for inconsistency in validate_plan_consistency(plan):
+            emit(run_id, "execution.warning", (
+                f"Plan consistency: {inconsistency} The step runner will "
+                "self-heal this on the server."
+            ), phase=RunPhase.EXECUTION.value, level=EventLevel.WARN)
+
+        def _run_steps(transfer_report):
+            transfer_context = {
+                **transfer_report.model_dump(mode="json"),
+                "compose_file": _compose_file_name(plan),
+            }
+            return run_plan(
+                session, plan, transfer_context,
+                on_event=lambda kind, step_id, data: emit(
+                    run_id, kind, _step_message(kind, step_id, data),
+                    phase=RunPhase.EXECUTION.value, step_id=step_id,
+                    level=EventLevel.ERROR if data.get("outcome") == "FAILED" else EventLevel.INFO,
+                    data=data,
+                ),
+                # The runtime environment file is written over SFTP by this callback,
+                # so no environment value is ever placed on a command line.
+                env_writer=lambda active_session, _ctx: write_runtime_env(
+                    db, active_session, plan, job.repository_url, environment,
+                ),
+                cancelled=lambda: is_cancelled(run_id),
+                start_from=resume_from_step,
+            )
+
+        execution = _run_steps(transfer)
+        # Bounded recovery: if the release directory itself vanished between
+        # transfer and unit install, force one re-transfer (bypassing reuse)
+        # and re-run the steps once. Never loop.
+        if execution.outcome is CheckOutcome.FAIL and "LAUNCHFORGE_RELEASE_MISSING" in (
+            execution.error or ""
+        ):
+            emit(run_id, "execution.recovery", (
+                "AI Doctor: release directory missing on the server — "
+                "re-transferring the project once and retrying the steps."
+            ), phase=RunPhase.EXECUTION.value, level=EventLevel.WARN)
+            try:
+                transfer = transfer_project(
+                    session, plan, job.repository_url, force=True,
+                    on_progress=lambda kind, data: emit(
+                        run_id, kind, _transfer_message(kind, data),
+                        phase=RunPhase.TRANSFER.value, data=data,
+                    ),
+                )
+            except TransferError:
+                transfer = None
+            if transfer is not None and transfer.outcome is not CheckOutcome.FAIL:
+                _save(db, run, transfer=redact(transfer.model_dump(mode="json")))
+                execution = _run_steps(transfer)
         # The environment report gains the generated file's path and mode.
         _save_report(db, run, "environment", environment)
         _save_report(db, run, "execution", execution)

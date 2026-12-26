@@ -292,3 +292,47 @@ Instruction: the AI must fix every error in the way of deployment.
 - Still unverified: the real deployment continuing on the user's Linode.
   Success on retry = transfer reused, provisioning passes, build/service/
   health steps run, app answers on the host port.
+
+## Install service unit WorkingDirectory / current pointer (2026-12-26)
+
+- Real failure on the user's Linode: provision, runtime and dependencies
+  finished, then `Install service unit failed (exit code 1):
+  LAUNCHFORGE_WORKDIR_MISSING: WorkingDirectory
+  '/opt/launchforge/abdul-moiz-608-testing-repo/current' does not exist.`
+- Root cause: the generated systemd unit referenced the `current` symlink
+  in WorkingDirectory (and launcher ExecStart), but ACTIVATE_RELEASE only
+  creates/repoints `current` after install, start and health check. First
+  deployments have no `current`; redeploys would have run the old release.
+- Fix: the unit pins the concrete release directory; `current` remains the
+  promotion/bookkeeping pointer updated after health passes. The install
+  step normalizes pre-fix units on a temp copy (WorkingDirectory/ExecStart
+  pinned to the release, User/Group to the provisioned identity; the
+  user's file in the release is never mutated), repairs a missing/dangling
+  `current` pointer with an "AI Doctor: current release pointer missing —
+  repaired" event, leaves a pointer at the previous release until
+  activation, and fails specifically with LAUNCHFORGE_RELEASE_MISSING if
+  the release directory itself is gone — the pipeline then force
+  re-transfers once (bypassing reuse) and re-runs the steps once.
+- Same-class fixes found by executing the generated install command:
+  optional `EnvironmentFile=-` detection was broken (`grep -c '^-'` never
+  matches `EnvironmentFile=-...` and silently aborted the step; the env
+  file is generated after unit install, so first deploys would fail next),
+  and ExecStart validation demanded +x on scripts run via `/bin/sh`.
+  ACTIVATE_RELEASE moves a pre-existing real directory at the pointer
+  path aside once instead of failing the rename.
+- Prevention: new `app/plan_consistency.py` validates every generated
+  plan before execution (step ordering/dependencies, unit paths reference
+  paths earlier steps create, env file location, <=32-char identity,
+  resource path coherence) and fails at planning time; the pipeline audits
+  pre-existing plans and warns in the transparency log while the step
+  runner self-heals them.
+- New `tests/test_workdir_current_pointer.py` (7 tests) executes the real
+  generated install command against a temp filesystem: missing pointer
+  repaired + unit normalized, dangling pointer repaired, pointer at old
+  release preserved until activation while unit runs new release, missing
+  release specific error, generated unit pins concrete release, plan
+  consistency rejects current-pointer units, native step-order invariants.
+- Full suite: **239 passed** (232 previous + 7 new).
+- Still unverified: the real deployment continuing on the user's Linode.
+  Success on retry = transfer reused, dependencies fast/cached, unit
+  installs, service starts, health check passes, app live on host port.

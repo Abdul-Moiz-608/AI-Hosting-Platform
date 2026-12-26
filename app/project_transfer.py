@@ -531,6 +531,7 @@ def transfer_project(
     plan: dict[str, Any],
     repository_url: str,
     on_progress: Callable[[str, dict], None] | None = None,
+    force: bool = False,
 ) -> TransferReport:
     """Put the complete approved release on the server.
 
@@ -562,7 +563,8 @@ def transfer_project(
         )
     planned_commit = str(plan.get("commit_sha") or "")
     if (
-        marker
+        not force
+        and marker
         and planned_commit
         and marker.get("commit_sha") == planned_commit
         and marker.get("artifacts_fingerprint") == artifacts_fingerprint
@@ -625,7 +627,8 @@ def transfer_project(
         manifest = _build_manifest(files, artifacts)
         fingerprint = payload_fingerprint(manifest)
         if (
-            marker
+            not force
+            and marker
             and marker.get("fingerprint") == fingerprint
             and _verify_reused_release(session, release_directory, marker)
         ):
@@ -642,7 +645,7 @@ def transfer_project(
         # still be reused when every payload file on the server hashes to
         # exactly this fingerprint. The marker is written so the next retry
         # takes the fast path.
-        if _adopt_existing_release(session, release_directory, manifest):
+        if not force and _adopt_existing_release(session, release_directory, manifest):
             adopted = TransferReport(
                 outcome=CheckOutcome.PASS, commit_sha=commit,
                 release_directory=release_directory, reused=True,

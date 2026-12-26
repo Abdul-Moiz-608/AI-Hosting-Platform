@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import posixpath
+import re
 from typing import Any, Callable
 
 try:
@@ -600,7 +601,29 @@ def _install_service_unit(ctx: StepContext) -> str:
         raise Skip("The plan assigned no service name.")
     candidates = _unit_candidates(ctx)
     unit_target = f"/etc/systemd/system/{ctx.service}.service"
-    parts = [f"cd {quote(ctx.release)}"]
+    # The release directory is the one path this step truly needs; the
+    # transfer stage created/reused it. If it is gone, say so specifically
+    # so the pipeline can re-transfer once instead of blaming the unit.
+    parts = [
+        f"if [ ! -d {quote(ctx.release)} ]; then "
+        f"echo \"LAUNCHFORGE_RELEASE_MISSING: Release directory '{ctx.release}' does not exist.\" >&2; "
+        f"exit 1; fi"
+    ]
+    # Self-heal the `current` pointer: on a first deployment it does not
+    # exist until ACTIVATE_RELEASE (after health), and a dangling pointer
+    # from a deleted release is equally broken. Repair only the
+    # missing/dangling case; a pointer at the previous release is left
+    # alone until activation, preserving promotion semantics. The unit
+    # itself is normalized to the concrete release below, so it never
+    # depends on this pointer to run the new code.
+    if ctx.current:
+        parts.append(
+            f"if [ ! -e {quote(ctx.current)} ]; then "
+            f"ln -sfn {quote(ctx.release)} {quote(ctx.current + '.new')} && "
+            f"mv -Tf {quote(ctx.current + '.new')} {quote(ctx.current)} && "
+            f"echo 'AI Doctor: current release pointer missing — repaired to point at this release'; fi"
+        )
+    parts.append(f"cd {quote(ctx.release)}")
 
     # Start-command generation. This runs *after* the build and after the build
     # artifact was verified, so the launcher resolves a file that exists instead
@@ -620,6 +643,25 @@ def _install_service_unit(ctx: StepContext) -> str:
         f"if [ -z \"$unit\" ]; then echo 'the plan systemd unit was not found in the release "
         f"(looked for: {', '.join(candidates)})' >&2; exit 1; fi"
     )
+
+    # Normalize a copy of the unit (never the user's file in the release):
+    # plans generated before the concrete-release fix name the `current`
+    # pointer in WorkingDirectory/ExecStart, which does not exist on a
+    # first deployment and points at the old release on a redeploy. Pin
+    # both to this release directory, and User/Group to the provisioned
+    # <=32-char identity, then validate and install the normalized copy.
+    current_re = re.escape(ctx.current) if ctx.current else ""
+    normalize = (
+        "unit_norm=$(mktemp) && cp \"$unit\" \"$unit_norm\" && "
+        f"sed -i -E 's|^WorkingDirectory=.*|WorkingDirectory={ctx.release}|; "
+        f"s/^User=.*/User={ctx.service_user}/; s/^Group=.*/Group={ctx.service_user}/' \"$unit_norm\""
+    )
+    if current_re:
+        normalize += (
+            f" && sed -i '/^ExecStart=/s|{current_re}/|{ctx.release}/|g' \"$unit_norm\""
+        )
+    normalize += " && unit=\"$unit_norm\""
+    parts.append(normalize)
 
     # ── Validate BEFORE installing ──────────────────────────────────────────
     # All validation runs against the unit file in the release directory.  The
@@ -652,6 +694,10 @@ def _install_service_unit(ctx: StepContext) -> str:
         "if [ -z \"$exec_resolved\" ] && [ -n \"$exec_bin\" ] && "
         "case \"$exec_bin\" in /*) [ -x \"$exec_bin\" ] && exec_resolved=\"$exec_bin\" ;; esac; then "
         "true; fi && "
+        # A script run through an interpreter (/bin/sh script) only needs to
+        # exist and be readable; demanding +x blocks valid units.
+        "if [ -z \"$exec_resolved\" ]; then case \"$exec_first\" in "
+        "/bin/sh|/bin/bash) [ -f \"$exec_bin\" ] && exec_resolved=\"$exec_bin\" ;; esac; fi && "
         # Block installation if no verified executable was found.
         "if [ -z \"$exec_resolved\" ]; then "
         "echo \"LAUNCHFORGE_EXEC_MISSING: Service start command validation failed: '$exec_bin' does not exist "
@@ -675,9 +721,14 @@ def _install_service_unit(ctx: StepContext) -> str:
 
     # 3. Verify EnvironmentFile exists (lines prefixed with '-' are optional).
     parts.append(
-        "envline=$(grep -m1 '^EnvironmentFile=' $unit) && "
+        # EnvironmentFile is optional in systemd when the path is prefixed
+        # with '-'; the runtime env file is generated after unit install
+        # (immediately before start), so an optional file legitimately may
+        # not exist yet. (The old grep -c '^-' never matched the
+        # 'EnvironmentFile=-...' line and silently aborted the step.)
+        "envline=$(grep -m1 '^EnvironmentFile=' $unit || true) && "
         "envfile=$(echo \"$envline\" | sed 's/^EnvironmentFile=-//' | sed 's/^EnvironmentFile=//') && "
-        "optional_env=$(echo \"$envline\" | grep -c '^-') && "
+        "case \"$envline\" in EnvironmentFile=-*) optional_env=1 ;; *) optional_env=0 ;; esac && "
         "if [ \"$optional_env\" -eq 0 ] && [ -n \"$envfile\" ] && [ ! -f \"$envfile\" ]; then "
         "echo \"LAUNCHFORGE_ENVFILE_MISSING: EnvironmentFile '$envfile' does not exist.\" >&2; exit 1; fi"
     )
@@ -686,14 +737,8 @@ def _install_service_unit(ctx: StepContext) -> str:
     parts.append(
         f"install -m 644 $unit {quote(unit_target)}"
     )
-    # Plans generated before the <=32-char identity fix name the full
-    # service_name as User=/Group=, which does not exist as a system user
-    # for long repository names. Point the installed unit at the identity
-    # provisioning actually created.
-    parts.append(
-        f"sed -i -E 's/^User=.*/User={ctx.service_user}/; s/^Group=.*/Group={ctx.service_user}/' "
-        f"{quote(unit_target)}"
-    )
+    # User=/Group= were already normalized to the provisioned <=32-char
+    # identity on the temp copy above, before validation/install.
     parts.append(f"systemctl daemon-reload")
 
     # 4. Run systemd-analyze verify for additional diagnostics (non-blocking).
@@ -771,7 +816,13 @@ def _activate_release(ctx: StepContext) -> str:
     if not ctx.current or not ctx.release:
         raise Skip("The plan assigned no current symlink.")
     # Atomic swap: create the new link beside the old one, then rename over it.
+    # A pre-existing real directory at the pointer path (not a symlink) would
+    # make the rename fail; move it aside once instead of failing activation.
     return (
+        f"if [ -d {quote(ctx.current)} ] && [ ! -L {quote(ctx.current)} ] && "
+        f"[ ! -e {quote(ctx.current + '.pre-launchforge')} ]; then "
+        f"mv {quote(ctx.current)} {quote(ctx.current + '.pre-launchforge')} && "
+        f"echo 'AI Doctor: existing directory at current pointer moved aside'; fi && "
         f"ln -sfn {quote(ctx.release)} {quote(ctx.current + '.new')} && "
         f"mv -Tf {quote(ctx.current + '.new')} {quote(ctx.current)} && "
         f"readlink -f {quote(ctx.current)}"
