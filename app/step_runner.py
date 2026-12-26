@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 try:
     from .config import get_settings
+    from .deployment_resources import system_identity
     from .execution_models import (
         CheckOutcome, ExecutionReport, StepOutcome, StepResult,
     )
@@ -45,6 +46,7 @@ try:
     )
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
+    from deployment_resources import system_identity
     from execution_models import (
         CheckOutcome, ExecutionReport, StepOutcome, StepResult,
     )
@@ -117,6 +119,17 @@ class StepContext:
         return str(self.resources.get("service_name") or "")
 
     @property
+    def service_user(self) -> str:
+        """System user/group for the unit, always a valid <=32-char name.
+
+        Older plans have no service_user recorded and their unit artifact
+        may name the full service_name as User=, which useradd rejects for
+        long repository names; deriving here fixes those plans on retry.
+        """
+        recorded = str(self.resources.get("service_user") or "")
+        return recorded if recorded and len(recorded) <= 32 else system_identity(self.service)
+
+    @property
     def slug(self) -> str:
         return str(self.resources.get("app_slug") or "application")
 
@@ -177,7 +190,14 @@ def _validate_artifacts(ctx: StepContext) -> str:
 
 
 def _provision_resources(ctx: StepContext) -> str:
-    parts = [f"mkdir -p {quote(ctx.deployment_path)}/data"]
+    # Every sub-step is idempotent and names its own failure: a retry after a
+    # partial attempt reuses what already exists, and a real failure reports
+    # its cause instead of a bare exit code (useradd exit 6 for a >32-char
+    # username is what this guards against).
+    parts = [
+        f"mkdir -p {quote(ctx.deployment_path)}/data || "
+        f"{{ echo 'could not create the application data directory {ctx.deployment_path}/data' >&2; exit 1; }}"
+    ]
     if "DOCKER" in ctx.strategy:
         for network in ctx.resources.get("networks") or []:
             name = str(network)
@@ -190,21 +210,39 @@ def _provision_resources(ctx: StepContext) -> str:
     elif ctx.service and all(ch.isalnum() or ch in "-_" for ch in ctx.service):
         # The generated native unit runs as this per-application identity.  It
         # must exist before systemd sees the unit; otherwise systemd reports
-        # status=217/USER and the application never reaches ExecStart.
-        service = quote(ctx.service)
+        # status=217/USER and the application never reaches ExecStart. The
+        # identity is the <=32-char system name, never the raw service name.
+        identity = quote(ctx.service_user)
         release = quote(ctx.release)
         data = quote(f"{ctx.deployment_path}/data")
         parts.extend([
-            f"getent group {service} >/dev/null 2>&1 || groupadd --system {service}",
-            f"id -u {service} >/dev/null 2>&1 || useradd --system --no-create-home --home-dir {release} --gid {service} --shell /usr/sbin/nologin {service}",
-            f"chown -R {service}:{service} {release} {data}",
+            f"getent group {identity} >/dev/null 2>&1 || groupadd --system {identity} 2>/dev/null || true",
+            f"getent group {identity} >/dev/null 2>&1 || "
+            f"{{ echo 'could not create the system group {ctx.service_user} for this application' >&2; exit 1; }}",
+            f"id -u {identity} >/dev/null 2>&1 || useradd --system --no-create-home --home-dir {release} --gid {identity} --shell /usr/sbin/nologin {identity} 2>/dev/null || true",
+            f"id -u {identity} >/dev/null 2>&1 || "
+            f"{{ echo 'could not create the system user {ctx.service_user} for this application' >&2; exit 1; }}",
+            f"chown -R {identity}:{identity} {release} {data} || "
+            f"{{ echo 'could not set ownership of the release directory for {ctx.service_user}' >&2; exit 1; }}",
         ])
         if ctx.env_file:
-            parts.append(f"chown {service}:{service} {quote(ctx.env_file)}")
+            parts.append(
+                f"touch {quote(ctx.env_file)} && chown {identity}:{identity} {quote(ctx.env_file)} || true"
+            )
     if ctx.host_port:
+        # A port bound by this application's own already-running service is
+        # the retry case: the service is restarted later in the plan, so
+        # reuse it. A port bound by anything else blocks with its reason;
+        # unknown processes are never killed.
+        own_service = (
+            f"systemctl is-active --quiet {quote(ctx.service)}"
+            if ctx.service and "DOCKER" not in ctx.strategy else "false"
+        )
         parts.append(
             f"if (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE '[:.]{ctx.host_port}\\b'; then "
-            f"echo 'port {ctx.host_port} is already bound' >&2; exit 1; fi"
+            f"if {own_service}; then "
+            f"echo 'port {ctx.host_port} is bound by the running service of this application; it will be restarted'; "
+            f"else echo 'port {ctx.host_port} is already bound by another process on the server' >&2; exit 1; fi; fi"
         )
         if "DOCKER" not in ctx.strategy:
             # A fresh server with ufw active would otherwise serve the app
@@ -648,6 +686,14 @@ def _install_service_unit(ctx: StepContext) -> str:
     parts.append(
         f"install -m 644 $unit {quote(unit_target)}"
     )
+    # Plans generated before the <=32-char identity fix name the full
+    # service_name as User=/Group=, which does not exist as a system user
+    # for long repository names. Point the installed unit at the identity
+    # provisioning actually created.
+    parts.append(
+        f"sed -i -E 's/^User=.*/User={ctx.service_user}/; s/^Group=.*/Group={ctx.service_user}/' "
+        f"{quote(unit_target)}"
+    )
     parts.append(f"systemctl daemon-reload")
 
     # 4. Run systemd-analyze verify for additional diagnostics (non-blocking).
@@ -667,9 +713,11 @@ def _start_service(ctx: StepContext) -> str:
     svc = quote(ctx.service)
     unit_file = quote(f"/etc/systemd/system/{ctx.service}.service")
     return (
-        # Attempt to enable and start the service.  Capture the exit code but
-        # do not abort yet – the service may still need a moment to initialise.
-        f"systemctl enable --now {svc} 2>&1 || true; "
+        # Enable, then restart: on a retry/redeploy the service may already
+        # be running the previous release, and `enable --now` would leave
+        # that old code serving. Restart converges to the new unit/release.
+        f"systemctl enable {svc} 2>&1 || true; "
+        f"systemctl restart {svc} 2>&1 || true; "
         f"sleep 2; "
         # Confirm the service is actually running.
         f"if systemctl is-active {svc} >/dev/null 2>&1; then "
@@ -856,6 +904,15 @@ def _assert_startup_matches_strategy(step_id: str, strategy: str, command: str) 
 # Output markers mapped to the one sentence a user can act on. Ordered: the first
 # match wins, so the most specific cause is reported.
 _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("could not create the system group", "could not create the system user",
+      "invalid user name", "invalid group name", "useradd:", "groupadd:"),
+     "The per-application system user/group could not be created. LaunchForge uses a "
+     "shortened identity for long repository names; retrying reuses the identity if it "
+     "now exists."),
+    (("already bound by another process",),
+     "The assigned host port is bound by another process on the server. Stop that process, "
+     "or re-plan so a different port is assigned. A port bound by this application's own "
+     "service is reused automatically."),
     (("no space left on device", "disk quota exceeded"),
      "The server ran out of disk space. Free space on the deployment filesystem and retry."),
     (("killed", "out of memory", "oom-killed", "cannot allocate memory", "signal 9"),
@@ -910,6 +967,27 @@ _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+def _last_output_line(result: CommandResult) -> str:
+    """The most specific line the failing command printed, for the UI."""
+    for text in (result.stderr, result.stdout):
+        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        if lines:
+            return lines[-1][:300]
+    return ""
+
+
+def _failure_note(title: str, result: CommandResult) -> str:
+    if result.cancelled:
+        return (
+            "The deployment was cancelled while this step was running; the remote process "
+            "was stopped."
+        )
+    reason = _last_output_line(result)
+    if reason:
+        return f"{title} failed (exit code {result.exit_code}): {reason}"
+    return f"{title} failed with exit code {result.exit_code} and no error output."
+
+
 def _actionable_reason(step_id: str, result: CommandResult) -> str:
     """One sentence naming what to change, derived from the real failure output."""
     if result.cancelled:
@@ -928,9 +1006,12 @@ def _actionable_reason(step_id: str, result: CommandResult) -> str:
             "The application started but never answered its health check. The diagnosis below names "
             "the most likely cause."
         )
+    reason = _last_output_line(result)
+    if reason:
+        return f"The step failed: {reason} Fix the reported error and retry."
     return (
-        f"The step failed with exit code {result.exit_code}. The command and its full output are "
-        "recorded above; fix the reported error and retry."
+        f"The step failed with exit code {result.exit_code} and no error output. The command "
+        "is recorded above; retry, and check the server logs if it persists."
     )
 
 
@@ -1190,11 +1271,7 @@ def run_plan(
                 continue
             outcome = StepResult(
                 **base, outcome=StepOutcome.FAILED,
-                note=(
-                    "The deployment was cancelled while this step was running; the remote process "
-                    "was stopped." if command_result.cancelled
-                    else f"The step exited with code {command_result.exit_code}."
-                ),
+                note=_failure_note(title, command_result),
                 actionable_failure_reason=_actionable_reason(step_id, command_result),
             )
             break

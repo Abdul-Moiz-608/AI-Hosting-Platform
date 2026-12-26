@@ -97,6 +97,9 @@ class ResourceAssignment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app_slug: str
     service_name: str
+    # Linux system user/group the native unit runs as (<=32 chars; derived
+    # from service_name, which itself may be longer).
+    service_user: str = ""
     container_name: str
     image_name: str
     app_port: int = Field(ge=1, le=65535)

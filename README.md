@@ -129,6 +129,12 @@ transfer" — jumping straight to preflight. Changed code (or changed
 generated artifacts) has a different fingerprint and transfers normally; an
 interrupted transfer has no marker and is never reused.
 
+Provisioning is retry-safe: the per-application system user/group uses a
+shortened identity when the repository name is long (Linux usernames are
+capped at 32 characters), existing identities/directories are reused, a
+port already bound by the application's own running service is reused, and
+step failures report the actual error line instead of a bare exit code.
+
 What still stops a deployment, with a clear explanation: insufficient RAM
 or disk, an unsupported CPU architecture, a missing GPU, a published port
 already in use by another process, and errors in your own application code.

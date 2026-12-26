@@ -53,6 +53,24 @@ def repository_slug(repository_url: str) -> str:
     return (slug or "application")[:48]
 
 
+def system_identity(service_name: str) -> str:
+    """Linux system user/group name for a service, at most 32 characters.
+
+    ``service_name`` (``launchforge-{owner}-{repo}``) routinely exceeds the
+    32-character username limit for long repository names; passing it to
+    groupadd/useradd fails (useradd exit 6, "group does not exist", after
+    the group name is rejected/truncated). The identity is therefore the
+    service name itself when it fits, otherwise a deterministic truncation
+    with a hash suffix so distinct long names never collide.
+    """
+    clean = re.sub(r"[^a-z0-9_-]+", "-", str(service_name or "").lower()).strip("-_")
+    clean = clean or "launchforge-app"
+    if len(clean) <= 32:
+        return clean
+    suffix = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+    return f"{clean[:23].rstrip('-_')}-{suffix}"
+
+
 def _deterministic_port(repository_url: str, start: int, end: int) -> int:
     span = max(1, end - start + 1)
     digest = hashlib.sha256(repository_url.encode("utf-8")).digest()
@@ -138,6 +156,7 @@ def assign_resources(
         # Deterministic service name: launchforge-<project-id>.service.
         # Installing/updating one project's service affects only that project.
         service_name=project_id,
+        service_user=system_identity(project_id),
         # Container name is per-project so Docker projects never collide.
         container_name=f"{project_id}-app",
         image_name=f"{project_id}:{release_id}",

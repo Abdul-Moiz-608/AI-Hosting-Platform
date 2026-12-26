@@ -256,3 +256,39 @@ Instruction: the AI must fix every error in the way of deployment.
 - Still unverified: reuse against the real Linode from the user's PC
   instance. Success = transfer stage shows reuse and jumps straight to
   preflight.
+
+## PROVISION_RESOURCES exit-code-6 fix (2026-12-26)
+
+- Real failure on the user's Linode: capability 15/15, transfer and
+  preflight passed, execution failed at "Provision assigned resources"
+  with generic "The step exited with code 6." Root cause: repo
+  abdul-moiz-608-testing-repo yields service name
+  launchforge-abdul-moiz-608-testing-repo (39 chars); Linux system
+  usernames cap at 32, so groupadd/useradd failed (useradd exit 6 =
+  group does not exist).
+- Fix: `system_identity()` derives a deterministic <=32-char system
+  user/group (hash suffix on truncation, no collisions); recorded as
+  `service_user` in resource assignment; generated systemd unit uses it
+  for User=/Group=; provisioning creates/verifies that identity; unit
+  install rewrites User=/Group= in already-generated units so existing
+  plans heal on retry without re-planning.
+- Provisioning is idempotent/self-healing with named failures: existing
+  group/user/directories reused, ownership repaired, ufw absent/inactive
+  never fails, a host port bound by this application's own running
+  service is reused (service restarts later in the plan), a port bound by
+  another process blocks with that specific reason (unknown processes are
+  never killed). Service start now restarts an already-running service so
+  redeploys converge to the new release instead of leaving old code up.
+- Step failure reporting: note now surfaces the failing command's last
+  stderr/stdout line ("Provision assigned resources failed (exit code 6):
+  useradd: group ... does not exist") and actionable reasons cover
+  identity/port causes; no bare exit-code messages.
+- New `tests/test_provision_resources.py` (8 tests): identity length/
+  determinism/collision, assignment records service_user, provision
+  command uses short identity + idempotent guards + specific errors +
+  own-service port reuse + valid shell, old-plan derivation, unit
+  User=/Group= rewrite, service restart, failure note/reason content.
+- Full suite: **232 passed** (224 previous + 8 new).
+- Still unverified: the real deployment continuing on the user's Linode.
+  Success on retry = transfer reused, provisioning passes, build/service/
+  health steps run, app answers on the host port.
