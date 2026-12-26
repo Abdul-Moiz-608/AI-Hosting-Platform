@@ -549,6 +549,12 @@ def _transfer_message(kind: str, data: dict) -> str:
         )
     if kind == "file.write":
         return f"Writing {(data.get('bytes') or 0) // 1024} KB release archive to {data.get('path')}."
+    if kind == "transfer.reused":
+        return (
+            f"Project already on server — reusing the transferred release "
+            f"({data.get('files', 0)} files, {(data.get('bytes') or 0) // 1024} KB) "
+            f"and skipping transfer."
+        )
     if kind == "transfer.done":
         categories = ", ".join(f"{count} {name}" for name, count in (data.get("categories") or {}).items())
         return (

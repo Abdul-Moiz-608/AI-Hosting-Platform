@@ -217,3 +217,42 @@ Instruction: the AI must fix every error in the way of deployment.
   from his PC instance (his bootstrap key). Next step is his Retry
   deployment after pulling this commit; success = preflight passes and
   Build & step execution starts.
+
+## Transfer reuse on retry (2026-12-26)
+
+- User request: if the project was already transferred and a later stage
+  failed, retrying must reuse the release on the server instead of
+  transferring the same project again.
+- Implementation (`app/project_transfer.py`): the payload is
+  content-fingerprinted (SHA-256 over sorted path + size + per-file hash,
+  repository files + generated artifacts). After a transfer unpacks and is
+  verified, `.launchforge-manifest.json` is written into the release
+  directory (fingerprint, artifacts fingerprint, commit, counts, full
+  manifest, completed-at). The marker is deleted before any re-unpack and
+  only rewritten after success, so an interrupted transfer never looks
+  complete. On a later run, a marker matching the planned commit +
+  artifacts fingerprint (fast path, no re-fetch) or the recomputed payload
+  fingerprint is verified on the server (every manifest file present with
+  recorded size, via a base64 python3 check with file-count fallback) and
+  reused: `transfer.reused` event, stage text "Already on server — reusing
+  N files, transfer skipped", `TransferReport.reused/fingerprint` set.
+  Changed code/artifacts, missing/corrupt marker, or damaged release
+  re-transfer; a reuse-check SSH failure falls back to normal transfer
+  with a warning, never blocks.
+- Legacy adoption: a release transferred before markers existed is adopted
+  when every payload file already on the server hashes to the exact
+  fingerprint (expected manifest uploaded, sha256 verified server-side,
+  marker then written) — so the user's already-transferred release is
+  reused on his very next retry. A partial/interrupted release fails the
+  hash check and re-transfers.
+- New `tests/test_transfer_reuse.py` (11 tests, fake SSH session simulating
+  the remote filesystem with real tar unpack): first transfer writes
+  marker; retry reuses with no second archive upload and no re-fetch;
+  changed code and changed artifact re-transfer; missing/corrupt marker
+  with complete files adopted; interrupted (incomplete) and damaged
+  releases re-transfer; reuse-check SSH failure never blocks;
+  fingerprint is content-addressed.
+- Full suite: **224 passed** (213 previous + 11 new). `node --check` clean.
+- Still unverified: reuse against the real Linode from the user's PC
+  instance. Success = transfer stage shows reuse and jumps straight to
+  preflight.

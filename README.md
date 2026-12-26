@@ -119,6 +119,16 @@ repairs the environment and retries preflight automatically (bounded)
 instead of reporting "your project has errors". Only genuine dependency
 conflicts in your manifests are reported as project errors.
 
+Retries reuse the transferred project. When a transfer completes, LaunchForge
+writes a completion marker (`.launchforge-manifest.json`) into the release
+directory recording the payload's content fingerprint. If a later stage
+fails and you retry the same project, the transfer stage verifies that
+marker against the files on the server and reuses the release already there
+— "Project already on server — reusing the transferred release, skipping
+transfer" — jumping straight to preflight. Changed code (or changed
+generated artifacts) has a different fingerprint and transfers normally; an
+interrupted transfer has no marker and is never reused.
+
 What still stops a deployment, with a clear explanation: insufficient RAM
 or disk, an unsupported CPU architecture, a missing GPU, a published port
 already in use by another process, and errors in your own application code.

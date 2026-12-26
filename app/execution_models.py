@@ -139,6 +139,11 @@ class TransferReport(BaseModel):
     outcome: CheckOutcome = CheckOutcome.PASS
     commit_sha: str = ""
     release_directory: str = ""
+    # True when an identical, complete release was already on the server and
+    # the transfer was skipped (retry after a later-stage failure).
+    reused: bool = False
+    # Content fingerprint of the transferred payload (paths + sizes + hashes).
+    fingerprint: str = ""
     total_files: int = 0
     total_bytes: int = 0
     repository_files: int = 0

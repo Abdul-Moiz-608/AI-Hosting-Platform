@@ -11,8 +11,10 @@ are never transferred - they are recorded as deliberate exclusions instead.
 """
 from __future__ import annotations
 
+import base64
 import fnmatch
 import hashlib
+import json
 import logging
 import os
 import posixpath
@@ -20,6 +22,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -297,6 +300,232 @@ def plan_artifact_payloads(plan: dict[str, Any]) -> dict[str, bytes]:
     return payloads
 
 
+# ── Transfer reuse on retry ────────────────────────────────────────────────
+#
+# A deployment that fails after the transfer stage (preflight, build, ...)
+# must not re-upload the identical project on retry. After a transfer fully
+# lands and is verified, a completion marker is written into the release
+# directory recording the payload fingerprint. A later run whose payload
+# fingerprint matches a verified marker reuses the release already on the
+# server. The marker is removed before any re-unpack and only rewritten
+# after success, so an interrupted transfer can never look complete.
+
+MARKER_NAME = ".launchforge-manifest.json"
+
+_VERIFY_SCRIPT = """
+import json, os, sys
+release = sys.argv[1]
+try:
+    with open(os.path.join(release, ".launchforge-manifest.json"), encoding="utf-8") as fh:
+        marker = json.load(fh)
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": str(exc)})); sys.exit(0)
+missing = mismatched = 0
+for entry in marker.get("manifest") or []:
+    path = os.path.join(release, entry.get("path") or "")
+    try:
+        if os.path.getsize(path) != int(entry.get("size_bytes") or 0):
+            mismatched += 1
+    except OSError:
+        missing += 1
+print(json.dumps({"ok": missing == 0 and mismatched == 0,
+                  "missing": missing, "mismatched": mismatched}))
+""".strip()
+
+
+def payload_fingerprint(manifest: list[TransferredFile]) -> str:
+    """Stable content fingerprint: sorted path + size + per-file hash."""
+    digest = hashlib.sha256()
+    for item in sorted(manifest, key=lambda entry: entry.path):
+        digest.update(f"{item.path}\0{item.size_bytes}\0{item.sha256}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _artifacts_fingerprint(payloads: dict[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(payloads):
+        digest.update(f"{path}\0{hashlib.sha256(payloads[path]).hexdigest()}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _build_manifest(
+    files: list[tuple[str, Path, int]], artifacts: dict[str, bytes],
+) -> list[TransferredFile]:
+    manifest: list[TransferredFile] = []
+    for relative, absolute, size in files:
+        digest = hashlib.sha256()
+        try:
+            with absolute.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+        except OSError:
+            continue
+        manifest.append(TransferredFile(
+            path=relative, size_bytes=size, sha256=digest.hexdigest(), origin="REPOSITORY",
+        ))
+    for relative, payload in artifacts.items():
+        manifest.append(TransferredFile(
+            path=relative, size_bytes=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(), origin="ARTIFACT",
+        ))
+    return manifest
+
+
+def _marker_path(release_directory: str) -> str:
+    return f"{release_directory}/{MARKER_NAME}"
+
+
+def _read_marker(session: Session, release_directory: str) -> dict[str, Any] | None:
+    """Read the completion marker; None when absent/unreadable/corrupt.
+
+    Raises only on transport failure, so the caller can distinguish "no
+    marker, transfer normally" from "could not check, transfer normally"
+    for its warning message.
+    """
+    result = session.run(f"cat {quote(_marker_path(release_directory))} 2>/dev/null", timeout=30)
+    if not result.ok or not (result.stdout or "").strip():
+        return None
+    try:
+        marker = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        return None
+    return marker if isinstance(marker, dict) and marker.get("fingerprint") else None
+
+
+def _verify_reused_release(session: Session, release_directory: str, marker: dict[str, Any]) -> bool:
+    """Prove the on-server release still matches its marker.
+
+    Every manifest file must exist with the recorded size. If python3 is
+    unavailable for the check, fall back to a file-count check. Any doubt
+    returns False and the caller re-transfers.
+    """
+    encoded = base64.b64encode(_VERIFY_SCRIPT.encode("utf-8")).decode("ascii")
+    try:
+        result = session.run(
+            f"echo {encoded} | base64 -d | python3 - {quote(release_directory)}",
+            timeout=120,
+        )
+    except Exception:
+        return False
+    if result.ok and (result.stdout or "").strip():
+        try:
+            verdict = json.loads(result.stdout.strip().splitlines()[-1])
+            return bool(verdict.get("ok"))
+        except (ValueError, TypeError, IndexError):
+            pass
+    # Fallback: directory present with at least the recorded file count
+    # (build outputs may add files; a partial transfer has fewer).
+    try:
+        count = session.run(f"find {quote(release_directory)} -type f | wc -l", timeout=60)
+        landed = int((count.stdout.strip() or "0").split()[0]) if count.ok else 0
+    except Exception:
+        return False
+    return landed >= int(marker.get("total_files") or 0) > 0
+
+
+_ADOPT_SCRIPT = """
+import hashlib, json, os, sys
+release, expected_path = sys.argv[1], sys.argv[2]
+try:
+    with open(expected_path, encoding="utf-8") as fh:
+        expected = json.load(fh)
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": str(exc)})); sys.exit(0)
+bad = 0
+for entry in expected:
+    path = os.path.join(release, entry.get("path") or "")
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != entry.get("sha256"):
+            bad += 1
+    except OSError:
+        bad += 1
+print(json.dumps({"ok": bad == 0, "bad": bad}))
+""".strip()
+
+
+def _adopt_existing_release(
+    session: Session, release_directory: str, manifest: list[TransferredFile],
+) -> bool:
+    """Adopt a release transferred before markers existed.
+
+    Hashes every payload file already on the server; only an exact match
+    for the whole manifest counts, so a partial or stale release is never
+    adopted. Any failure returns False and the caller transfers normally.
+    """
+    expected_path = f"{release_directory}.expected.json"
+    try:
+        session.upload(
+            json.dumps([item.model_dump(mode="json") for item in manifest]).encode("utf-8"),
+            expected_path, mode=0o600,
+        )
+        encoded = base64.b64encode(_ADOPT_SCRIPT.encode("utf-8")).decode("ascii")
+        result = session.run(
+            f"echo {encoded} | base64 -d | python3 - {quote(release_directory)} "
+            f"{quote(expected_path)}; rm -f {quote(expected_path)}",
+            timeout=300,
+        )
+        if not result.ok or not (result.stdout or "").strip():
+            return False
+        verdict = json.loads(result.stdout.strip().splitlines()[-1])
+        return bool(verdict.get("ok"))
+    except Exception:
+        return False
+
+
+def _report_from_marker(
+    marker: dict[str, Any], release_directory: str, commit_sha: str,
+) -> TransferReport:
+    settings = get_settings()
+    manifest = [
+        TransferredFile(**entry) for entry in (marker.get("manifest") or [])
+        if isinstance(entry, dict) and entry.get("path")
+    ]
+    return TransferReport(
+        outcome=CheckOutcome.PASS,
+        commit_sha=commit_sha or str(marker.get("commit_sha") or ""),
+        release_directory=release_directory,
+        reused=True,
+        fingerprint=str(marker.get("fingerprint") or ""),
+        total_files=int(marker.get("total_files") or len(manifest)),
+        total_bytes=int(marker.get("total_bytes") or sum(i.size_bytes for i in manifest)),
+        repository_files=int(marker.get("repository_files") or 0),
+        artifact_files=int(marker.get("artifact_files") or 0),
+        categories=dict(marker.get("categories") or {}),
+        manifest=manifest[: settings.execution_manifest_preview_files],
+        excluded_count=int(marker.get("excluded_count") or 0),
+        excluded_paths=list(marker.get("excluded_paths") or []),
+    )
+
+
+def _write_marker(
+    session: Session, report: TransferReport, manifest: list[TransferredFile],
+    artifacts_fingerprint: str,
+) -> None:
+    marker = {
+        "version": 1,
+        "fingerprint": report.fingerprint,
+        "artifacts_fingerprint": artifacts_fingerprint,
+        "commit_sha": report.commit_sha,
+        "total_files": report.total_files,
+        "total_bytes": report.total_bytes,
+        "repository_files": report.repository_files,
+        "artifact_files": report.artifact_files,
+        "categories": report.categories,
+        "excluded_count": report.excluded_count,
+        "excluded_paths": report.excluded_paths,
+        "manifest": [item.model_dump(mode="json") for item in manifest],
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    session.upload(
+        json.dumps(marker).encode("utf-8"),
+        _marker_path(report.release_directory), mode=0o644,
+    )
+
+
 def transfer_project(
     session: Session,
     plan: dict[str, Any],
@@ -317,6 +546,36 @@ def transfer_project(
 
     report = TransferReport(release_directory=release_directory)
     notify = on_progress or (lambda *_: None)
+
+    artifacts = plan_artifact_payloads(plan)
+    artifacts_fingerprint = _artifacts_fingerprint(artifacts)
+
+    # Reuse check: an identical complete release already on the server (from
+    # an earlier attempt that failed at a later stage) is reused instead of
+    # re-transferred. Any doubt falls through to a normal transfer.
+    marker: dict[str, Any] | None = None
+    try:
+        marker = _read_marker(session, release_directory)
+    except Exception:
+        report.warnings.append(
+            "Could not check for an existing transferred release; transferring normally."
+        )
+    planned_commit = str(plan.get("commit_sha") or "")
+    if (
+        marker
+        and planned_commit
+        and marker.get("commit_sha") == planned_commit
+        and marker.get("artifacts_fingerprint") == artifacts_fingerprint
+        and _verify_reused_release(session, release_directory, marker)
+    ):
+        reused = _report_from_marker(marker, release_directory, planned_commit)
+        reused.warnings = report.warnings
+        notify("transfer.reused", {
+            "files": reused.total_files, "bytes": reused.total_bytes,
+            "categories": reused.categories, "excluded": reused.excluded_count,
+            "fingerprint": reused.fingerprint,
+        })
+        return reused
 
     with tempfile.TemporaryDirectory(prefix="release-transfer-") as temp:
         root = Path(temp) / "repository"
@@ -360,7 +619,55 @@ def transfer_project(
                 ),
             )
 
-        artifacts = plan_artifact_payloads(plan)
+        # Fingerprint the exact payload; if the server already holds it
+        # complete (marker written only after a verified transfer), reuse
+        # it and skip packing/uploading entirely.
+        manifest = _build_manifest(files, artifacts)
+        fingerprint = payload_fingerprint(manifest)
+        if (
+            marker
+            and marker.get("fingerprint") == fingerprint
+            and _verify_reused_release(session, release_directory, marker)
+        ):
+            reused = _report_from_marker(marker, release_directory, commit)
+            reused.warnings = report.warnings
+            notify("transfer.reused", {
+                "files": reused.total_files, "bytes": reused.total_bytes,
+                "categories": reused.categories, "excluded": reused.excluded_count,
+                "fingerprint": fingerprint,
+            })
+            return reused
+
+        # Legacy adoption: a release transferred before markers existed can
+        # still be reused when every payload file on the server hashes to
+        # exactly this fingerprint. The marker is written so the next retry
+        # takes the fast path.
+        if _adopt_existing_release(session, release_directory, manifest):
+            adopted = TransferReport(
+                outcome=CheckOutcome.PASS, commit_sha=commit,
+                release_directory=release_directory, reused=True,
+                fingerprint=fingerprint,
+                total_files=len(manifest),
+                total_bytes=sum(item.size_bytes for item in manifest),
+                repository_files=sum(1 for i in manifest if i.origin == "REPOSITORY"),
+                artifact_files=sum(1 for i in manifest if i.origin == "ARTIFACT"),
+                categories=_categorize(item.path for item in manifest),
+                manifest=manifest[: settings.execution_manifest_preview_files],
+                excluded_count=len(excluded),
+                excluded_paths=sorted(set(excluded))[: settings.execution_manifest_preview_files],
+                warnings=report.warnings,
+            )
+            try:
+                _write_marker(session, adopted, manifest, artifacts_fingerprint)
+            except Exception:
+                pass
+            notify("transfer.reused", {
+                "files": adopted.total_files, "bytes": adopted.total_bytes,
+                "categories": adopted.categories, "excluded": adopted.excluded_count,
+                "fingerprint": fingerprint,
+            })
+            return adopted
+
         notify("transfer.pack", {"files": len(files), "artifacts": len(artifacts), "bytes": total_bytes})
         archive, manifest = _tar_stream(files, artifacts)
 
@@ -373,6 +680,9 @@ def transfer_project(
     # by the deploying account; -m avoids preserving archive timestamps.
     unpack = session.run(
         f"mkdir -p {quote(release_directory)} && "
+        # Drop any previous completion marker first: if this unpack is
+        # interrupted, the release must not look complete on the next retry.
+        f"rm -f {quote(_marker_path(release_directory))} && "
         f"tar -xzf {quote(staging)} -C {quote(release_directory)} --no-same-owner -m && "
         f"rm -f {quote(staging)}",
         timeout=settings.execution_transfer_timeout_seconds,
@@ -403,6 +713,16 @@ def transfer_project(
     report.manifest = manifest[: settings.execution_manifest_preview_files]
     report.excluded_count = len(excluded)
     report.excluded_paths = sorted(set(excluded))[: settings.execution_manifest_preview_files]
+    report.fingerprint = fingerprint
+    # Completion marker last: its presence is what lets a retry reuse this
+    # release instead of re-transferring. Failure only costs a re-transfer.
+    try:
+        _write_marker(session, report, manifest, artifacts_fingerprint)
+    except Exception:
+        report.warnings.append(
+            "The transfer completed but its reuse marker could not be written; "
+            "a retry will transfer the project again."
+        )
     notify("transfer.done", {
         "files": report.total_files, "bytes": report.total_bytes,
         "categories": report.categories, "excluded": report.excluded_count,

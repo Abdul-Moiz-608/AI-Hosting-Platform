@@ -1629,7 +1629,8 @@ function renderTransfer(transfer) {
   const block = document.querySelector('#exec-transfer-block');
   block.classList.remove('d-none');
   document.querySelector('#exec-transfer-badge').textContent =
-    `${transfer.total_files || 0} files · ${Math.round((transfer.total_bytes || 0) / 1024)} KB`;
+    `${transfer.total_files || 0} files · ${Math.round((transfer.total_bytes || 0) / 1024)} KB` +
+    (transfer.reused ? ' · reused, transfer skipped' : '');
 
   const categories = Object.entries(transfer.categories || {});
   const tiles = [
@@ -1761,6 +1762,11 @@ function applyEvent(event) {
     case 'transfer.done':
       setStage('TRANSFER', 'is-done', `${event.data?.files || 0} files delivered`);
       break;
+    case 'transfer.reused':
+      setStage('TRANSFER', 'is-done',
+        `Already on server — reusing ${event.data?.files || 0} files, transfer skipped`);
+      setCurrentActivity(event.message || 'Reusing the release already on the server', 'transfer');
+      break;
     case 'validation.start':
       setStage('VALIDATION', 'is-active', 'Running preflight checks');
       break;
@@ -1882,7 +1888,7 @@ function subscribeRun(runId) {
   ['job.start', 'ssh.connected', 'ssh.host_key_changed', 'ssh.host_key_rejected', 'ssh.host_key_trusted',
    'capability.start', 'capability.check', 'capability.remediation.start', 'capability.remediation.end',
    'capability.end', 'transfer.start', 'transfer.fetch', 'transfer.pack', 'file.write',
-   'transfer.done', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
+   'transfer.done', 'transfer.reused', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
    'validation.remediation.start', 'validation.remediation.end',
    'execution.start', 'step.start', 'step.retry', 'step.end', 'doctor.status', 'doctor.result', 'done', 'error', 'blocked',
   ].forEach(name => execStream.addEventListener(name, handle));
