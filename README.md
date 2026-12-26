@@ -110,6 +110,15 @@ then a re-scan) and the deployment continues in the same run. You will see
 the transparency log. No reconnect or bootstrap re-run is needed: the fix
 uses the root/passwordless-sudo access bootstrap already set up.
 
+The same rule applies at preflight validation, after the project is
+transferred: dependency resolution runs inside an isolated virtualenv
+(never the PEP 668 externally-managed system Python, and never with
+`--break-system-packages`), and if the server environment still blocks a
+check — missing venv, package-index network, permissions — the AI Doctor
+repairs the environment and retries preflight automatically (bounded)
+instead of reporting "your project has errors". Only genuine dependency
+conflicts in your manifests are reported as project errors.
+
 What still stops a deployment, with a clear explanation: insufficient RAM
 or disk, an unsupported CPU architecture, a missing GPU, a published port
 already in use by another process, and errors in your own application code.

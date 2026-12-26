@@ -26,7 +26,7 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 
 try:
-    from .capability_remediation import scan_and_remediate
+    from .capability_remediation import repair_validation_environment, scan_and_remediate
     from .capability_scanner import scan
     from .database import SessionLocal
     from .environment_stage import (
@@ -43,7 +43,7 @@ try:
     from .step_runner import run_plan
     from .transparency import emit, redact, reset_sequence
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
-    from capability_remediation import scan_and_remediate
+    from capability_remediation import repair_validation_environment, scan_and_remediate
     from capability_scanner import scan
     from database import SessionLocal
     from environment_stage import (
@@ -399,19 +399,49 @@ def execute_run(run_id: str) -> None:
             "Running preflight validation on the transferred project. This checks syntax, types, "
             "dependencies and the deployment definition without building the application."
         ), phase=RunPhase.VALIDATION.value)
+        # Infrastructure failures (PEP 668 system Python, missing venv,
+        # package-index network, ...) are the server's problem, not the
+        # project's: the AI Doctor repairs the environment and preflight is
+        # retried, bounded to 2 rounds. Only genuine project errors block
+        # with "fix the project".
         validation = validate_project(session, plan)
+        for _round in range(2):
+            infra = validation.infrastructure_failures
+            if not infra or validation.project_failures:
+                break
+            repair_validation_environment(
+                session, plan, [c.key for c in infra],
+                on_event=lambda kind, message, level, data: emit(
+                    run_id, kind, message, phase=RunPhase.VALIDATION.value,
+                    level=EventLevel.ERROR if level == "ERROR" else EventLevel.INFO,
+                    data=data,
+                ),
+            )
+            if is_cancelled(run_id):
+                _cancel(db, run, RunPhase.VALIDATION)
+                return
+            validation = validate_project(session, plan)
         _save_report(db, run, "validation", validation)
         for check in validation.checks:
             if check.outcome in {CheckOutcome.FAIL, CheckOutcome.WARN}:
                 emit(run_id, "build/test", f"{check.label}: {check.detail or check.outcome.value}",
                      phase=RunPhase.VALIDATION.value, step_id=check.key,
                      level=EventLevel.ERROR if check.outcome is CheckOutcome.FAIL else EventLevel.WARN,
-                     data={"location": check.location, "output": check.output})
+                     data={"location": check.location, "output": check.output,
+                           "category": check.category})
         if not validation.passed:
-            message = (
-                "Preflight validation failed. The transferred project has errors, so nothing was built "
-                "and no service was started. Fix the project and retry."
-            )
+            if validation.infrastructure_failures and not validation.project_failures:
+                message = (
+                    "Preflight validation was blocked by the server environment, not by your "
+                    "project. The AI Doctor tried to repair it automatically and retried; the "
+                    "remaining items below need attention on the server. Nothing was built and "
+                    "no service was started."
+                )
+            else:
+                message = (
+                    "Preflight validation failed. The transferred project has errors, so nothing was built "
+                    "and no service was started. Fix the project and retry."
+                )
             emit(run_id, "validation.end", message, phase=RunPhase.VALIDATION.value, level=EventLevel.ERROR,
                  data={"failures": validation.failures})
             _block(db, run, RunPhase.VALIDATION, message, validation.failures)

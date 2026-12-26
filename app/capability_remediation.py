@@ -260,3 +260,86 @@ def scan_and_remediate(
                 )
         report.required_upgrades = upgrades
     return report
+
+
+# Validation check key -> capability keys whose fixed package sets repair the
+# environment that check needs. Used when preflight fails for an
+# infrastructure reason (e.g. venv creation failed) even though the earlier
+# capability scan passed: the Doctor installs the tooling and the pipeline
+# retries preflight, instead of blaming the transferred project.
+_VALIDATION_REPAIRS: dict[str, tuple[str, ...]] = {
+    "python_deps": ("python_venv", "pkgmgr_pip3"),
+    "python_syntax": ("pkgmgr_python3", "python_venv"),
+    "node_deps": ("pkgmgr_npm",),
+    "node_syntax": ("pkgmgr_npm",),
+    "typescript": ("pkgmgr_npm",),
+    "go_vet": ("runtime_go",),
+}
+
+_REPAIR_LABELS = {
+    "python_venv": "Python virtualenv support",
+    "pkgmgr_pip3": "pip",
+    "pkgmgr_python3": "Python 3",
+    "pkgmgr_npm": "npm",
+    "runtime_go": "Go runtime",
+}
+
+
+def repair_validation_environment(
+    session: Session,
+    plan: dict[str, Any],
+    check_keys: list[str],
+    on_event: EventFn | None = None,
+) -> bool:
+    """Install the tooling an infrastructure-blocked preflight check needs.
+
+    Returns True when a repair command ran (the caller then retries
+    preflight); False when no known repair exists for these checks (e.g. a
+    pure network outage, where the bounded retry itself is the remedy).
+    Only the same fixed package sets as capability remediation are used.
+    """
+    emit = on_event or (lambda *_args: None)
+    wanted: list[str] = []
+    for check_key in check_keys:
+        for capability_key in _VALIDATION_REPAIRS.get(check_key, ()):
+            if capability_key not in wanted:
+                wanted.append(capability_key)
+    if not wanted:
+        return False
+    checks = [
+        CapabilityCheck(
+            key=key, label=_REPAIR_LABELS.get(key, key),
+            required="installed", detected="preflight infrastructure failure",
+            outcome=CheckOutcome.FAIL, remedy=f"install {_REPAIR_LABELS.get(key, key)}",
+            auto_fixable=True, remediation=f"install {_REPAIR_LABELS.get(key, key)}",
+        )
+        for key in wanted
+    ]
+    labels = ", ".join(check.label for check in checks)
+    emit(
+        "validation.remediation.start",
+        f"AI Doctor: preflight was blocked by the server environment, not your project. "
+        f"Repairing {labels} automatically, then retrying preflight.",
+        "INFO", {"checks": wanted},
+    )
+    settings = get_settings()
+    detail = ""
+    try:
+        result = session.run(
+            _install_command(checks, plan),
+            timeout=settings.execution_remediation_timeout_seconds,
+        )
+        if not result.ok:
+            detail = (result.stderr or result.stdout or "").strip()[-500:]
+    except CommandTimeout as exc:
+        detail = str(exc)
+    except Exception as exc:  # transport drop etc.: retry preflight anyway
+        detail = f"the repair command could not complete: {exc}"
+    emit(
+        "validation.remediation.end",
+        (f"AI Doctor repair of {labels} finished; retrying preflight."
+         if not detail else
+         f"AI Doctor repair of {labels} reported a problem: {detail}. Retrying preflight."),
+        "INFO" if not detail else "ERROR", {"checks": wanted},
+    )
+    return True

@@ -1764,6 +1764,13 @@ function applyEvent(event) {
     case 'validation.start':
       setStage('VALIDATION', 'is-active', 'Running preflight checks');
       break;
+    case 'validation.remediation.start':
+      setStage('VALIDATION', 'is-active', 'AI Doctor fixing server environment…');
+      setCurrentActivity(event.message || 'AI Doctor is repairing the server environment', 'doctor');
+      break;
+    case 'validation.remediation.end':
+      setStage('VALIDATION', 'is-active', 'Fixed — retrying preflight');
+      break;
     case 'validation.end':
       setStage('VALIDATION', event.level === 'ERROR' ? 'is-failed' : 'is-done',
         event.level === 'ERROR' ? 'Preflight validation failed' : 'Preflight validation passed');
@@ -1831,8 +1838,12 @@ function renderRun(run) {
     const capability = run.capability;
     const validation = run.validation;
     const blockedOnCapability = capability && capability.outcome === 'FAIL';
+    const infraBlocked = !blockedOnCapability && (validation?.checks || [])
+      .some(c => c.outcome === 'FAIL' && c.category === 'infrastructure')
+      && !(validation?.checks || []).some(c => c.outcome === 'FAIL' && c.category !== 'infrastructure');
     renderBlocked(
-      blockedOnCapability ? 'Server requirements not met' : 'The transferred project has errors',
+      blockedOnCapability || infraBlocked ? 'Server environment needs attention'
+        : 'The transferred project has errors',
       run.error || '',
       blockedOnCapability ? (capability.required_upgrades || []) : (validation?.failures || []),
     );
@@ -1872,6 +1883,7 @@ function subscribeRun(runId) {
    'capability.start', 'capability.check', 'capability.remediation.start', 'capability.remediation.end',
    'capability.end', 'transfer.start', 'transfer.fetch', 'transfer.pack', 'file.write',
    'transfer.done', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
+   'validation.remediation.start', 'validation.remediation.end',
    'execution.start', 'step.start', 'step.retry', 'step.end', 'doctor.status', 'doctor.result', 'done', 'error', 'blocked',
   ].forEach(name => execStream.addEventListener(name, handle));
   execStream.onmessage = handle;

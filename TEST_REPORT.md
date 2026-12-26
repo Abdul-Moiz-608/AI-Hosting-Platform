@@ -180,3 +180,40 @@ Instruction: the AI must fix every error in the way of deployment.
 - Still unverified: the real deployment on the user's Linode from his PC
   instance (his bootstrap key; this environment must not deploy to it).
   Next step is his Retry deployment after pulling this commit.
+
+## Preflight PEP 668 fix (2026-12-26)
+
+- Real failure on the user's Linode (Ubuntu 24.04): capability scan passed
+  (pip auto-installed), project transferred (23 files), then preflight
+  blocked as "The transferred project has errors ... Dependency resolution:
+  pip could not resolve the declared dependencies. error:
+  externally-managed-environment". Root cause: preflight ran
+  `python3 -m pip install --dry-run` against the PEP 668 system Python.
+- Fix: preflight dependency resolution now runs inside a throwaway
+  virtualenv (`mktemp -d` + `python3 -m venv` + venv pip `--dry-run`,
+  trap-cleaned); `--break-system-packages` is never used. Validation checks
+  carry a `category` (project | infrastructure); environment failures
+  (externally-managed, venv/ensurepip missing, package-index network,
+  permissions, missing interpreters) route to AI Doctor repair
+  (`repair_validation_environment`: fixed python3-venv/pip/npm/Go package
+  sets) + bounded preflight retry (max 2 rounds) in the pipeline, and block
+  as "server environment needs attention" only if repair+retry still fail.
+  Genuine resolver conflicts (ResolutionImpossible, no matching
+  distribution with the index reachable, lockfile out of sync) remain
+  project errors. Same classification applied to node syntax/deps,
+  TypeScript (tsc not installed yet at preflight now defers to build
+  instead of failing the project), and Go vet. Frontend blocked-title and
+  stage text reflect infrastructure vs project; remediation events added
+  to the SSE subscription.
+- New `tests/test_preflight_pep668.py` (8 tests, mocked SSH): venv command
+  shape (never system pip, no --break-system-packages), externally-managed
+  and venv-creation failures classify infrastructure, resolver conflict
+  classifies project, network failure wins over "no matching
+  distribution", repair installs venv tooling, unknown check is a no-op,
+  infra -> repair -> preflight passes. Generated command verified with
+  `bash -n` and a real local venv dry-run (exit 0).
+- Full suite: **213 passed** (205 previous + 8 new). `node --check` clean.
+- Still unverified: the real deployment continuing on the user's Linode
+  from his PC instance (his bootstrap key). Next step is his Retry
+  deployment after pulling this commit; success = preflight passes and
+  Build & step execution starts.

@@ -168,6 +168,12 @@ class ValidationCheck(BaseModel):
     # Redacted, truncated command output kept for the audit log.
     output: str = ""
     blocking: bool = True
+    # "project" = the transferred code/manifests are wrong and the user must
+    # fix them. "infrastructure" = the server environment prevented the check
+    # (PEP 668 system Python, missing venv/pip, package-index network, ...);
+    # those route to AI Doctor auto-remediation + retry, never to a
+    # "your project has errors" block.
+    category: str = "project"
 
 
 class ValidationReport(BaseModel):
@@ -182,6 +188,16 @@ class ValidationReport(BaseModel):
     @property
     def passed(self) -> bool:
         return self.outcome is not CheckOutcome.FAIL
+
+    @property
+    def infrastructure_failures(self) -> list[ValidationCheck]:
+        return [c for c in self.checks
+                if c.outcome is CheckOutcome.FAIL and c.category == "infrastructure"]
+
+    @property
+    def project_failures(self) -> list[ValidationCheck]:
+        return [c for c in self.checks
+                if c.outcome is CheckOutcome.FAIL and c.category != "infrastructure"]
 
 
 # ── E.4 Step execution ─────────────────────────────────────────────────────

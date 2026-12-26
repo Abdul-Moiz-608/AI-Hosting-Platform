@@ -86,9 +86,80 @@ def _summarise(output: str) -> str:
     return lines[-1][:300]
 
 
+# Markers that mean "the server environment prevented this check", not "the
+# project is wrong". PEP 668 is the canonical case: Ubuntu 24.04 marks the
+# system Python externally-managed, so system pip refuses every install -
+# blaming the transferred project for that (as happened on a real Linode)
+# sends the user hunting for a bug that does not exist. Infrastructure
+# failures route to AI Doctor remediation + a bounded preflight retry.
+_INFRA_MARKERS = (
+    "externally-managed-environment",
+    "externally managed environment",
+    "launchforge: venv creation failed",
+    "ensurepip is not available",
+    "no module named venv",
+    "no module named pip",
+    "pip: command not found",
+    "python3: command not found",
+    "node: command not found",
+    "npm: command not found",
+    "go: command not found",
+    "command not found",
+    "permission denied",
+    "could not fetch url",
+    "failed to establish a new connection",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "connection timed out",
+    "connection reset",
+    "network is unreachable",
+    "read timed out",
+    "sslcertverificationerror",
+    "certificate verify failed",
+    "eai_again",
+    "enotfound",
+    "etimedout",
+    "econnreset",
+    "econnrefused",
+    "no space left on device",
+)
+
+# Markers that mean the declared dependencies genuinely cannot be resolved:
+# only these are project errors the user must fix in their manifests.
+_PROJECT_DEP_MARKERS = (
+    "resolutionimpossible",
+    "could not find a version that satisfies",
+    "no matching distribution found",
+    "conflicting dependencies",
+    "requires a different python",
+    "invalid requirement",
+    "error parsing",
+    "npm error code eusage",
+    "can only install packages when your package.json and package-lock.json",
+    "lock file's",
+    "does not satisfy",
+)
+
+
+def classify_failure(output: str) -> str:
+    """Classify a validator failure as "infrastructure" or "project".
+
+    Infrastructure wins when both appear: a resolver that never reached the
+    index (network down) also prints "no matching distribution", and that is
+    the server's network, not the project's manifest.
+    """
+    text = (output or "").lower()
+    if any(marker in text for marker in _INFRA_MARKERS):
+        return "infrastructure"
+    if any(marker in text for marker in _PROJECT_DEP_MARKERS):
+        return "project"
+    return "project"
+
+
 def _check(
     key: str, label: str, ok: bool, output: str = "", *,
     detail: str = "", blocking: bool = True, skipped: bool = False, warn: bool = False,
+    category: str = "project",
 ) -> ValidationCheck:
     if skipped:
         outcome = CheckOutcome.SKIPPED
@@ -108,7 +179,7 @@ def _check(
         key=key, label=label, outcome=outcome,
         detail=resolved_detail,
         location="" if ok or skipped else _first_location(output),
-        output=_detail(output), blocking=blocking,
+        output=_detail(output), blocking=blocking, category=category,
     )
 
 
@@ -137,6 +208,7 @@ def _validate_python(session: Session, release: str, detection: dict, timeout: i
     checks.append(_check(
         "python_syntax", "Python syntax check", compiled.ok, compiled.output,
         detail="" if compiled.ok else "Python could not compile the transferred sources.",
+        category="project" if compiled.ok else classify_failure(compiled.output),
     ))
 
     manifest = _has_file(session, release, "requirements.txt", "pyproject.toml", "Pipfile", "setup.py")
@@ -152,21 +224,42 @@ def _validate_python(session: Session, release: str, detection: dict, timeout: i
 
     if manifest == "requirements.txt":
         # --dry-run resolves the whole graph without installing anything.
+        # It MUST run inside an isolated virtualenv, never against the
+        # system Python: Ubuntu 24.04+ marks the system Python PEP 668
+        # externally-managed, so system pip refuses with
+        # "externally-managed-environment" even for a perfect project (and
+        # --break-system-packages is never an acceptable fix). The build
+        # installs into the release venv; preflight mirrors that in a
+        # throwaway venv that is removed afterwards.
         resolved = session.run(
-            f"cd {quote(release)} && python3 -m pip install --dry-run --quiet "
-            f"-r requirements.txt 2>&1 | tail -n 40",
+            f"cd {quote(release)} && lf_tmp=$(mktemp -d) && "
+            f"trap 'rm -rf \"$lf_tmp\"' EXIT && "
+            f"{{ python3 -m venv \"$lf_tmp/venv\" 2>&1 || "
+            f"{{ echo 'launchforge: venv creation failed'; exit 97; }}; }} && "
+            f"\"$lf_tmp/venv/bin/python\" -m pip install --dry-run --quiet "
+            f"--disable-pip-version-check -r requirements.txt 2>&1",
             timeout=timeout,
         )
         if "no such option" in resolved.output.lower():
             checks.append(_check(
                 "python_deps", "Dependency resolution", True, resolved.output,
                 detail="pip on this server is too old for --dry-run; resolution is deferred to the install step.",
-                blocking=False, warn=True,
+                blocking=False, warn=True, category="infrastructure",
+            ))
+        elif resolved.ok:
+            checks.append(_check(
+                "python_deps", "Dependency resolution", True, resolved.output,
+                detail="Dependencies resolve inside an isolated virtualenv.",
             ))
         else:
+            category = classify_failure(resolved.output)
             checks.append(_check(
-                "python_deps", "Dependency resolution", resolved.ok, resolved.output,
-                detail="" if resolved.ok else "pip could not resolve the declared dependencies.",
+                "python_deps", "Dependency resolution", False, resolved.output,
+                detail=("The server environment prevented dependency resolution "
+                        "(the AI Doctor will repair it and retry preflight)."
+                        if category == "infrastructure" else
+                        "pip could not resolve the declared dependencies."),
+                category=category,
             ))
     return checks
 
@@ -213,15 +306,22 @@ def _validate_node(session: Session, release: str, detection: dict, timeout: int
     checks.append(_check(
         "node_syntax", "JavaScript syntax check", syntax.ok, syntax.output,
         detail="" if syntax.ok else "Node reported a syntax error in the transferred sources.",
+        category="project" if syntax.ok else classify_failure(syntax.output),
     ))
     if lock == "package-lock.json":
         dry = session.run(
             f"cd {quote(release)} && npm ci --dry-run", timeout=timeout,
         )
+        category = "project" if dry.ok else classify_failure(dry.output)
         checks.append(_check(
             "node_deps", "Dependency resolution", dry.ok, dry.output,
-            detail="" if dry.ok else "npm could not resolve the lockfile against package.json. "
-                                     "Run 'npm install' locally and commit the updated lockfile.",
+            detail="" if dry.ok else (
+                "The server environment prevented dependency resolution "
+                "(the AI Doctor will repair it and retry preflight)."
+                if category == "infrastructure" else
+                "npm could not resolve the lockfile against package.json. "
+                "Run 'npm install' locally and commit the updated lockfile."),
+            category=category,
         ))
     checks.extend(_validate_typescript(session, release, lock, timeout))
     return checks
@@ -261,9 +361,24 @@ def _validate_typescript(session: Session, release: str, lockfile: str, timeout:
         command = f"{manager} exec tsc --noEmit"
         label = "TypeScript typecheck"
     result = session.run(f"cd {quote(release)} && {command}", timeout=timeout)
+    if not result.ok and any(marker in result.output.lower() for marker in (
+        "tsc: command not found", "command not found: tsc", "cannot find module 'typescript'",
+        'cannot find module "typescript"', "could not determine executable to run",
+        "not found: tsc", "missing script",
+    )):
+        # Preflight runs before dependencies are installed, so the project's
+        # own tsc legitimately may not exist yet. That is ordering, not a
+        # project error: defer to the build step, which installs first.
+        return [_check(
+            "typescript", label, True, result.output, blocking=False, warn=True,
+            category="infrastructure",
+            detail="TypeScript is not installed yet at preflight; the typecheck is "
+                   "deferred to the build step after dependencies are installed.",
+        )]
     return [_check(
         "typescript", label, result.ok, result.output,
         detail="" if result.ok else "The project TypeScript check failed. Fix the reported type errors and retry.",
+        category="project" if result.ok else classify_failure(result.output),
     )]
 
 
@@ -339,6 +454,7 @@ def _validate_go(session: Session, release: str, detection: dict, timeout: int) 
         _check(
             "go_vet", "Go build check", vet.ok, vet.output,
             detail="" if vet.ok else "go vet reported problems in the transferred sources.",
+            category="project" if vet.ok else classify_failure(vet.output),
         ),
     ]
 
