@@ -6,27 +6,21 @@
 
 
 /* ── Admin token ────────────────────────────────────────────────
-   When ADMIN_TOKEN is set on the server, API calls need it. The token
-   is asked once and kept in this browser only. */
+   LaunchForge has no user accounts: a single ADMIN_TOKEN (when set on
+   the server) protects the API. The login screen collects it, validates
+   it against GET /api/servers, and keeps it in this browser only under
+   'launchforge-admin-token'. A 401 anywhere returns to that screen. */
 (function () {
   const nativeFetch = window.fetch.bind(window);
-  let prompting = false;
   window.fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : input.url;
     const isApi = url.startsWith('/api/') || url.includes('/api/');
     const token = localStorage.getItem('launchforge-admin-token');
     const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined));
     if (isApi && token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
-    let response = await nativeFetch(input, { ...init, headers });
-    if (isApi && response.status === 401 && !prompting) {
-      prompting = true;
-      const entered = window.prompt('Enter your LaunchForge admin token (ADMIN_TOKEN from the .env file):');
-      prompting = false;
-      if (entered) {
-        localStorage.setItem('launchforge-admin-token', entered.trim());
-        headers.set('Authorization', `Bearer ${entered.trim()}`);
-        response = await nativeFetch(input, { ...init, headers });
-      }
+    const response = await nativeFetch(input, { ...init, headers });
+    if (isApi && response.status === 401 && !init.__lfAuthProbe) {
+      window.__lfRequireLogin?.();
     }
     return response;
   };
@@ -282,16 +276,25 @@ mobileMenuBtn.addEventListener('click', () => {
    SPA ROUTER
 ═══════════════════════════════════════════════════════════════ */
 const PAGES = {
-  home:    document.querySelector('#page-home'),
-  servers: document.querySelector('#page-servers'),
-  deploy:  document.querySelector('#page-deploy'),
+  dashboard: document.querySelector('#page-home'),
+  servers:   document.querySelector('#page-servers'),
+  deploy:    document.querySelector('#page-deploy'),
+  docs:      document.querySelector('#page-docs'),
+  login:     document.querySelector('#page-login'),
 };
+PAGES.home = PAGES.dashboard; /* legacy #home hash */
 
 let serverReady = false;
+let lfAuthed = false;
+let lfPendingRoute = null;
 
 function navigate(route) {
-  if (!PAGES[route]) route = 'home';
-  if (route === 'deploy' && !serverReady) route = 'servers';
+  if (route === 'home') route = 'dashboard';
+  if (!PAGES[route]) route = 'dashboard';
+  if (!lfAuthed && route !== 'login') { lfPendingRoute = route; route = 'login'; }
+  if (lfAuthed && route === 'login') route = 'dashboard';
+  if (route === 'deploy' && !serverReady && !sessionStorage.getItem('launchforge-deployment-job-id')) route = 'servers';
+  document.body.classList.toggle('is-locked', route === 'login');
 
   // Hide all pages
   Object.values(PAGES).forEach(p => p.classList.add('d-none'));
@@ -313,8 +316,7 @@ function navigate(route) {
     history.replaceState(null, '', `#${route}`);
   }
 
-  // Scroll to top on page switch (except home which has its own hero)
-  if (route !== 'home') window.scrollTo({ top: 0, behavior: 'smooth' });
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 
   // Close mobile nav if open
   mobileNav.classList.remove('open');
@@ -322,7 +324,7 @@ function navigate(route) {
 
   // Page-specific init
   if (route === 'servers') loadServers();
-  if (route === 'home')    loadTunnelStatusHome();
+  if (route === 'dashboard') { loadTunnelStatusHome(); loadDashboard(); }
 
   refreshIcons();
 }
@@ -337,11 +339,143 @@ document.addEventListener('click', e => {
 
 // Hash-based routing on load
 window.addEventListener('hashchange', () => {
-  navigate(location.hash.replace('#', '') || 'home');
+  navigate(location.hash.replace('#', '') || 'dashboard');
 });
 
-// Initial route
-navigate(location.hash.replace('#', '') || 'home');
+/* ── Login / logout (admin-token mechanism, no user accounts) ──── */
+function lfDisplayName() { return (localStorage.getItem('launchforge-display-name') || '').trim(); }
+function lfApplyIdentity() {
+  const name = lfDisplayName() || 'Admin';
+  const nameEl = document.querySelector('#user-name');
+  const avatarEl = document.querySelector('#user-avatar');
+  if (nameEl) nameEl.textContent = name;
+  if (avatarEl) avatarEl.textContent = name.charAt(0).toUpperCase();
+  const greet = document.querySelector('#dash-greeting');
+  if (greet) greet.textContent = lfDisplayName() ? `Welcome back, ${lfDisplayName()}.` : 'Welcome back.';
+}
+function lfShowLogin(message) {
+  lfAuthed = false;
+  localStorage.removeItem('launchforge-session');
+  navigate('login');
+  const err = document.querySelector('#login-error');
+  const errText = document.querySelector('#login-error-text');
+  if (message && err && errText) { errText.textContent = message; err.classList.remove('d-none'); }
+  document.querySelector('#login-name').value = lfDisplayName();
+  setTimeout(() => document.querySelector('#login-token')?.focus(), 60);
+  refreshIcons();
+}
+window.__lfRequireLogin = () => { if (lfAuthed || localStorage.getItem('launchforge-session')) lfShowLogin('Your session token was rejected. Sign in again with the current ADMIN_TOKEN.'); };
+async function lfValidateToken(token) {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const response = await fetchWithTimeout('/api/servers', { headers, __lfAuthProbe: true }, 15000);
+  return response;
+}
+function lfEnterApp() {
+  lfAuthed = true;
+  localStorage.setItem('launchforge-session', '1');
+  lfApplyIdentity();
+  const target = lfPendingRoute && lfPendingRoute !== 'login' ? lfPendingRoute
+    : (location.hash.replace('#', '') || 'dashboard');
+  lfPendingRoute = null;
+  navigate(target === 'login' ? 'dashboard' : target);
+}
+document.querySelector('#login-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = document.querySelector('#login-submit');
+  const token = document.querySelector('#login-token').value.trim();
+  const name = document.querySelector('#login-name').value.trim();
+  const err = document.querySelector('#login-error');
+  err.classList.add('d-none');
+  setButtonLoading(button, 'Validating token…', true);
+  try {
+    const response = await lfValidateToken(token);
+    if (response.status === 401) {
+      throw new Error(token
+        ? 'That admin token was rejected. Check ADMIN_TOKEN in the server .env file and try again.'
+        : 'This LaunchForge requires an admin token. Enter the ADMIN_TOKEN from the server .env file.');
+    }
+    if (!response.ok) throw new Error('LaunchForge did not answer the sign-in check. Is it still running?');
+    if (token) localStorage.setItem('launchforge-admin-token', token);
+    else localStorage.removeItem('launchforge-admin-token');
+    if (name) localStorage.setItem('launchforge-display-name', name);
+    else localStorage.removeItem('launchforge-display-name');
+    document.querySelector('#login-token').value = '';
+    showToast(name ? `Welcome, ${name}` : 'Signed in to LaunchForge', 'shield-check');
+    lfEnterApp();
+  } catch (error) {
+    document.querySelector('#login-error-text').textContent = error.message;
+    err.classList.remove('d-none');
+  } finally {
+    setButtonLoading(button, 'Sign in to LaunchForge', false);
+  }
+});
+document.querySelector('#login-token-toggle')?.addEventListener('click', () => {
+  const input = document.querySelector('#login-token');
+  input.type = input.type === 'password' ? 'text' : 'password';
+  input.focus();
+});
+function lfLogout() {
+  localStorage.removeItem('launchforge-admin-token');
+  localStorage.removeItem('launchforge-session');
+  sessionStorage.removeItem('launchforge-deployment-job-id');
+  sessionStorage.removeItem('launchforge-run-id');
+  sessionStorage.removeItem('launchforge-connected-server-id');
+  showToast('Logged out — admin token cleared from this browser', 'log-out');
+  lfShowLogin();
+}
+document.querySelector('#logout-btn')?.addEventListener('click', lfLogout);
+document.querySelector('#logout-btn-mobile')?.addEventListener('click', lfLogout);
+document.querySelectorAll('[data-doc-target]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('[data-doc-target]').forEach(b => b.classList.toggle('active', b === btn));
+    document.getElementById(btn.dataset.docTarget)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+});
+
+/* ── Deploy wizard state ───────────────────────────────────────── */
+let wizardStep = 1;
+let wizardMaxStep = 1;
+function goWizardStep(step, { unlock = false } = {}) {
+  step = Math.max(1, Math.min(5, step));
+  if (unlock) wizardMaxStep = Math.max(wizardMaxStep, step);
+  if (step > wizardMaxStep) return;
+  wizardStep = step;
+  document.querySelectorAll('[data-wizard-panel]').forEach(panel => {
+    const active = Number(panel.dataset.wizardPanel) === step;
+    panel.hidden = !active;
+    panel.classList.toggle('is-active', active);
+    if (active) { panel.classList.remove('panel-enter'); void panel.offsetWidth; panel.classList.add('panel-enter'); }
+  });
+  document.querySelectorAll('[data-wizard-step]').forEach(btn => {
+    const n = Number(btn.dataset.wizardStep);
+    btn.classList.toggle('is-active', n === step);
+    btn.classList.toggle('is-complete', n < step);
+    btn.classList.toggle('is-locked', n > wizardMaxStep);
+    btn.setAttribute('aria-current', n === step ? 'step' : 'false');
+    btn.querySelector('.wizard-step-num').textContent = n < step ? '✓' : n;
+  });
+  if (step > 1) document.querySelector('#deployment-result')?.classList.remove('d-none');
+  refreshIcons();
+}
+function unlockWizardStep(step) { wizardMaxStep = Math.max(wizardMaxStep, step); goWizardStep(wizardStep); }
+document.querySelectorAll('[data-wizard-step]').forEach(btn =>
+  btn.addEventListener('click', () => goWizardStep(Number(btn.dataset.wizardStep))));
+document.querySelectorAll('[data-wizard-go]').forEach(btn =>
+  btn.addEventListener('click', () => goWizardStep(Number(btn.dataset.wizardGo), { unlock: true })));
+
+/* Initial route: restore a validated session, otherwise login. */
+(async function lfBoot() {
+  lfApplyIdentity();
+  navigate(location.hash.replace('#', '') || 'dashboard'); /* locked -> login */
+  if (!localStorage.getItem('launchforge-session')) { lfShowLogin(); return; }
+  try {
+    const response = await lfValidateToken(localStorage.getItem('launchforge-admin-token') || '');
+    if (response.ok) lfEnterApp();
+    else lfShowLogin('Your saved token is no longer valid. Sign in again.');
+  } catch (_) {
+    lfShowLogin('Could not reach LaunchForge to validate your session. Check it is running, then sign in.');
+  }
+})();
 
 /* ═══════════════════════════════════════════════════════════════
    STAR CANVAS (Home hero background)
@@ -421,11 +555,57 @@ async function loadTunnelStatusHome() {
       link.classList.add('d-none');
       if (offline) { offline.classList.remove('d-none'); offline.textContent = 'offline'; }
     }
+    const dashTunnel = document.querySelector('#dash-tunnel-status');
+    if (dashTunnel) dashTunnel.textContent = data.public_url ? 'Online' : 'Offline';
+    const navText = document.querySelector('#nav-status-text');
+    if (navText) navText.textContent = data.public_url ? 'Tunnel online' : 'Platform online';
   } catch (err) {
     console.error('Tunnel status error:', err);
     const offline = document.querySelector('#tunnel-offline-home');
     if (offline) { offline.classList.remove('d-none'); offline.textContent = 'status unavailable — is LaunchForge still running?'; }
   }
+}
+
+/* ── Dashboard values from the DB-backed APIs ──────────────────── */
+async function loadDashboard() {
+  lfApplyIdentity();
+  try {
+    const response = await fetchWithTimeout('/api/servers', {}, 15000);
+    const servers = await response.json().catch(() => null);
+    if (!response.ok || !Array.isArray(servers)) throw new Error(apiErrorMessage(servers, 'Could not load servers.'));
+    const ready = servers.filter(s => (s.connection_status || s.status) === 'READY').length;
+    serverReady = ready > 0;
+    document.querySelector('#dash-server-total').textContent = servers.length;
+    document.querySelector('#dash-server-ready').textContent =
+      servers.length ? `${ready} ready to deploy` : 'Connect your first VPS';
+    const list = document.querySelector('#dash-server-list');
+    list.innerHTML = servers.length ? servers.slice(0, 4).map(s => {
+      const status = s.connection_status || s.status || 'UNKNOWN';
+      return `<div class="dash-server-row">
+        <span class="dash-server-dot ${status === 'READY' ? 'is-ready' : ''}"></span>
+        <div><strong>${escapeHtml(s.label || s.host)}</strong><small>${escapeHtml(s.host)}:${escapeHtml(s.ssh_port)}</small></div>
+        <span class="badge-modern">${escapeHtml(status)}</span>
+      </div>`;
+    }).join('') : '<p class="dash-empty">No servers yet — connect a VPS to start deploying.</p>';
+  } catch (error) {
+    const list = document.querySelector('#dash-server-list');
+    if (list) list.innerHTML = `<p class="dash-empty">${escapeHtml(error.message)}</p>`;
+  }
+  const jobId = sessionStorage.getItem('launchforge-deployment-job-id');
+  if (!jobId) return;
+  try {
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(jobId)}`, {}, 20000);
+    const job = await response.json().catch(() => ({}));
+    if (!response.ok) return;
+    document.querySelector('#dash-deployment-status').textContent = job.status || '—';
+    document.querySelector('#dash-deployment-detail').textContent = `Job ${String(job.jobId || jobId).slice(0, 8)}…`;
+    document.querySelector('#dash-plan-status').textContent =
+      job.plan ? (job.plan.valid ? 'Valid plan' : 'Plan needs attention') : 'No plan yet';
+    document.querySelector('#dash-plan-detail').textContent = job.plan
+      ? `${job.plan.steps?.length || 0} operations · ${job.status === 'APPROVED' ? 'approved' : 'awaiting approval'}`
+      : 'Compiled after analysis';
+  } catch (_) { /* dashboard stays honest with placeholders */ }
+  refreshIcons();
 }
 
 /* ── loadServers (original logic — preserved exactly, UI enhanced) ── */
@@ -469,6 +649,11 @@ async function loadServers() {
 
   const countBadge = document.querySelector('#server-count');
   if (countBadge) countBadge.textContent = servers.length || '0';
+  const readyCount = servers.filter(s => (s.connection_status || s.status) === 'READY').length;
+  const fleetTotal = document.querySelector('#fleet-total');
+  const fleetReady = document.querySelector('#fleet-ready');
+  if (fleetTotal) fleetTotal.textContent = servers.length;
+  if (fleetReady) fleetReady.textContent = readyCount;
 
   document.querySelector('#server-list').innerHTML = servers.length
     ? servers.map(s => {
@@ -795,6 +980,7 @@ repositoryForm.addEventListener('submit', async event => {
   repositoryError.classList.add('d-none');
   repositoryError.querySelector('.alert-retry').classList.add('d-none');
   repositoryCard.classList.add('d-none');
+  wizardMaxStep = 1; goWizardStep(1);
   document.querySelector('#deployment-selection').classList.add('d-none');
   document.querySelector('#deployment-result').classList.add('d-none');
   document.querySelector('#repository-loading').classList.add('d-none');
@@ -821,9 +1007,10 @@ repositoryForm.addEventListener('submit', async event => {
 
     // Populate repository card (original logic)
     const avatarEl = document.querySelector('#repo-avatar');
-    avatarEl.style.backgroundImage = `url(https://github.com/${encodeURIComponent(data.owner)}.png?size=80)`;
-    avatarEl.style.backgroundSize  = 'cover';
-    avatarEl.innerHTML = '';
+    /* Initials tile instead of a remote avatar: fully offline-capable. */
+    avatarEl.style.backgroundImage = '';
+    avatarEl.textContent = String(data.owner || '?').charAt(0).toUpperCase();
+    avatarEl.classList.add('repo-avatar-initial');
 
     document.querySelector('#repository-owner').textContent      = data.owner || 'Unknown owner';
     document.querySelector('#repository-name').textContent       = `${data.owner}/${data.repo}`;
@@ -899,10 +1086,9 @@ const DOCTOR_STATUS_LABELS = {
 
 function renderDoctorStatus(doctor, { log = true } = {}) {
   if (!doctor || !doctor.status) return;
-  document.querySelector('#doctor-status-card')?.classList.remove('d-none');
-  const title = document.querySelector('#doctor-status-title');
-  const badge = document.querySelector('#doctor-status-badge');
-  const detail = document.querySelector('#doctor-status-detail');
+  /* No connected-status box: only a diagnostics panel, and only when
+     there is a root-cause report / escalation worth showing. */
+  const title = document.querySelector('#doctor-diagnostics-title');
   const modeLine = document.querySelector('#doctor-mode');
   const diag = extractDiagnostics(doctor, doctor.report);
   const titles = {
@@ -912,7 +1098,6 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
     UNAVAILABLE: 'Doctor unavailable',
   };
   if (title) title.textContent = titles[doctor.status] || DOCTOR_STATUS_LABELS[doctor.status] || doctor.status;
-  if (badge) badge.textContent = doctor.status.replaceAll('_', ' ');
   if (modeLine) modeLine.textContent = doctorModeLabel(doctor);
   // Full backend reason, never truncated or replaced by a bare status.
   const fallbackDetail = doctor.status === 'UNAVAILABLE'
@@ -926,9 +1111,8 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
   if (/kimi/i.test(detailText) && /(required|missing|not configured|no\b[^.]*\bkey|api[_ ]?key)/i.test(detailText)) {
     detailText += ' Note: no Kimi/AI key is required — deterministic diagnosis and known fixes run without one; a key only adds AI diagnosis for unknown failures.';
   }
-  if (detail) detail.textContent = detailText;
-
   const report = document.querySelector('#doctor-report');
+  const panel = document.querySelector('#doctor-diagnostics');
   if (report) {
     const outcome = diagText(doctor.outcome, doctor.report?.outcome);
     const showDiag = diag.hasAny && (diag.rootCause || diag.triedFixes.length ||
@@ -940,13 +1124,16 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
         ? `<p class="diag-summary"><span class="diag-label">Why it escalated</span>${escapeHtml(diag.escalationReason)}</p>` : '';
       report.classList.remove('d-none');
       report.innerHTML =
+        `<p class="diag-summary">${escapeHtml(detailText)}</p>` +
         (outcome ? `<strong>${escapeHtml(outcome.replaceAll('_', ' '))}</strong>` : '') +
         rootCause + escalation + diagnosticsHtml(diag);
+      if (panel) panel.classList.toggle('d-none', !report.innerHTML.trim());
       if (!report.innerHTML.trim()) report.classList.add('d-none');
     } else {
       // No report for this status/job: clear any previous job's report.
       report.innerHTML = '';
       report.classList.add('d-none');
+      if (panel) panel.classList.add('d-none');
     }
   }
   if (log && !document.querySelector('#execution')?.classList.contains('d-none')) appendDoctorLog(doctor);
@@ -1058,12 +1245,7 @@ async function startDeployment(strategy, optionButton) {
     return;
   }
   const result   = document.querySelector('#job-result');
-  const deploySteps = document.querySelectorAll('#page-deploy .flow-step');
-  const deployConnectors = document.querySelectorAll('#page-deploy .flow-connector');
-  deploySteps[1]?.classList.remove('is-active');
-  deploySteps[1]?.classList.add('is-complete');
-  deploySteps[2]?.classList.add('is-active');
-  deployConnectors[1]?.classList.add('is-complete');
+  goWizardStep(2, { unlock: true });
   const progress = document.querySelector('#deployment-progress');
   const options  = document.querySelectorAll('.deployment-option');
 
@@ -1074,7 +1256,7 @@ async function startDeployment(strategy, optionButton) {
   });
 
   document.querySelector('#deployment-result').classList.remove('d-none');
-  document.querySelector('#doctor-status-card')?.classList.add('d-none');
+  document.querySelector('#doctor-diagnostics')?.classList.add('d-none');
   result.classList.remove('d-none');
   progress.classList.remove('d-none');
   renderDeploymentProgress('QUEUED');
@@ -1209,7 +1391,6 @@ const SOURCE_TEXT = {
 };
 
 let currentPlan = null;
-let planPreviewArtifacts = [];
 
 function planLabel(kind) {
   return ARTIFACT_LABELS[kind] || kind;
@@ -1406,37 +1587,6 @@ function renderPlanWarnings(plan) {
   ].join('');
 }
 
-/* ── Artifact preview (tabbed) ─────────────────────────────── */
-function selectPlanPreview(index) {
-  const artifact = planPreviewArtifacts[index];
-  if (!artifact) return;
-  document.querySelector('#plan-preview-body').textContent = artifact.content || '';
-  document.querySelectorAll('#plan-preview-tabs .plan-tab').forEach((tab, i) => {
-    tab.classList.toggle('active', i === index);
-    tab.setAttribute('aria-selected', i === index ? 'true' : 'false');
-  });
-}
-
-function renderPlanPreview(plan) {
-  planPreviewArtifacts = (plan.artifacts || []).filter(a => a.content);
-  const block = document.querySelector('#plan-preview-block');
-  if (!planPreviewArtifacts.length) {
-    block.classList.add('d-none');
-    return;
-  }
-  block.classList.remove('d-none');
-  document.querySelector('#plan-preview-tabs').innerHTML = planPreviewArtifacts.map((a, i) => `
-    <button type="button" class="plan-tab ${i === 0 ? 'active' : ''}" role="tab"
-      data-preview-index="${i}" aria-selected="${i === 0}">${escapeHtml(planLabel(a.kind))}</button>`).join('');
-  selectPlanPreview(0);
-}
-
-document.addEventListener('click', event => {
-  const tab = event.target.closest('[data-preview-index]');
-  if (!tab) return;
-  selectPlanPreview(Number(tab.dataset.previewIndex));
-});
-
 document.addEventListener('click', event => {
   const toggle = event.target.closest('.plan-block-toggle');
   if (!toggle) return;
@@ -1494,11 +1644,15 @@ function renderEnvironment(report) {
   const missing = report?.missing || [];
   const missingVariables = (report?.variables || []).filter(v => missing.includes(v.name));
 
+  const emptyNote = document.querySelector('#wizard-env-empty');
+  const toApprove = document.querySelector('#wizard-to-approve');
+  if (toApprove) toApprove.disabled = missingVariables.length > 0;
   if (!missingVariables.length) {
     block.classList.add('d-none');
+    if (emptyNote) emptyNote.classList.remove('d-none');
     return;
   }
-
+  if (emptyNote) emptyNote.classList.add('d-none');
   block.classList.remove('d-none');
   const badge = environmentBadge(report);
   state.className = badge.cls;
@@ -1564,6 +1718,7 @@ document.querySelector('#environment-form')?.addEventListener('submit', async ev
     if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not save environment values.'));
     renderEnvironment(data.environment);
     showToast(data.environment.missing?.length ? 'Saved securely; required values are still missing' : 'Environment values saved securely', 'lock-keyhole');
+    if (!data.environment.missing?.length) goWizardStep(4, { unlock: true });
   } catch (error) {
     showToast(error.message, 'circle-alert');
   } finally {
@@ -1591,7 +1746,9 @@ function renderDeploymentPlan(plan) {
   renderPlanResources(plan);
   renderPlanTimeline(plan);
   renderPlanWarnings(plan);
-  renderPlanPreview(plan);
+  unlockWizardStep(4);
+  const toEnv = document.querySelector('#wizard-to-environment');
+  if (toEnv) toEnv.disabled = false;
   renderPlanReview(plan);
   loadEnvironmentSchema();
   document.querySelector('#plan-json-body').textContent = JSON.stringify(plan, null, 2);
@@ -1630,6 +1787,7 @@ document.querySelector('#plan-change-strategy')?.addEventListener('click', () =>
     option.classList.remove('is-selected');
     if (option.dataset.strategy !== 'docker') option.disabled = false;
   });
+  wizardMaxStep = 2; goWizardStep(1);
   document.querySelector('#deployment-selection').scrollIntoView({ behavior: 'smooth', block: 'start' });
   showToast('Select a strategy to rebuild the plan', 'undo-2');
 });
@@ -1672,6 +1830,7 @@ document.querySelector('#plan-approve')?.addEventListener('click', async event =
     await showProviderAdapter();
     // Gate 1 has closed, so the execution phase becomes available.
     showExecution();
+    goWizardStep(5, { unlock: true });
     resetExecutionView();
     setRunStatus('NONE');
     void watchApprovedJob(activeDeploymentJobId);
@@ -1693,17 +1852,6 @@ document.querySelector('#plan-copy')?.addEventListener('click', async () => {
     showToast('Deployment plan JSON copied', 'copy-check');
   } catch (_) {
     showToast('Copy failed — use Download instead, or copy manually.', 'circle-alert');
-  }
-});
-
-document.querySelector('#plan-preview-copy')?.addEventListener('click', async () => {
-  const body = document.querySelector('#plan-preview-body').textContent;
-  if (!body) return;
-  try {
-    await navigator.clipboard.writeText(body);
-    showToast('Artifact copied to clipboard', 'copy-check');
-  } catch (_) {
-    showToast('Copy failed — select the text and copy it manually (Ctrl+C).', 'circle-alert');
   }
 });
 
@@ -1738,7 +1886,8 @@ async function restoreDeploymentReview() {
     renderDoctorStatus(data.doctor);
     if (data.analysis) renderAnalysis(data);
     renderDeploymentPlan(data.plan);
-    if (data.status === 'APPROVED') showProviderAdapter().catch(() => {});
+    if (data.status === 'APPROVED') { goWizardStep(5, { unlock: true }); showProviderAdapter().catch(() => {}); }
+    else goWizardStep(4, { unlock: true });
   } catch (_) {
     // Keep the existing first-run UI available if restoring an older job fails.
   }
@@ -2459,6 +2608,7 @@ async function restoreExecution() {
     const job = await jobResponse.json();
     if (job.status !== 'APPROVED') return;
     showExecution();
+    unlockWizardStep(5);
     setRunStatus('NONE');
 
     const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/run`, {}, 20000);

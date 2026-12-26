@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060807">
-  <title>launchforge · AI-powered deployment</title>
+  <title>LaunchForge · AI-powered deployment platform</title>
+  <meta name="description" content="LaunchForge deploys your GitHub repository to your own server with AI analysis, an approval gate and full transparency.">
   <link href="/static/styles.css" rel="stylesheet">
 </head>
-<body>
+<body class="is-locked">
 
   <!-- Cinematic layered backdrop (original, canvas-driven, offline) -->
   <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
@@ -21,50 +22,84 @@
   <!-- ═══ TOPBAR ═══ -->
   <nav class="topbar" id="topbar">
     <div class="container-wide nav-inner">
-      <a class="brand" href="#" data-route="home">
-        <span class="brand-mark">
-          <svg viewBox="0 0 197.993783 195.369898" xmlns="http://www.w3.org/2000/svg" fill="currentColor" role="img" aria-label="LaunchForge logo">
-            <g transform="translate(-133.991568,209.804969) scale(0.100000,-0.100000)">
-              <path d="M1742 2080 c-399 -105 -537 -612 -247 -905 158 -160 394 -202 598
-              -105 92 44 147 107 331 384 181 274 217 315 292 336 223 63 404 -201 263 -382
-              -31 -40 -34 -48 -19 -48 27 0 130 -48 188 -87 75 -51 71 -53 118 39 56 110 69
-              296 29 413 -90 263 -370 422 -634 360 -135 -32 -241 -112 -332 -250 -25 -38
-              -103 -157 -173 -262 -150 -229 -169 -246 -281 -251 -228 -12 -332 269 -155
-              420 86 74 215 77 294 7 19 -16 38 -29 43 -29 6 0 45 53 88 117 89 133 89 129
-              -2 185 -115 73 -263 94 -401 58z"/>
-              <path d="M2676 1214 c-160 -39 -214 -92 -444 -434 -193 -286 -217 -312 -310
-              -330 -218 -41 -371 196 -245 383 34 50 33 66 -5 67 -21 0 -143 59 -178 85 -43
-              33 -44 32 -77 -19 -127 -201 -95 -472 77 -654 184 -194 473 -223 690 -68 70
-              50 88 74 299 391 179 268 202 290 311 289 232 -2 320 -305 128 -438 -78 -53
-              -201 -52 -278 3 -23 17 -45 31 -48 31 -6 0 -132 -184 -152 -222 -14 -26 -13
-              -27 49 -68 353 -231 826 33 827 462 1 341 -320 601 -644 522z"/>
-            </g>
-          </svg>
-        </span>
-        <span>LaunchForge</span>
+      <a class="brand" href="#dashboard" data-route="dashboard" aria-label="LaunchForge dashboard">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LaunchForge logo"><defs><linearGradient id="lf-grad-1" x1="6" y1="42" x2="42" y2="6"><stop offset="0" stop-color="#a3e635"/><stop offset=".55" stop-color="#2dd4bf"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><path d="M24 3 41 13v22L24 45 7 35V13L24 3Z" stroke="url(#lf-grad-1)" stroke-width="2.6" stroke-linejoin="round"/><path d="M17 13v17h14" stroke="#f4f7ed" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 30c4.5-1.2 7-4.4 7.6-9.2-4.8.6-8 3.1-9.2 7.6" fill="url(#lf-grad-1)"/><circle cx="34.5" cy="13.5" r="2.2" fill="#a78bfa"/></svg></span>
+        <span class="wordmark">Launch<b>Forge</b></span>
       </a>
-      <div class="nav-links">
-        <a class="nav-link" href="#" data-route="home">Home</a>
-        <a class="nav-link" href="#" data-route="servers">Servers</a>
-        <a class="nav-link" href="#" data-route="deploy">Deploy</a>
+      <div class="nav-links" role="navigation" aria-label="Primary">
+        <a class="nav-link" href="#dashboard" data-route="dashboard"><i data-lucide="layout-dashboard"></i>Dashboard</a>
+        <a class="nav-link" href="#deploy" data-route="deploy"><i data-lucide="rocket"></i>Deploy</a>
+        <a class="nav-link" href="#servers" data-route="servers"><i data-lucide="server"></i>Servers</a>
+        <a class="nav-link" href="#docs" data-route="docs"><i data-lucide="book-open"></i>Documentation</a>
       </div>
       <div class="nav-actions">
-        <span class="connection-pill"><span class="live-dot"></span><span class="pill-text">Platform online</span></span>
+        <span class="connection-pill" id="nav-status" title="Platform status"><span class="live-dot"></span><span class="pill-text" id="nav-status-text">Platform online</span></span>
         <button id="theme-toggle" class="icon-button" aria-label="Toggle color theme" title="Toggle theme"><i data-lucide="moon"></i></button>
-        <div class="avatar" title="Account">A</div>
+        <span class="user-chip" title="Signed in with the admin token"><span class="avatar" id="user-avatar">A</span><span class="user-name" id="user-name">Admin</span></span>
+        <button id="logout-btn" class="button button-ghost button-sm logout-btn" type="button"><i data-lucide="log-out"></i><span>Log out</span></button>
       </div>
       <button class="mobile-menu-btn icon-button" id="mobile-menu-btn" aria-label="Menu"><i data-lucide="menu"></i></button>
     </div>
-    <!-- mobile nav drawer -->
     <div class="mobile-nav" id="mobile-nav">
-      <a class="mobile-nav-link" href="#" data-route="home">Home</a>
-      <a class="mobile-nav-link" href="#" data-route="servers">Servers</a>
-      <a class="mobile-nav-link" href="#" data-route="deploy">Deploy</a>
+      <a class="mobile-nav-link" href="#dashboard" data-route="dashboard">Dashboard</a>
+      <a class="mobile-nav-link" href="#deploy" data-route="deploy">Deploy</a>
+      <a class="mobile-nav-link" href="#servers" data-route="servers">Servers</a>
+      <a class="mobile-nav-link" href="#docs" data-route="docs">Documentation</a>
+      <button class="mobile-nav-link mobile-logout" id="logout-btn-mobile" type="button">Log out</button>
     </div>
   </nav>
 
+  <!-- ═══════════════════════════════ PAGE: LOGIN ═══════════════════════════════ -->
+  <main id="page-login" class="page page-login">
+    <div class="login-shell">
+      <section class="login-brand-panel" aria-hidden="true">
+        <div class="login-orbit"><span></span><span></span><span></span></div>
+        <div class="login-logo"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LaunchForge logo"><defs><linearGradient id="lf-grad-2" x1="6" y1="42" x2="42" y2="6"><stop offset="0" stop-color="#a3e635"/><stop offset=".55" stop-color="#2dd4bf"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><path d="M24 3 41 13v22L24 45 7 35V13L24 3Z" stroke="url(#lf-grad-2)" stroke-width="2.6" stroke-linejoin="round"/><path d="M17 13v17h14" stroke="#f4f7ed" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 30c4.5-1.2 7-4.4 7.6-9.2-4.8.6-8 3.1-9.2 7.6" fill="url(#lf-grad-2)"/><circle cx="34.5" cy="13.5" r="2.2" fill="#a78bfa"/></svg></span><span class="wordmark">Launch<b>Forge</b></span></div>
+        <h1>Your code,<br>deployed at the<br><span class="gradient-text">speed of thought.</span></h1>
+        <p>Connect your own server, paste a GitHub repository, approve the plan — LaunchForge handles analysis, provisioning and the live deployment, with every step on the record.</p>
+        <ul class="login-points">
+          <li><i data-lucide="scan-search"></i> Provider auto-detected from the host address</li>
+          <li><i data-lucide="shield-check"></i> Human approval gate before anything runs</li>
+          <li><i data-lucide="scroll-text"></i> Redacted transparency log for every deployment</li>
+        </ul>
+      </section>
+      <section class="login-card glass-card" aria-labelledby="login-title">
+        <div class="login-card-head">
+          <span class="login-lock"><i data-lucide="lock-keyhole"></i></span>
+          <div>
+            <h2 id="login-title">Welcome back</h2>
+            <p>Sign in to your LaunchForge workspace.</p>
+          </div>
+        </div>
+        <form id="login-form" novalidate>
+          <div class="field-group">
+            <label for="login-name">Display name <span class="optional">(optional)</span></label>
+            <div class="input-with-icon"><i data-lucide="user"></i>
+              <input id="login-name" name="display_name" autocomplete="name" placeholder="e.g. Abdul" maxlength="40">
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="login-token">Admin token</label>
+            <div class="input-with-icon"><i data-lucide="key-round"></i>
+              <input id="login-token" name="admin_token" type="password" autocomplete="current-password" placeholder="ADMIN_TOKEN from your .env file">
+              <button type="button" class="token-eye" id="login-token-toggle" aria-label="Show or hide token"><i data-lucide="eye"></i></button>
+            </div>
+            <p class="input-hint"><i data-lucide="info"></i> LaunchForge uses a single admin token — there are no separate user accounts. The token is validated against the server and kept only in this browser. Leave it empty only if no ADMIN_TOKEN is configured.</p>
+          </div>
+          <div id="login-error" class="modern-alert alert-error d-none" role="alert">
+            <i data-lucide="circle-alert"></i><div class="alert-copy"><span class="alert-message" id="login-error-text"></span></div>
+          </div>
+          <button class="button button-primary full-width login-submit" type="submit" id="login-submit">
+            <i data-lucide="arrow-right"></i><span>Sign in to LaunchForge</span>
+          </button>
+        </form>
+        <p class="login-foot">Token stored locally as <code>launchforge-admin-token</code> · Log out any time to clear it.</p>
+      </section>
+    </div>
+  </main>
+
   <!-- ═══════════════════════════════ PAGE: HOME ═══════════════════════════════ -->
-  <main id="page-home" class="page page-home">
+  <main id="page-home" class="page page-home d-none">
     <!-- Hero -->
     <section class="hero-section">
       <canvas id="star-canvas" class="star-canvas" aria-hidden="true"></canvas>
@@ -72,15 +107,15 @@
       <div class="orbit orbit-b" aria-hidden="true"><span></span></div>
       <div class="hero-beam" aria-hidden="true"></div>
       <div class="container-wide hero-content">
-        <div class="hero-eyebrow"><span class="eyebrow-dot"></span> AI-Automated Infrastructure</div>
-        <h1 class="hero-title">
-          Your code,<br>
-          deployed at the<br>
-          <span class="gradient-text">speed of thought.</span>
+        <div class="hero-eyebrow"><span class="eyebrow-dot"></span> Dashboard · AI-Automated Infrastructure</div>
+        <h1 class="hero-title"><span id="dash-greeting">Welcome back.</span><br>
+          <span class="gradient-text">Ship something today.</span>
         </h1>
-        <p class="hero-sub">LaunchForge reads your repository, fingerprints your stack, selects the optimal template, and ships — all without you touching a config file.</p>
+        <p class="hero-sub">LaunchForge reads your repository, fingerprints your stack, compiles a deployment plan for your approval, and ships it to your own server — every step logged.</p>
         <div class="hero-actions">
-          <button class="button button-primary button-hero" data-route="servers"><i data-lucide="rocket"></i><span>Start Deployment</span></button>
+          <button class="button button-primary button-hero" data-route="deploy"><i data-lucide="rocket"></i><span>New deployment</span></button>
+          <button class="button button-secondary button-hero-alt" data-route="servers"><i data-lucide="server"></i><span>Connect a server</span></button>
+          <button class="button button-ghost button-hero-alt" data-route="docs"><i data-lucide="book-open"></i><span>Documentation</span></button>
         </div>
         <div class="pipeline-viz" aria-label="Deployment pipeline: repository, analysis, plan, approval, live deployment">
           <div class="pipe-track"><span class="pipe-pulse"></span></div>
@@ -90,13 +125,16 @@
           <div class="pipe-node"><span class="pipe-dot"></span><strong>Approve</strong><small>your gate</small></div>
           <div class="pipe-node"><span class="pipe-dot"></span><strong>Live</strong><small>native deploy</small></div>
         </div>
-        <div class="hero-stats">
-          <div class="stat-pill"><span class="stat-num">< 60s</span><span class="stat-label">Avg. analysis</span></div>
-          <div class="stat-divider"></div>
-          <div class="stat-pill"><span class="stat-num">12+</span><span class="stat-label">Frameworks detected</span></div>
-          <div class="stat-divider"></div>
-          <div class="stat-pill"><span class="stat-num">99.9%</span><span class="stat-label">Uptime SLA</span></div>
+        <div class="dash-stats" aria-label="Workspace summary">
+          <article class="dash-stat glass-card"><span class="dash-stat-icon is-lime"><i data-lucide="server"></i></span><div><strong id="dash-server-total">—</strong><span>Servers registered</span><small id="dash-server-ready">Checking fleet…</small></div></article>
+          <article class="dash-stat glass-card"><span class="dash-stat-icon is-teal"><i data-lucide="activity"></i></span><div><strong id="dash-deployment-status">No active job</strong><span>Latest deployment job</span><small id="dash-deployment-detail">Start one from Deploy</small></div></article>
+          <article class="dash-stat glass-card"><span class="dash-stat-icon is-violet"><i data-lucide="route"></i></span><div><strong id="dash-plan-status">No plan yet</strong><span>Deployment plan</span><small id="dash-plan-detail">Compiled after analysis</small></div></article>
+          <article class="dash-stat glass-card"><span class="dash-stat-icon is-lime"><i data-lucide="radio"></i></span><div><strong id="dash-tunnel-status">Checking…</strong><span>Public tunnel</span><small>Bootstrap reachability</small></div></article>
         </div>
+        <section class="dash-recent glass-card" aria-labelledby="dash-recent-title">
+          <div class="dash-recent-head"><h3 id="dash-recent-title">Your fleet</h3><button class="button button-ghost button-sm" data-route="servers"><span>Manage servers</span><i data-lucide="arrow-right"></i></button></div>
+          <div id="dash-server-list" class="dash-server-list"><p class="dash-empty">Loading servers from the database…</p></div>
+        </section>
       </div>
     </section>
 
@@ -114,11 +152,11 @@
         <div class="feature-card glass-card">
           <div class="feature-icon-wrap" style="--ico-color:#2dd4bf"><i data-lucide="scan-search"></i></div>
           <h3>AI stack detection</h3>
-          <p>Our Groq-powered engine fingerprints your framework, language, runtime, and build toolchain — no Dockerfile required.</p>
+          <p>The analysis engine fingerprints your framework, language, runtime, and build toolchain — no Dockerfile required.</p>
           <div class="feature-tag">Step 2</div>
         </div>
         <div class="feature-card glass-card">
-          <div class="feature-icon-wrap" style="--ico-color:#f5b942"><i data-lucide="server-cog"></i></div>
+          <div class="feature-icon-wrap" style="--ico-color:#a78bfa"><i data-lucide="server-cog"></i></div>
           <h3>Template matched</h3>
           <p>The closest production template is selected and parameterised to your exact project specs, with zero manual overrides needed.</p>
           <div class="feature-tag">Step 3</div>
@@ -126,7 +164,7 @@
         <div class="feature-card glass-card">
           <div class="feature-icon-wrap" style="--ico-color:#a3e635"><i data-lucide="zap"></i></div>
           <h3>Ship it</h3>
-          <p>Your VPS spins up, your code lands, and your app is live. You get a public URL in seconds, not hours.</p>
+          <p>Your code is transferred, provisioned and started natively on your server, then health-checked before it is called live.</p>
           <div class="feature-tag">Step 4</div>
         </div>
       </div>
@@ -166,18 +204,17 @@
   <!-- ═══════════════════════════════ PAGE: SERVERS ═══════════════════════════════ -->
 <main id="page-servers" class="page page-servers d-none">
     <div class="container-wide page-shell">
-      <div class="flow-steps" aria-label="Deployment progress">
-        <span class="flow-step is-active"><span>1</span>Server</span>
-        <span class="flow-connector"></span>
-        <span class="flow-step"><span>2</span>Repository</span>
-        <span class="flow-connector"></span>
-        <span class="flow-step"><span>3</span>Deployment</span>
+      <div class="fleet-summary" aria-label="Fleet summary">
+        <span class="fleet-chip is-lime"><i data-lucide="server"></i><strong id="fleet-total">—</strong> registered</span>
+        <span class="fleet-chip is-teal"><span class="live-dot"></span><strong id="fleet-ready">—</strong> ready</span>
+        <span class="fleet-chip is-violet"><i data-lucide="scan-search"></i>Provider auto-detection on</span>
+        <span class="fleet-chip"><i data-lucide="key-round"></i>Public-key SSH · no passwords stored</span>
       </div>
       <header class="page-header">
         <div>
           <div class="page-kicker"><i data-lucide="server"></i> Infrastructure</div>
           <h1 class="page-title">Your servers</h1>
-          <p class="page-desc">Connect and monitor your VPS fleet. All connections use public-key authentication — no passwords stored.</p>
+          <p class="page-desc">Connect and monitor your VPS fleet. Enter only the host — LaunchForge fingerprints the provider automatically. All connections use public-key authentication; no passwords are stored.</p>
         </div>
         <div class="header-badge glass-card">
           <div class="tunnel-icon"><i data-lucide="radio"></i></div>
@@ -276,24 +313,19 @@
   <!-- ═══════════════════════════════ PAGE: DEPLOY ═══════════════════════════════ -->
   <main id="page-deploy" class="page page-deploy d-none">
     <div class="container-wide page-shell">
-      <div class="flow-steps" aria-label="Deployment progress">
-        <span class="flow-step is-complete"><span>1</span>Server</span>
-        <span class="flow-connector is-complete"></span>
-        <span class="flow-step is-active"><span>2</span>Repository</span>
-        <span class="flow-connector"></span>
-        <span class="flow-step"><span>3</span>Deployment</span>
-      </div>
       <header class="page-header">
         <div>
           <div class="page-kicker"><i data-lucide="github"></i> Repository deployment</div>
           <h1 class="page-title">Deploy from GitHub</h1>
-          <p class="page-desc">Paste a repository URL. Our AI analyzes your stack and queues a deployment automatically.</p>
+          <p class="page-desc">Five guided steps: repository, analysis &amp; plan, environment, your approval, then live deployment.</p>
         </div>
         <span class="secure-label glass-card"><i data-lucide="shield-check"></i> Secure by design</span>
       </header>
-
-      <!-- Repository form -->
-      <div class="glass-card deploy-card">
+      <ol class="wizard-stepper" id="wizard-stepper" aria-label="Deployment steps"><li><button type="button" class="wizard-step is-active" data-wizard-step="1" aria-current="step"><span class="wizard-step-num">1</span><span class="wizard-step-copy"><strong>Repository</strong><small>Connect &amp; method</small></span></button></li><li><button type="button" class="wizard-step" data-wizard-step="2" aria-current="false"><span class="wizard-step-num">2</span><span class="wizard-step-copy"><strong>Analysis &amp; plan</strong><small>AI fingerprint</small></span></button></li><li><button type="button" class="wizard-step" data-wizard-step="3" aria-current="false"><span class="wizard-step-num">3</span><span class="wizard-step-copy"><strong>Environment</strong><small>Secure values</small></span></button></li><li><button type="button" class="wizard-step" data-wizard-step="4" aria-current="false"><span class="wizard-step-num">4</span><span class="wizard-step-copy"><strong>Approve</strong><small>Your gate</small></span></button></li><li><button type="button" class="wizard-step" data-wizard-step="5" aria-current="false"><span class="wizard-step-num">5</span><span class="wizard-step-copy"><strong>Deploy</strong><small>Go live</small></span></button></li></ol>
+      <div class="glass-card deploy-card orbital-card">
+        <div class="orbital-orb orb-a" aria-hidden="true"></div><div class="orbital-orb orb-b" aria-hidden="true"></div>
+        <div class="wizard-viewport" id="wizard-viewport">
+          <section class="wizard-panel is-active" data-wizard-panel="1" aria-label="Step 1: Repository">
         <form id="repository-form" class="repo-form" novalidate>
           <label for="repository-url">GitHub repository URL</label>
           <div class="repo-input-wrap">
@@ -381,6 +413,9 @@
           </div>
         </section>
 
+            <p class="wizard-hint" id="wizard-repo-hint"><i data-lucide="info"></i> Validate the repository, then choose <strong>Native</strong> to move to analysis. Docker is coming soon.</p>
+          </section>
+          <section class="wizard-panel" data-wizard-panel="2" aria-label="Step 2: Analysis and plan" hidden>
         <article id="deployment-result" class="repository-card mt-3 d-none">
           <div id="job-result" class="job-result d-none"></div>
 
@@ -421,19 +456,16 @@
             </div>
           </div>
 
-          <div id="doctor-status-card" class="analysis-card mt-4 d-none" aria-live="polite">
+          <div id="doctor-diagnostics" class="analysis-card doctor-diagnostics mt-4 d-none" aria-live="polite">
             <div class="analysis-heading">
               <div>
-                <div class="section-kicker"><i data-lucide="stethoscope"></i> AI Deployment Doctor</div>
-                <h3 id="doctor-status-title">Preparing audit</h3>
+                <div class="section-kicker"><i data-lucide="stethoscope"></i> Doctor diagnostics</div>
+                <h3 id="doctor-diagnostics-title">Root-cause report</h3>
               </div>
-              <span id="doctor-status-badge" class="badge-modern">Waiting</span>
             </div>
-            <div id="doctor-status-detail" class="analysis-ready">The doctor checks the generated deployment plan before the next step.</div>
-            <div id="doctor-mode" class="doctor-mode">Mode: deterministic checks first · AI diagnosis only if a key is configured (optional, never required)</div>
+            <div id="doctor-mode" class="doctor-mode"></div>
             <div id="doctor-report" class="doctor-report d-none" aria-live="polite"></div>
           </div>
-
           <!-- ═══ PART D · Deployment planning ═══ -->
           <section id="plan-result" class="plan-card mt-4 d-none" aria-live="polite">
             <div class="plan-heading">
@@ -491,7 +523,22 @@
             <!-- Warnings and errors -->
             <div id="plan-warnings" class="plan-warnings d-none"></div>
 
-            <section id="environment-setup" class="plan-block d-none" aria-live="polite">
+            <!-- Raw JSON viewer -->
+            <details class="plan-json">
+              <summary><i data-lucide="braces"></i> Deployment plan JSON</summary>
+              <pre class="plan-preview"><code id="plan-json-body"></code></pre>
+            </details>
+          </section>
+
+        </article>
+            <div class="wizard-nav">
+              <button class="button button-ghost" type="button" data-wizard-go="1"><i data-lucide="arrow-left"></i><span>Repository</span></button>
+              <button class="button button-primary" type="button" id="wizard-to-environment" data-wizard-go="3" disabled><span>Continue to environment</span><i data-lucide="arrow-right"></i></button>
+            </div>
+          </section>
+          <section class="wizard-panel" data-wizard-panel="3" aria-label="Step 3: Environment" hidden>
+            <div class="wizard-panel-head"><div class="section-kicker"><i data-lucide="key-round"></i> Step 3 · Environment</div><h3>Secure application values</h3><p>Only values your repository actually needs are requested. They are encrypted at rest and never shown again.</p></div>
+            <section id="environment-setup" class="plan-block wizard-card d-none" aria-live="polite">
               <div class="plan-block-head environment-heading">
                 <div>
                   <div class="section-kicker"><i data-lucide="key-round"></i> Environment setup</div>
@@ -514,7 +561,15 @@
               </form>
             </section>
 
-            <div id="plan-review" class="plan-review d-none">
+            <div id="wizard-env-empty" class="wizard-empty glass-card"><i data-lucide="circle-check"></i><div><strong>No environment values required</strong><p>Your plan needs no extra secrets. Continue to the approval gate.</p></div></div>
+            <div class="wizard-nav">
+              <button class="button button-ghost" type="button" data-wizard-go="2"><i data-lucide="arrow-left"></i><span>Back to plan</span></button>
+              <button class="button button-primary" type="button" id="wizard-to-approve" data-wizard-go="4"><span>Continue to approval</span><i data-lucide="arrow-right"></i></button>
+            </div>
+          </section>
+          <section class="wizard-panel" data-wizard-panel="4" aria-label="Step 4: Approve" hidden>
+            <div class="wizard-panel-head"><div class="section-kicker"><i data-lucide="shield-check"></i> Step 4 · Gate 1</div><h3>Approve the deployment plan</h3><p>Nothing runs on your server until you approve. You can go back and change strategy instead — the plan is rebuilt and re-validated.</p></div>
+            <div id="plan-review" class="plan-review wizard-card d-none">
               <div>
                 <div class="section-kicker"><i data-lucide="shield-check"></i> Gate 1</div>
                 <h4>Review deployment plan</h4>
@@ -530,25 +585,12 @@
               </div>
             </div>
 
-            <!-- Artifact preview -->
-            <div class="plan-block d-none" id="plan-preview-block">
-              <div class="plan-block-head">
-                <h4><i data-lucide="eye"></i> Artifact preview</h4>
-                <div id="plan-preview-tabs" class="plan-tabs" role="tablist"></div>
-              </div>
-              <pre class="plan-preview"><code id="plan-preview-body"></code></pre>
-              <button id="plan-preview-copy" class="button button-ghost button-sm" type="button">
-                <i data-lucide="copy"></i><span>Copy artifact</span>
-              </button>
+            <div class="wizard-nav">
+              <button class="button button-ghost" type="button" data-wizard-go="3"><i data-lucide="arrow-left"></i><span>Environment</span></button>
             </div>
-
-            <!-- Raw JSON viewer -->
-            <details class="plan-json">
-              <summary><i data-lucide="braces"></i> Deployment plan JSON</summary>
-              <pre class="plan-preview"><code id="plan-json-body"></code></pre>
-            </details>
           </section>
-
+          <section class="wizard-panel" data-wizard-panel="5" aria-label="Step 5: Deploy and live" hidden>
+            <div class="wizard-panel-head"><div class="section-kicker"><i data-lucide="rocket"></i> Step 5 · Gate 2</div><h3>Deploy &amp; go live</h3><p>Capability scan, full project transfer, preflight validation, then build and step execution — in that order, all on the transparency log.</p></div>
           <section id="provider-adapter" class="plan-card mt-4 d-none" aria-live="polite">
             <div class="plan-heading"><div><div class="section-kicker"><i data-lucide="cloud-cog"></i> F · Provider Adapter</div><h3>Provider Adapter</h3></div></div>
             <div id="provider-adapter-summary" class="provider-adapter-summary"></div>
@@ -640,10 +682,112 @@
               <div id="exec-log" class="exec-log" hidden></div>
             </div>
           </section>
-        </article>
+            <div class="wizard-nav">
+              <button class="button button-ghost" type="button" data-wizard-go="4"><i data-lucide="arrow-left"></i><span>Approval</span></button>
+              <button class="button button-secondary" type="button" data-route="dashboard"><i data-lucide="layout-dashboard"></i><span>Back to dashboard</span></button>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
   </main>
+
+
+  <!-- ═══════════════════════════════ PAGE: DOCUMENTATION ═══════════════════════════════ -->
+  <main id="page-docs" class="page page-docs d-none">
+    <div class="container-wide page-shell">
+      <header class="page-header">
+        <div>
+          <div class="page-kicker"><i data-lucide="book-open"></i> Documentation</div>
+          <h1 class="page-title">LaunchForge guide</h1>
+          <p class="page-desc">Everything needed to connect a server and deploy a GitHub repository to it — accurately, as the product works today.</p>
+        </div>
+        <span class="secure-label glass-card"><i data-lucide="shield-check"></i> Native deployment · Docker coming soon</span>
+      </header>
+      <div class="docs-layout">
+        <aside class="docs-nav glass-card" aria-label="Documentation sections">
+          <button type="button" data-doc-target="doc-start">Getting started</button>
+          <button type="button" data-doc-target="doc-server">Connect a server</button>
+          <button type="button" data-doc-target="doc-deploy">Deploy step by step</button>
+          <button type="button" data-doc-target="doc-doctor">Auto-fix &amp; Doctor policy</button>
+          <button type="button" data-doc-target="doc-trouble">Troubleshooting</button>
+          <button type="button" data-doc-target="doc-faq">FAQ</button>
+        </aside>
+        <div class="docs-body">
+          <section class="docs-section glass-card" id="doc-start">
+            <h2><i data-lucide="rocket"></i> Getting started</h2>
+            <ol>
+              <li><strong>Sign in</strong> with the admin token (<code>ADMIN_TOKEN</code> from your <code>.env</code> file). LaunchForge has a single admin token — there are no separate user accounts or passwords. The token is validated against the server and stored only in this browser; log out to clear it.</li>
+              <li><strong>Connect a server</strong> on the Servers page (any VPS you control).</li>
+              <li><strong>Deploy</strong> from the Deploy page: paste a GitHub repository URL and follow the five steps.</li>
+            </ol>
+            <p>Dashboard numbers (servers, latest job, plan, tunnel) are read live from the LaunchForge database-backed APIs — nothing is estimated or faked.</p>
+          </section>
+          <section class="docs-section glass-card" id="doc-server">
+            <h2><i data-lucide="server"></i> Connect a server</h2>
+            <ol>
+              <li>Enter only the <strong>server IP or hostname</strong> and SSH port (default 22). There is no provider menu: LaunchForge <strong>auto-detects the provider</strong> (AWS, DigitalOcean, Oracle Cloud, Hostinger, or generic VPS) from the host address as you type.</li>
+              <li>Click <strong>Connect server</strong>. A secure public tunnel is established so your VPS can reach LaunchForge.</li>
+              <li>Run the one-time <strong>bootstrap command</strong> on the VPS. It installs LaunchForge's SSH public key; the bootstrap token expires in 10 minutes. No server password is ever stored.</li>
+              <li>When the server reports <strong>READY</strong>, continue to the repository step. You can disconnect, reconnect (new bootstrap command) or remove a registration from its card.</li>
+            </ol>
+          </section>
+          <section class="docs-section glass-card" id="doc-deploy">
+            <h2><i data-lucide="route"></i> Deploy step by step</h2>
+            <ol>
+              <li><strong>Repository</strong> — paste an HTTPS or SSH GitHub URL and validate it, then choose <strong>Native</strong> deployment (systemd services on your server). Docker and PaaS are shown as <em>Coming Soon</em> and are disabled.</li>
+              <li><strong>Analysis &amp; plan</strong> — the repository is cloned and fingerprinted (framework, language, runtime, build/start commands, port). A deployment plan is compiled with resources, timeline, warnings and risk. Review it here; you can copy or download the plan JSON.</li>
+              <li><strong>Environment</strong> — if the repository needs values (for example a database URL or API key), enter them here. Values are encrypted at rest and are never shown in the plan, event stream or logs. If nothing is needed, this step says so.</li>
+              <li><strong>Approve (Gate 1)</strong> — nothing runs on your server until you approve the plan. “Edit / Change strategy” rebuilds the plan instead.</li>
+              <li><strong>Deploy (Gate 2)</strong> — run a preflight check or deploy directly. Execution runs in order: SSH session → capability scan (missing tools are auto-remediated where safe) → full project transfer → preflight validation (no build) → build &amp; step execution → health check. On retry, an already-transferred project is reused instead of transferred again.</li>
+            </ol>
+            <p>Every event lands in the <strong>transparency log</strong> (redacted, append-only) on the Deploy step, so you can audit exactly what ran.</p>
+          </section>
+          <section class="docs-section glass-card" id="doc-doctor">
+            <h2><i data-lucide="stethoscope"></i> Auto-fix &amp; Doctor policy</h2>
+            <ul>
+              <li>The AI Deployment Doctor runs <strong>deterministic checks first</strong>: known failures get known, policy-approved fixes with no AI key required.</li>
+              <li>An LLM diagnosis is used only if a key is configured, and only for failures the deterministic rules do not recognise. A missing AI key never blocks deployment.</li>
+              <li>Fixes are bounded by policy: anything unsafe or ambiguous is <strong>escalated to you</strong> with the root cause, what was tried, and the exact next action — never silently forced.</li>
+              <li>Failure panels show the <strong>root cause</strong> (not a bare exit code), classification, journal excerpt and next action whenever the server reports them.</li>
+            </ul>
+          </section>
+          <section class="docs-section glass-card" id="doc-trouble">
+            <h2><i data-lucide="wrench"></i> Troubleshooting</h2>
+            <ul>
+              <li><strong>Sign-in rejected:</strong> re-check <code>ADMIN_TOKEN</code> in the server <code>.env</code>; the token must match exactly. If no token is configured, leave the field empty.</li>
+              <li><strong>Bootstrap command expired:</strong> use <em>Reconnect</em> on the server card to generate a fresh one (10-minute window).</li>
+              <li><strong>Tunnel offline:</strong> LaunchForge tries several tunnel providers in order; check your internet connection and that your firewall/antivirus allows the SSH client, then retry connecting.</li>
+              <li><strong>Repository not validating:</strong> use a full GitHub HTTPS or SSH URL (<code>https://github.com/owner/repo</code>); private repositories need the access the server is configured with.</li>
+              <li><strong>Deployment stopped at a gate:</strong> read the failure panel — it names the root cause and exact next action. Fix that, then use <em>Retry deployment</em>; the transferred project is reused.</li>
+              <li><strong>Environment values missing:</strong> complete Step 3; deployment pauses rather than guessing secrets.</li>
+            </ul>
+          </section>
+          <section class="docs-section glass-card" id="doc-faq">
+            <h2><i data-lucide="info"></i> FAQ</h2>
+            <details><summary>Are there user accounts?</summary><p>No. LaunchForge is a single-operator platform protected by one admin token. The optional display name is stored only in your browser for the greeting.</p></details>
+            <details><summary>Do I pick my cloud provider?</summary><p>No — enter the IP/hostname and the provider is auto-detected. Generic VPS hosts connect through the same bootstrap command.</p></details>
+            <details><summary>Is Docker available?</summary><p>Not yet. Native deployment is the supported path today; Docker is marked Coming Soon in the UI.</p></details>
+            <details><summary>Where do my secrets go?</summary><p>Environment values are encrypted at rest, never returned to the browser, and never written to the plan or logs.</p></details>
+            <details><summary>What happens on retry?</summary><p>The already-transferred release is reused, capability gaps are re-checked, and execution resumes through the same gates with a full transparency log.</p></details>
+          </section>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer" id="site-footer">
+    <div class="container-wide footer-inner">
+      <span class="brand footer-brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LaunchForge logo"><defs><linearGradient id="lf-grad-3" x1="6" y1="42" x2="42" y2="6"><stop offset="0" stop-color="#a3e635"/><stop offset=".55" stop-color="#2dd4bf"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs><path d="M24 3 41 13v22L24 45 7 35V13L24 3Z" stroke="url(#lf-grad-3)" stroke-width="2.6" stroke-linejoin="round"/><path d="M17 13v17h14" stroke="#f4f7ed" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 30c4.5-1.2 7-4.4 7.6-9.2-4.8.6-8 3.1-9.2 7.6" fill="url(#lf-grad-3)"/><circle cx="34.5" cy="13.5" r="2.2" fill="#a78bfa"/></svg></span><span class="wordmark">Launch<b>Forge</b></span></span>
+      <nav aria-label="Footer">
+        <a href="#dashboard" data-route="dashboard">Dashboard</a>
+        <a href="#deploy" data-route="deploy">Deploy</a>
+        <a href="#servers" data-route="servers">Servers</a>
+        <a href="#docs" data-route="docs">Documentation</a>
+      </nav>
+      <span class="footer-note">Native deployment to your own server · Docker coming soon</span>
+    </div>
+  </footer>
 
   <!-- Toast region -->
   <div id="toast-region" class="toast-region" aria-live="polite"></div>

@@ -1,7 +1,8 @@
 /* LaunchForge fx.js — original, dependency-free cinematic layer.
    1) Inline icon set (replaces the old icon CDN so the UI works offline)
    2) Layered canvas: particle network + orbital rings, pointer-reactive
-   3) 3D tilt on glass cards + scroll-reveal transitions
+   3) Layered glass sweep on cards (pointer-tracked light, no tilt)
+   4) Scroll-reveal transitions
    Everything honours prefers-reduced-motion. */
 (function () {
   'use strict';
@@ -13,6 +14,12 @@
      window.lucide.createIcons() after rendering dynamic HTML, so we
      expose that exact hook. */
   const P = {
+    'arrow-left': '<line x1="20" y1="12" x2="4" y2="12"/><polyline points="10 6 4 12 10 18"/>',
+    'book-open': '<path d="M12 6c-2-1.6-4.8-2-8-2v14c3.2 0 6 .4 8 2 2-1.6 4.8-2 8-2V4c-3.2 0-6 .4-8 2z"/><path d="M12 6v14"/>',
+    eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
+    'layout-dashboard': '<rect x="3.5" y="3.5" width="7" height="9" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="5.5" rx="1.5"/><rect x="13.5" y="12" width="7" height="8.5" rx="1.5"/><rect x="3.5" y="15.5" width="7" height="5" rx="1.5"/>',
+    'log-out': '<path d="M9 21H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/>',
     activity: '<polyline points="3 12 8 12 11 5 14 19 17 12 21 12"/>',
     'arrow-right': '<line x1="4" y1="12" x2="20" y2="12"/><polyline points="14 6 20 12 14 18"/>',
     ban: '<circle cx="12" cy="12" r="9"/><line x1="6" y1="6" x2="18" y2="18"/>',
@@ -139,7 +146,7 @@
       nodes = Array.from({ length: count }, () => ({
         x: Math.random() * W, y: Math.random() * H,
         vx: (Math.random() - 0.5) * 0.32, vy: (Math.random() - 0.5) * 0.32,
-        r: Math.random() * 1.7 + 0.6, lime: Math.random() < 0.42,
+        r: Math.random() * 1.7 + 0.6, tone: Math.random(),
       }));
     }
     function frame() {
@@ -160,7 +167,7 @@
         const a = t * (0.7 - i * 0.16) + i * 2.1;
         const px = ox + Math.cos(a) * rad * 1.35, py = oy + Math.sin(a) * rad * 0.52;
         ctx.beginPath(); ctx.arc(px, py, 2.4, 0, Math.PI * 2);
-        ctx.fillStyle = i === 1 ? 'rgba(245,185,66,0.9)' : 'rgba(45,212,191,0.9)';
+        ctx.fillStyle = i === 1 ? 'rgba(167,139,250,0.95)' : 'rgba(45,212,191,0.9)';
         ctx.fill();
       }
       /* particle network, pointer-reactive */
@@ -186,7 +193,7 @@
       }
       for (const n of nodes) {
         ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
-        ctx.fillStyle = n.lime ? 'rgba(182,240,156,0.75)' : 'rgba(45,212,191,0.7)';
+        ctx.fillStyle = n.tone < 0.4 ? 'rgba(182,240,156,0.75)' : n.tone < 0.78 ? 'rgba(45,212,191,0.7)' : 'rgba(167,139,250,0.8)';
         ctx.fill();
       }
       if (!reduced && !document.hidden) raf = requestAnimationFrame(frame);
@@ -199,32 +206,26 @@
     });
   }
 
-  /* ── 3 · Tilt + reveal ─────────────────────────────────────── */
+  /* ── 3 · Layered glass sweep + reveal ──────────────────────────
+     Pointer-tracked light travels across the glass; the card itself
+     stays put (the old 3D tilt is gone). Deploy card adds its own
+     orbital border in CSS. */
   if (finePointer && !reduced) {
-    const SEL = '.glass-card, .feature-card, .server-card, .deployment-option:not(:disabled)';
+    const SEL = '.glass-card, .feature-card, .server-card, .deployment-option:not(:disabled), .dash-stat';
     document.addEventListener('pointermove', e => {
       const card = e.target.closest(SEL);
-      document.querySelectorAll('.lf-tilting').forEach(c => {
-        if (c !== card) { c.classList.remove('lf-tilting'); c.style.transform = ''; }
-      });
-      if (!card || card.contains(document.activeElement)) return; /* never tilt a card being typed in */
+      document.querySelectorAll('.lf-sweep').forEach(c => { if (c !== card) c.classList.remove('lf-sweep'); });
+      if (!card) return;
       const r = card.getBoundingClientRect();
-      const px = (e.clientX - r.left) / r.width - 0.5;
-      const py = (e.clientY - r.top) / r.height - 0.5;
-      card.classList.add('lf-tilting');
-      card.style.setProperty('--spot-x', `${(px + 0.5) * 100}%`);
-      card.style.setProperty('--spot-y', `${(py + 0.5) * 100}%`);
-      card.style.transform =
-        `perspective(900px) rotateX(${(-py * 4.5).toFixed(2)}deg) rotateY(${(px * 5.5).toFixed(2)}deg) translateY(-2px)`;
+      card.style.setProperty('--spot-x', `${(((e.clientX - r.left) / r.width) * 100).toFixed(1)}%`);
+      card.style.setProperty('--spot-y', `${(((e.clientY - r.top) / r.height) * 100).toFixed(1)}%`);
+      card.classList.add('lf-sweep');
     }, { passive: true });
-    document.addEventListener('pointerleave', () => {
-      document.querySelectorAll('.lf-tilting').forEach(c => {
-        c.classList.remove('lf-tilting'); c.style.transform = '';
-      });
-    });
+    document.addEventListener('pointerleave', () =>
+      document.querySelectorAll('.lf-sweep').forEach(c => c.classList.remove('lf-sweep')));
   }
   const revealTargets = document.querySelectorAll(
-    '.feature-card, .tunnel-status-card, .cta-card, .server-form-card, .deploy-card, .page-header, .flow-steps');
+    '.feature-card, .tunnel-status-card, .cta-card, .server-form-card, .deploy-card, .page-header, .dash-stat, .dash-recent, .docs-section, .login-card');
   if ('IntersectionObserver' in window && !reduced) {
     revealTargets.forEach(el => el.classList.add('reveal'));
     const io = new IntersectionObserver(entries => {

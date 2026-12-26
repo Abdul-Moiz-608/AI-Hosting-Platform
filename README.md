@@ -273,3 +273,19 @@ npm test
   With no previous release recorded it refuses instead of guessing.
 - For multi-user production hosting, add user accounts/organisations and run
   PostgreSQL + Redis; the current admin token is single-operator protection.
+
+## Frontend (production UI)
+
+The static UI (`app/static/`, no CDN or external assets, works offline)
+provides: an admin-token **login screen** (LaunchForge has no user
+accounts — the single `ADMIN_TOKEN` is validated against
+`GET /api/servers`, stored only in the browser, and cleared on logout;
+an optional display name is kept locally for the greeting), a
+**dashboard** whose server/job/plan/tunnel values come from the
+DB-backed APIs, a **five-step deploy wizard** (Repository → Analysis &
+plan → Environment → Approve → Deploy/Live) with an animated stepper,
+a redesigned **Servers** page with provider auto-detection, and an
+in-app **Documentation** section. Palette: obsidian, acid lime,
+cyan-teal and forge violet; the Deploy card uses an orbital conic
+border with layered glass sweep (no tilt), and
+`prefers-reduced-motion` is honoured throughout.

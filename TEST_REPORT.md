@@ -516,3 +516,15 @@ hostnames, VM apt mirror slowness (one mirror repeatedly ignored; bounded
 timeouts now cap the damage). Not yet proven: a public VPS with real
 domain/DNS/ACME, Docker strategy (intentionally Coming Soon), and
 multi-user production hosting.
+
+## Frontend production upgrade (static-only)
+
+Login (admin-token mechanism, no fake accounts), dashboard with live
+DB-backed values, 5-step deploy wizard, orbital glass deploy card,
+forge-violet third accent, redesigned servers page, documentation
+section, new logo/wordmark. Removed: AI Deployment Doctor
+connected-status box (root-cause diagnostics panel retained) and the
+artifact preview section. No backend files changed. Validation:
+`node --check` on `app.js`/`fx.js`, ID cross-check (0 missing),
+local serve smoke (HTML/CSS/JS 200s), grep for removed sections,
+backend hash comparison, pytest run — see coordinator report.
