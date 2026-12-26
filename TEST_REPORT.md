@@ -112,3 +112,31 @@ submission without the shared token → 401.
 No `.env` in the repository tree; `.gitignore` covers `.env`, `node_modules/`,
 `__pycache__/`, and `data/`. Smoke tests used generated throwaway secrets in
 a temporary database outside the repo.
+
+## Tunnel fallback fix (2026-12-26)
+
+User report: entering a Linode IP auto-detected correctly, but Connect hung
+on "Connecting…" and `POST /api/tunnel` returned 502 (Pinggy unreachable).
+
+- Root cause: Pinggy was the only tunnel provider, with a 45s+ timeout, and
+  the frontend fetch had no timeout, so a blocked provider looked like an
+  infinite hang.
+- Fix: multi-provider fallback (Pinggy → localhost.run → Cloudflare quick
+  tunnel / localtunnel when installed), 15s per attempt, structured 502
+  listing every attempt; frontend `fetchWithTimeout` on connect/reconnect/
+  polling paths with clear error toasts and button reset; server
+  create/reconnect auto-start the tunnel if needed.
+- New `tests/test_tunnels.py` (9 tests, mocked subprocess): fallback on
+  Pinggy failure, all-fail error, URL parsing per provider (including
+  rejecting localhost.run's admin URL, a bug caught in live testing),
+  timeout/early-exit cleanup, provider order/skips.
+- Full suite: **195 passed** (186 previous + 9 new).
+- Live verification in this environment (Pinggy is blocked here, as on the
+  user's PC): API auto-started the tunnel, Pinggy failed, localhost.run
+  succeeded (`https://e37a59acc08fd5.app.lhr.life`), `POST /api/tunnel`
+  returned `{public_url, provider: "localhost.run"}`, `GET /api/health`
+  through the tunnel returned 200, and reconnecting the user's Linode
+  server entry generated a bootstrap command pointing at the live tunnel.
+- Still unverified: bootstrap execution and deployment on the real Linode
+  (waiting on the user running the bootstrap command), Windows `start.ps1`
+  execution, Docker Compose runtime.

@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     pinggy_ssh_host: str = "free.pinggy.io"
     pinggy_ssh_port: int = 443
     pinggy_token: str = ""
-    pinggy_timeout_seconds: int = 45
+    pinggy_timeout_seconds: int = 18  # legacy; per-provider cap below wins
     pinggy_health_path: str = "/api/health"
     vault_master_key: str
     # When set, dashboard/API routes require this token (Bearer or X-Admin-Token).
@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # Shared secret between the API and the AI Deployment Doctor service.
     doctor_shared_token: str = ""
     tunnel_auto_start: bool = False
+    # Each tunnel provider (Pinggy, localhost.run, ...) gets at most this
+    # many seconds before the next provider is tried, so connecting can
+    # never hang indefinitely.
+    tunnel_attempt_timeout_seconds: int = 15
     database_url: str = "sqlite:///./data/onboarding.db"
     cors_origins: str = "http://localhost:8000"
     github_token: str = ""

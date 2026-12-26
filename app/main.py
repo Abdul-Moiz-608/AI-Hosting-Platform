@@ -25,7 +25,7 @@ try:
     from .deployment_queue import QueueUnavailable, enqueue_job
     from .deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from .security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
-    from .tunnels import PinggyTunnel, TunnelError, TunnelManager
+    from .tunnels import PinggyTunnel, TunnelError, TunnelManager, build_fallback_tunnel
     from .provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from .provider_detection import detect_provider
     from .execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
@@ -43,7 +43,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from deployment_queue import QueueUnavailable, enqueue_job
     from deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
-    from tunnels import PinggyTunnel, TunnelError, TunnelManager
+    from tunnels import PinggyTunnel, TunnelError, TunnelManager, build_fallback_tunnel
     from provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from provider_detection import detect_provider
     from execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
@@ -93,12 +93,12 @@ async def lifespan(_: FastAPI):
 
 def _safe_start_tunnel():
     try:
-        url = start_pinggy_tunnel()
+        url = start_public_tunnel()
         print(f"\n{'='*60}")
-        print(f"  Pinggy tunnel active: {url}")
+        print(f"  Public tunnel active: {url}")
         print(f"{'='*60}\n")
     except TunnelError as exc:
-        print(f"\n[WARNING] Could not auto-start Pinggy tunnel: {exc}\n")
+        print(f"\n[WARNING] Could not auto-start public tunnel: {exc}\n")
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
@@ -263,36 +263,74 @@ def issue_bootstrap_token(server: Server, db: Session) -> str:
     return token
 
 
+def _configured_public_url() -> str | None:
+    """PUBLIC_API_BASE_URL override, when it is a real external HTTPS URL."""
+    base_url = settings.public_api_base_url.strip().rstrip("/")
+    parsed = urlparse(base_url)
+    blocked_hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "your_public_api_domain"}
+    if parsed.scheme != "https" or not parsed.hostname or parsed.hostname.lower() in blocked_hosts:
+        return None
+    return base_url
+
+
 def public_api_base_url() -> str:
     """Return the externally reachable API URL used in VPS bootstrap commands."""
     tunnel_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID)
     if tunnel_url:
         return tunnel_url
-    base_url = settings.public_api_base_url.strip().rstrip("/")
-    parsed = urlparse(base_url)
-    blocked_hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "your_public_api_domain"}
-    if parsed.scheme != "https" or not parsed.hostname or parsed.hostname.lower() in blocked_hosts:
-        raise HTTPException(503, "PUBLIC_API_BASE_URL must be an externally reachable HTTPS URL, not localhost.")
-    return base_url
+    configured = _configured_public_url()
+    if configured:
+        return configured
+    raise HTTPException(503, "No public tunnel is active and PUBLIC_API_BASE_URL is not an externally reachable HTTPS URL. Start the tunnel (POST /api/tunnel) or set PUBLIC_API_BASE_URL.")
 
 
 def local_api_url() -> str:
     return f"http://127.0.0.1:{settings.api_port}"
 
 
-def start_pinggy_tunnel() -> str:
+def start_public_tunnel() -> str:
+    """Start (or reuse) the public tunnel, falling back across providers.
+
+    Pinggy is tried first, then localhost.run, then Cloudflare/localtunnel
+    when installed; each attempt is time-bounded so this never hangs.
+    A valid PUBLIC_API_BASE_URL override is used as-is, with no tunnel.
+    """
     existing_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID)
     if existing_url:
         return existing_url
-    tunnel = PinggyTunnel(
-        local_port=settings.api_port,
-        health_path=settings.pinggy_health_path,
-        timeout_seconds=settings.pinggy_timeout_seconds,
-        ssh_host=settings.pinggy_ssh_host,
-        ssh_port=settings.pinggy_ssh_port,
-        token=settings.pinggy_token,
-    )   
+    configured = _configured_public_url()
+    if configured:
+        return configured
+    tunnel = build_fallback_tunnel(
+        settings.api_port,
+        attempt_timeout_seconds=settings.tunnel_attempt_timeout_seconds,
+        pinggy_ssh_host=settings.pinggy_ssh_host,
+        pinggy_ssh_port=settings.pinggy_ssh_port,
+        pinggy_token=settings.pinggy_token,
+        pinggy_health_path=settings.pinggy_health_path,
+    )
     return tunnel_manager.start_for(TUNNEL_DEPLOYMENT_ID, tunnel)
+
+
+# Backwards-compatible alias (older code/tests may import this name).
+start_pinggy_tunnel = start_public_tunnel
+
+
+def ensure_public_base_url() -> str:
+    """Public URL for bootstrap commands, starting a tunnel if needed.
+
+    Server creation/reconnect call this so they work even when the tunnel
+    was not started first; failure is a prompt 502 listing every provider
+    tried, never an indefinite hang.
+    """
+    try:
+        return public_api_base_url()
+    except HTTPException:
+        pass
+    try:
+        return start_public_tunnel()
+    except TunnelError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.get("/", include_in_schema=False)
@@ -1015,16 +1053,22 @@ def deployment_plan_for_repository(repository_url: str, db: Session = Depends(ge
 
 @app.get("/api/tunnel")
 def tunnel_status():
-    return {"public_url": tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID), "local_url": local_api_url()}
+    return {
+        "public_url": tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID) or _configured_public_url(),
+        "provider": tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or ("configured" if _configured_public_url() else None),
+        "local_url": local_api_url(),
+    }
 
 
 @app.post("/api/tunnel")
 def start_tunnel():
     try:
-        public_url = start_pinggy_tunnel()
+        public_url = start_public_tunnel()
     except TunnelError as exc:
-        raise HTTPException(502, f"Pinggy tunnel could not be started: {exc}") from exc
-    return {"public_url": public_url, "local_url": local_api_url()}
+        # Bounded attempts already ran; return promptly with every reason.
+        raise HTTPException(502, str(exc)) from exc
+    provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or "configured"
+    return {"public_url": public_url, "provider": provider, "local_url": local_api_url()}
 
 
 @app.delete("/api/tunnel", status_code=204)
@@ -1084,7 +1128,7 @@ def detect_server_provider(payload: DetectProviderRequest):
 
 @app.post("/api/servers", status_code=201)
 def register_server(payload: ServerCreate, db: Session = Depends(get_db)):
-    base_url = public_api_base_url()
+    base_url = ensure_public_base_url()
     host = payload.host.strip()
     supplied_provider = None
     if payload.provider and payload.provider.strip():
@@ -1149,7 +1193,7 @@ def disconnect_server(server_id: str, db: Session = Depends(get_db)):
 @app.post("/api/servers/{server_id}/reconnect")
 def reconnect_server(server_id: str, db: Session = Depends(get_db)):
     """Re-issue a bootstrap token so an existing registration can reconnect."""
-    base_url = public_api_base_url()
+    base_url = ensure_public_base_url()
     server = db.get(Server, server_id)
     if not server:
         raise HTTPException(404, "Server not found")

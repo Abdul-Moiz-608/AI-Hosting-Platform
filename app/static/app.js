@@ -53,7 +53,7 @@ function relativeTime(value) {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-function showToast(message, icon = 'check-circle-2') {
+function showToast(message, icon = 'check-circle-2', durationMs = 3000) {
   const region = document.querySelector('#toast-region');
   const toast  = document.createElement('div');
   toast.className = 'toast';
@@ -65,7 +65,7 @@ function showToast(message, icon = 'check-circle-2') {
     toast.style.opacity    = '0';
     toast.style.transform  = 'translateY(8px)';
     setTimeout(() => toast.remove(), 280);
-  }, 3000);
+  }, durationMs);
 }
 
 function setButtonLoading(button, loadingText, loading) {
@@ -73,6 +73,30 @@ function setButtonLoading(button, loadingText, loading) {
   if (label) label.textContent = loading ? loadingText : button.dataset.defaultText;
   button.disabled = loading;
   button.classList.toggle('is-loading', loading);
+}
+
+/* Fetch with a hard timeout so no UI action can hang forever (the old
+   connect flow waited indefinitely when the tunnel provider was blocked). */
+async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, { ...init, signal: controller ? controller.signal : init.signal });
+  } catch (error) {
+    if (error && error.name === 'AbortError') {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Check your internet connection and that your firewall/antivirus allows ssh.exe, then retry.`);
+    }
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function errorDetailText(error, fallback) {
+  const detail = error && error.detail;
+  if (typeof detail === 'string' && detail) return detail;
+  if (detail && typeof detail.message === 'string') return detail.message;
+  return fallback;
 }
 
 /* ── Theme ───────────────────────────────────────────────────── */
@@ -369,7 +393,7 @@ document.querySelector('#server-list').addEventListener('click', async event => 
 
   button.disabled = true;
   try {
-    const response = await fetch(action.path(button.dataset.serverId), { method: action.method });
+    const response = await fetchWithTimeout(action.path(button.dataset.serverId), { method: action.method }, 75000);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(typeof error.detail === 'string' ? error.detail : 'That server action could not be completed.');
@@ -379,17 +403,20 @@ document.querySelector('#server-list').addEventListener('click', async event => 
     showToast(action.toast, action.icon);
     await loadServers();
   } catch (error) {
-    showToast(error.message, 'circle-alert');
+    showToast(error.message, 'circle-alert', 9000);
     button.disabled = false;
   }
 });
 
 /* ── ensurePublicUrl (original — untouched) ─────────────────── */
 async function ensurePublicUrl() {
-  const response = await fetch('/api/tunnel', { method: 'POST' });
+  // Backend tries Pinggy, then localhost.run, then Cloudflare/localtunnel,
+  // each time-bounded; allow enough time for the whole fallback chain.
+  const response = await fetchWithTimeout('/api/tunnel', { method: 'POST' }, 75000);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(error.detail || 'Could not start the Pinggy public URL');
+    throw new Error(errorDetailText(error,
+      'Could not establish a public tunnel. Check your internet connection and that your firewall/antivirus allows ssh.exe (Windows OpenSSH Client), then retry.'));
   }
   return response.json();
 }
@@ -508,19 +535,20 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   const button = form.querySelector('button');
   button.dataset.defaultText = 'Connect server';
-  setButtonLoading(button, 'Connecting…', true);
+  setButtonLoading(button, 'Starting secure tunnel…', true);
 
   try {
     await ensurePublicUrl();
+    setButtonLoading(button, 'Connecting…', true);
     const data = Object.fromEntries(new FormData(form));
     delete data.provider; /* backend auto-detects the provider from the host */
     data.ssh_port = Number(data.ssh_port);
 
-    const response = await fetch('/api/servers', {
+    const response = await fetchWithTimeout('/api/servers', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify(data),
-    });
+    }, 45000);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       const detail = error.detail;
@@ -538,7 +566,7 @@ form.addEventListener('submit', async event => {
       : detectedLabel ? `Server connected · ${detectedLabel}` : 'Server connected', 'shield-check');
     await loadServers();
   } catch (error) {
-    showToast(error.message, 'circle-alert');
+    showToast(error.message, 'circle-alert', 10000);
   } finally {
     setButtonLoading(button, 'Connect server', false);
   }
@@ -750,7 +778,7 @@ function renderAnalysis(data) {
 
 /* ── Poll job (original logic — preserved exactly) ───────────── */
 async function pollJob(jobId) {
-  const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(jobId)}`);
+  const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(jobId)}`, {}, 20000);
   const data     = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.detail || 'Could not read deployment status.');
 
@@ -848,7 +876,11 @@ async function startDeployment(strategy, optionButton) {
     rememberDeploymentJob(data.jobId);
 
     let finished = false;
+    const pollDeadline = Date.now() + 15 * 60 * 1000;
     while (!finished) {
+      if (Date.now() > pollDeadline) {
+        throw new Error('Repository analysis is taking unusually long. It may still finish in the background — refresh the page to check its status.');
+      }
       await new Promise(resolve => setTimeout(resolve, 2500));
       finished = await pollJob(data.jobId);
     }
@@ -1846,7 +1878,7 @@ function subscribeRun(runId) {
 
 async function refreshRun(runId) {
   try {
-    const response = await fetch(`/api/deployment-runs/${encodeURIComponent(runId)}?after=${execLastSeq}`);
+    const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=${execLastSeq}`, {}, 20000);
     if (!response.ok) return;
     const run = await response.json();
     (run.events || []).forEach(applyEvent);
@@ -1866,7 +1898,7 @@ async function attachRun(runId) {
     await refreshRun(runId);
     return;
   }
-  const response = await fetch(`/api/deployment-runs/${encodeURIComponent(runId)}?after=0`);
+  const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=0`, {}, 20000);
   if (!response.ok) return;
   const run = await response.json();
   resetExecutionView({ preserveLog: execLogLines > 0 });
@@ -1890,7 +1922,7 @@ async function watchApprovedJob(jobId) {
   watchApprovedJob.token = token;
   for (let attempt = 0; attempt < 360 && watchApprovedJob.token === token; attempt += 1) {
     try {
-      const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(jobId)}`);
+      const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(jobId)}`, {}, 20000);
       if (!response.ok) break;
       const data = await response.json();
       renderDoctorStatus(data.doctor);
