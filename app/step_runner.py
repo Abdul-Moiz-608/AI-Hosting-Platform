@@ -206,6 +206,17 @@ def _provision_resources(ctx: StepContext) -> str:
             f"if (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE '[:.]{ctx.host_port}\\b'; then "
             f"echo 'port {ctx.host_port} is already bound' >&2; exit 1; fi"
         )
+        if "DOCKER" not in ctx.strategy:
+            # A fresh server with ufw active would otherwise serve the app
+            # locally while every external request times out.  Opening the
+            # ports this deployment publishes is a known-safe infra fix.
+            parts.append(
+                "if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then "
+                f"ufw allow {ctx.host_port}/tcp >/dev/null 2>&1 || true; "
+                "ufw allow 80/tcp >/dev/null 2>&1 || true; "
+                "ufw allow 443/tcp >/dev/null 2>&1 || true; "
+                f"echo 'firewall: opened {ctx.host_port}, 80 and 443 in ufw'; fi"
+            )
     parts.append("echo 'resources provisioned'")
     return " && ".join(parts)
 

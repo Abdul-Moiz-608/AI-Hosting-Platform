@@ -79,6 +79,11 @@ class Settings(BaseSettings):
     execution_ssh_users: str = "root,ubuntu,debian,admin,ec2-user,opc,azureuser"
     execution_ssh_connect_timeout_seconds: int = 20
     execution_capability_timeout_seconds: int = 120
+    # AI Doctor auto-remediation of capability blockers (missing pip/venv/
+    # tools): bounded install timeout and bounded rounds, then it blocks
+    # with an explanation instead of looping.
+    execution_remediation_timeout_seconds: int = 900
+    execution_remediation_max_rounds: int = 2
     execution_validation_timeout_seconds: int = 600
     execution_transfer_timeout_seconds: int = 900
     # Retries apply only to steps the runner marks idempotent.

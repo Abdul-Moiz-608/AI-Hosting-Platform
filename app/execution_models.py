@@ -82,6 +82,25 @@ class CapabilityCheck(BaseModel):
     remedy: str = ""
     # False for advisory checks, which can warn but never block the run.
     blocking: bool = True
+    # True when the AI Doctor has a deterministic, known-safe fix for this
+    # failure (install a missing tool) that may run without an LLM call or a
+    # user click. Hardware/identity failures are never auto-fixable.
+    auto_fixable: bool = False
+    # Human-readable name of that fix, e.g. "install python3-pip python3-venv".
+    remediation: str = ""
+
+
+class CapabilityRemediation(BaseModel):
+    """One auto-fix the Doctor applied during the capability stage."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    label: str
+    action: str
+    # FIXED | FAILED | STILL_FAILING
+    outcome: str = "FAILED"
+    detail: str = ""
+    attempt: int = 1
 
 
 class CapabilityReport(BaseModel):
@@ -92,6 +111,8 @@ class CapabilityReport(BaseModel):
     checks: list[CapabilityCheck] = Field(default_factory=list)
     # Flattened remedies for the blocking failures, in display order.
     required_upgrades: list[str] = Field(default_factory=list)
+    # Auto-fixes applied before this report was finalised, in order.
+    remediations: list[CapabilityRemediation] = Field(default_factory=list)
     probe_source: str = "ssh"
     scanned_at: datetime | None = None
 

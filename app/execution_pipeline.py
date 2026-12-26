@@ -26,6 +26,7 @@ from uuid import uuid4
 from sqlalchemy.exc import SQLAlchemyError
 
 try:
+    from .capability_remediation import scan_and_remediate
     from .capability_scanner import scan
     from .database import SessionLocal
     from .environment_stage import (
@@ -42,6 +43,7 @@ try:
     from .step_runner import run_plan
     from .transparency import emit, redact, reset_sequence
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
+    from capability_remediation import scan_and_remediate
     from capability_scanner import scan
     from database import SessionLocal
     from environment_stage import (
@@ -183,7 +185,8 @@ def preflight(db, server: Server, plan: dict[str, Any]) -> dict:
     capability probe and the identity checks the session needs to open.
 
     Returns the report as a dict; raises :class:`TransportError` when the session
-    cannot be opened or the host key does not match.
+    cannot be opened or the host key does not match.  Preflight never installs
+    anything: auto-remediation happens inside a real deployment run.
     """
     session = connect(server)
     try:
@@ -282,9 +285,16 @@ def execute_run(run_id: str) -> None:
         _trust_host_key(db, run, server, session)
 
         # ── Stage 1: capability ───────────────────────────────────────────
-        emit(run_id, "capability.start", "Scanning the server against this plan's requirements.",
+        emit(run_id, "capability.start", "Scanning the server against this plan's requirements. "
+             "Missing system tools are installed automatically by the AI Doctor.",
              phase=RunPhase.CAPABILITY.value)
-        capability = scan(session, plan, server.id)
+        capability = scan_and_remediate(
+            session, plan, server.id,
+            on_event=lambda kind, message, level, data: emit(
+                run_id, kind, message, phase=RunPhase.CAPABILITY.value,
+                level=EventLevel.ERROR if level == "ERROR" else EventLevel.INFO, data=data,
+            ),
+        )
         _save(db, run, capability=redact(capability.model_dump(mode="json")))
         for check in capability.checks:
             if check.outcome in {CheckOutcome.FAIL, CheckOutcome.WARN}:
@@ -293,18 +303,25 @@ def execute_run(run_id: str) -> None:
                      level=EventLevel.ERROR if check.outcome is CheckOutcome.FAIL else EventLevel.WARN,
                      data={"key": check.key, "remedy": check.remedy})
         if not capability.passed:
+            attempted = [r for r in capability.remediations if r.outcome != "FIXED"]
             message = (
                 f"Capability scan failed: {len(capability.required_upgrades)} requirement(s) are not met. "
-                "Nothing was written to the server."
+                + ("The AI Doctor tried to fix what it safely could; the remaining items need your "
+                   "attention. No application files were written to the server."
+                   if attempted else
+                   "These cannot be fixed automatically, so nothing was written to the server.")
             )
             emit(run_id, "capability.end", message, phase=RunPhase.CAPABILITY.value, level=EventLevel.ERROR,
                  data={"required_upgrades": capability.required_upgrades})
             _block(db, run, RunPhase.CAPABILITY, message, capability.required_upgrades)
             return
+        fixed = [r.label for r in capability.remediations if r.outcome == "FIXED"]
         emit(run_id, "capability.end", (
             f"Capability scan passed ({sum(1 for c in capability.checks if c.outcome is CheckOutcome.PASS)}"
             f"/{len(capability.checks)} checks satisfied)."
-        ), phase=RunPhase.CAPABILITY.value)
+            + (f" AI Doctor auto-fixed: {', '.join(fixed)}." if fixed else "")
+        ), phase=RunPhase.CAPABILITY.value,
+            data={"remediations": [r.model_dump(mode="json") for r in capability.remediations]})
         declared = runtime_summary(plan)
         if declared:
             emit(run_id, "capability.check", (

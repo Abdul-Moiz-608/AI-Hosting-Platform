@@ -1,12 +1,16 @@
 """Part E.1 - capability scanning.
 
-Runs after Gate 1 approval and *before* anything is written to the server.  The
-requirements are derived from the approved plan only, so a native Python project
-is never asked for Docker and a project with no GPU need is never asked for one.
+Runs after Gate 1 approval.  The requirements are derived from the approved
+plan only, so a native Python project is never asked for Docker and a project
+with no GPU need is never asked for one.
 
-The scan is strictly read-only: one bounded probe collects facts, and every
-requirement is then evaluated in Python.  A blocking failure stops the run and
-reports exactly what has to be upgraded.
+The scan itself is strictly read-only: one bounded probe collects facts, and
+every requirement is then evaluated in Python.  Failures that are missing
+installable tools are marked ``auto_fixable``; the AI Doctor
+(:mod:`app.capability_remediation`) installs them deterministically, re-scans,
+and the deployment continues in the same run.  Failures no installer can fix
+(RAM, disk, architecture, GPU, an occupied port) still block the run and
+report exactly what has to change.
 """
 from __future__ import annotations
 
@@ -51,6 +55,8 @@ echo "docker_running=$(docker info --format '{{.ServerVersion}}' 2>/dev/null | h
 echo "compose=$(docker compose version --short 2>/dev/null || docker-compose --version 2>/dev/null | head -n1)"
 echo "python3=$(python3 --version 2>&1 | head -n1 | grep -o '[0-9][0-9.]*' | head -n1)"
 echo "pip3=$(python3 -m pip --version 2>/dev/null | grep -o '^pip [0-9.]*' | head -n1)"
+echo "venv=$(python3 -c 'import venv, ensurepip' >/dev/null 2>&1 && echo present || echo '')"
+echo "ca_certs=$( ([ -f /etc/ssl/certs/ca-certificates.crt ] || [ -f /etc/pki/tls/certs/ca-bundle.crt ]) && echo present || echo '')"
 echo "node=$(node --version 2>/dev/null | tr -d v)"
 echo "npm=$(npm --version 2>/dev/null)"
 echo "go=$(go version 2>/dev/null | grep -o 'go[0-9.]*' | head -n1 | tr -d 'go')"
@@ -111,12 +117,32 @@ def _version_tuple(value: str) -> tuple[int, ...]:
 def _check(
     key: str, label: str, required: str, detected: str, ok: bool,
     remedy: str = "", blocking: bool = True,
+    auto_fixable: bool = False, remediation: str = "",
 ) -> CapabilityCheck:
     return CapabilityCheck(
         key=key, label=label, required=required, detected=detected or "not reported",
         outcome=CheckOutcome.PASS if ok else (CheckOutcome.FAIL if blocking else CheckOutcome.WARN),
         remedy="" if ok else remedy, blocking=blocking,
+        auto_fixable=bool(auto_fixable and not ok),
+        remediation="" if ok else remediation,
     )
+
+
+# Check keys whose failure is simply "a tool is not installed yet".  The
+# Doctor installs these from the distribution's own packages; the package
+# sets live in app.capability_remediation.  A host package manager must exist
+# for the fix to be possible at all.
+AUTO_FIXABLE_KEYS = frozenset({
+    "pkgmgr_pip3", "pkgmgr_npm", "pkgmgr_python3", "python_venv",
+    "tar", "curl", "ca_certificates", "systemd", "release_permissions",
+})
+# Runtime checks the provisioning step can bring up to the declared version
+# (or install outright, for bun/deno whose registry entry has no packages).
+AUTO_FIXABLE_RUNTIMES = frozenset({"python", "node.js", "java", "kotlin", "scala", "go", "bun", "deno"})
+
+
+def _fixable(key: str, facts: dict[str, str]) -> bool:
+    return key in AUTO_FIXABLE_KEYS and bool(facts.get("pkg"))
 
 
 def _needs_gpu(detection: dict[str, Any]) -> bool:
@@ -169,6 +195,8 @@ def _runtime_check(runtime: ResolvedRuntime, facts: dict[str, str]) -> Capabilit
             f"This project needs {spec.label}, but no {spec.label} installer is registered for this "
             f"platform and the server does not provide it. {spec.install_hint.capitalize()} on the "
             "server and retry, or deploy this project with the Docker strategy instead.",
+            auto_fixable=spec.id in AUTO_FIXABLE_RUNTIMES and bool(facts.get("pkg")),
+            remediation=f"install {spec.label}",
         )
 
     if runtime.version:
@@ -187,7 +215,10 @@ def _runtime_check(runtime: ResolvedRuntime, facts: dict[str, str]) -> Capabilit
                     key, f"{spec.label} runtime", f"{spec.label} >= {runtime.version}",
                     detected, False,
                     f"This project targets {spec.label} {runtime.version}, but the server reports "
-                    f"{detected}. Install {spec.label} {runtime.version} or newer, then retry.",
+                    f"{detected}. LaunchForge will try to provision {spec.label} {runtime.version} "
+                    "automatically; if the distribution cannot supply it, install it manually.",
+                    auto_fixable=spec.id in AUTO_FIXABLE_RUNTIMES and bool(facts.get("pkg")),
+                    remediation=f"provision {spec.label} {runtime.version}",
                 )
     elif runtime.major:
         have = _version_tuple(facts.get(spec.probe_keys[0], ""))[0]
@@ -251,8 +282,10 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
         "writable" if facts.get("release_writable") == "yes" else "not writable",
         facts.get("release_writable") == "yes",
         f"The deploying account cannot write to {target}, so the release directory "
-        f"{resources.get('release_directory') or ''} cannot be created. Grant write access, or "
-        "re-bootstrap the server so the deployment account has root.",
+        f"{resources.get('release_directory') or ''} cannot be created. LaunchForge will try to "
+        "create and open up the deployment directory automatically; if the filesystem is "
+        "read-only, grant write access or re-bootstrap the server so the deployment account has root.",
+        auto_fixable=True, remediation="create the deployment directory with write access",
     ))
 
     # ── Container runtime, only when the plan needs one ───────────────────
@@ -309,13 +342,31 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
             checks.append(_check(
                 f"pkgmgr_{probe_key}", f"{display} available", "installed", facts.get(probe_key, ""),
                 bool(facts.get(probe_key)),
-                f"Install {display} so the dependency step can install from the committed lockfile.",
+                f"{display} is not installed yet. LaunchForge installs it automatically so the "
+                "dependency step can install from the committed lockfile.",
+                auto_fixable=_fixable(f"pkgmgr_{probe_key}", facts),
+                remediation=f"install {display}",
+            ))
+        # A Python deployment builds a virtualenv before anything else; on a
+        # fresh Ubuntu image python3 exists but venv/ensurepip do not, which
+        # used to surface only as a failed dependency step.  Check it here,
+        # where the Doctor can install python3-venv up front.  (PEP 668's
+        # externally-managed-environment never applies inside that venv.)
+        if runtime_set.has("python") or manager in {"pip", "poetry"}:
+            checks.append(_check(
+                "python_venv", "Python virtualenv support", "venv + ensurepip present",
+                facts.get("venv", ""), facts.get("venv") == "present",
+                "python3-venv is not installed yet. LaunchForge installs it automatically so the "
+                "release virtualenv can be created.",
+                auto_fixable=_fixable("python_venv", facts),
+                remediation="install python3-venv",
             ))
         checks.append(_check(
             "systemd", "Service manager", "systemd present", facts.get("systemd", ""),
             facts.get("systemd") == "present",
-            "The native strategy installs a systemd unit. Use a systemd-based image, or choose the "
-            "Docker strategy instead.",
+            "The native strategy installs a systemd unit. LaunchForge will try to install systemd "
+            "automatically; if this image cannot run it, use a systemd-based image instead.",
+            auto_fixable=_fixable("systemd", facts), remediation="install systemd",
         ))
 
     # ── Ports the plan publishes ──────────────────────────────────────────
@@ -351,13 +402,27 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
     checks.append(_check(
         "tar", "Archive tool", "tar present", facts.get("tar", ""),
         facts.get("tar") == "present",
-        "Install tar so the release can be unpacked on the server.",
+        "tar is not installed yet; LaunchForge installs it automatically so the release can be "
+        "unpacked on the server.",
+        auto_fixable=_fixable("tar", facts), remediation="install tar",
     ))
     checks.append(_check(
         "curl", "HTTP client", "curl present", facts.get("curl", ""),
         facts.get("curl") == "present",
-        "Install curl so the health verification step can probe the application.",
+        "curl is not installed yet; LaunchForge installs it automatically so the health "
+        "verification step can probe the application.",
         blocking=False,
+        auto_fixable=_fixable("curl", facts), remediation="install curl",
+    ))
+    # Dependency installs and health probes speak HTTPS; a minimal image
+    # without a CA bundle fails both with certificate errors.
+    checks.append(_check(
+        "ca_certificates", "CA certificates", "CA bundle present", facts.get("ca_certs", ""),
+        facts.get("ca_certs") == "present",
+        "No CA certificate bundle was found; LaunchForge installs ca-certificates automatically "
+        "so HTTPS dependency downloads verify correctly.",
+        blocking=False,
+        auto_fixable=_fixable("ca_certificates", facts), remediation="install ca-certificates",
     ))
     for name in detection.get("env_vars_required") or []:
         checks.append(_check(

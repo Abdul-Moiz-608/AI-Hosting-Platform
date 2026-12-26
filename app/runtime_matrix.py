@@ -60,11 +60,17 @@ class RuntimeSpec:
 RUNTIME_SPECS: tuple[RuntimeSpec, ...] = (
     RuntimeSpec(
         id="python", label="Python 3", probe_keys=("python3",),
-        verify="python3 --version >/dev/null 2>&1",
-        install_hint="install python3 and python3-pip",
+        # Present means usable: a python3 without pip/venv (fresh Ubuntu)
+        # must trigger provisioning, not a failed dependency step later.
+        verify=("python3 --version >/dev/null 2>&1 && "
+                "python3 -m pip --version >/dev/null 2>&1 && "
+                "python3 -c 'import venv, ensurepip' >/dev/null 2>&1"),
+        install_hint="install python3, python3-pip and python3-venv",
         packages={
-            "apt": "python3 python3-pip python3-venv", "dnf": "python3 python3-pip",
-            "yum": "python3 python3-pip", "apk": "python3 py3-pip",
+            "apt": "python3 python3-pip python3-venv python3-dev build-essential ca-certificates",
+            "dnf": "python3 python3-pip python3-devel gcc ca-certificates",
+            "yum": "python3 python3-pip python3-devel gcc ca-certificates",
+            "apk": "python3 py3-pip py3-virtualenv python3-dev build-base ca-certificates",
         },
         precedence=10,
     ),

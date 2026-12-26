@@ -448,7 +448,7 @@ def test_readonly_preflight():
 
     facts = {
         "arch": "x86_64", "ram_mb": "2048", "disk_free_mb": "40000", "disk_target": "/opt",
-        "release_writable": "yes", "cpu_cores": "2", "python3": "3.11", "pip3": "pip 23",
+        "release_writable": "yes", "cpu_cores": "2", "python3": "3.11", "pip3": "pip 23", "venv": "present", "ca_certs": "present",
         "systemd": "present", "curl": "present", "tar": "present", "pkg": "apt",
         "listening": "22,80", "gpu": "",
     }

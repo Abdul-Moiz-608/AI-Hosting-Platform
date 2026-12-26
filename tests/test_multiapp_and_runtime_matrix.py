@@ -153,7 +153,7 @@ DJANGO_HTML_DETECTION = {
 GOOD_FACTS = {
     "arch": "x86_64", "ram_mb": "2048", "disk_free_mb": "40000", "cpu_cores": "2",
     "disk_target": "/opt", "release_writable": "yes",
-    "python3": "3.11.2", "pip3": "pip 23.0", "node": "20.11.0", "npm": "10.2.4",
+    "python3": "3.11.2", "pip3": "pip 23.0", "venv": "present", "ca_certs": "present", "node": "20.11.0", "npm": "10.2.4",
     "java": "21.0.2", "mvn": "3.9.6", "go": "1.22", "php": "8.3.2", "composer": "2.7",
     "git": "2.39", "systemd": "present", "curl": "present", "tar": "present",
     "pkg": "apt", "listening": "22,80", "gpu": "",

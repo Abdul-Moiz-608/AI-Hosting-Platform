@@ -1,0 +1,262 @@
+"""AI Doctor auto-remediation for capability-scan blockers.
+
+The Doctor's policy is deterministic-first: a *known* infrastructure failure
+with a *known-safe* fix is repaired by validated code, with no LLM call and
+no user click.  The capability scan used to block a deployment because pip
+was not installed on a fresh Ubuntu image - a textbook known-safe fix.  This
+module is that fix, generalised:
+
+    scan -> missing installable tools -> install (bounded) -> re-scan
+         -> requirements met: the deployment continues in the same run
+         -> still unmet / not installable: block with a clear explanation
+
+Only fixed package sets from the table below are ever installed, over the
+existing SSH session (root, or the passwordless-sudo account bootstrap set
+up - the transport already refuses anything weaker).  Nothing here touches
+user code: an application error still stops the deployment with an
+explanation, and hardware limits (RAM, disk, architecture, GPU) still block.
+Attempts are bounded (``execution_remediation_max_rounds``); there is no
+retry loop to get stuck in.
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Callable
+
+try:
+    from .capability_scanner import scan
+    from .config import get_settings
+    from .execution_models import CapabilityCheck, CapabilityRemediation, CapabilityReport, CheckOutcome
+    from .execution_transport import CommandTimeout, Session, quote
+    from .runtime_matrix import normalize_runtimes
+    from .runtime_provisioning import SHELL_HELPERS, provision_command
+except ImportError:  # Supports the existing direct `python main.py` entrypoint.
+    from capability_scanner import scan
+    from config import get_settings
+    from execution_models import CapabilityCheck, CapabilityRemediation, CapabilityReport, CheckOutcome
+    from execution_transport import CommandTimeout, Session, quote
+    from runtime_matrix import normalize_runtimes
+    from runtime_provisioning import SHELL_HELPERS, provision_command
+
+logger = logging.getLogger(__name__)
+
+# on_event(kind, message, level, data) - the pipeline maps this to emit().
+EventFn = Callable[[str, str, str, dict], None]
+
+# Fixed package sets per check key, per package manager.  These are the only
+# packages this module can install; a check key absent here is not fixable.
+# pip's set deliberately includes venv + build tools: a fresh image that
+# lacks pip almost always lacks python3-venv too, and compiled wheels need a
+# compiler and Python headers - installing them together prevents the next
+# two blockers in the same deployment.
+_PACKAGES: dict[str, dict[str, str]] = {
+    "pkgmgr_pip3": {
+        "apt": "python3-pip python3-venv python3-dev build-essential ca-certificates",
+        "dnf": "python3-pip python3-devel gcc ca-certificates",
+        "yum": "python3-pip python3-devel gcc ca-certificates",
+        "apk": "py3-pip py3-virtualenv python3-dev build-base ca-certificates",
+    },
+    "python_venv": {
+        "apt": "python3-venv python3-pip",
+        "dnf": "python3-pip",
+        "yum": "python3-pip",
+        "apk": "py3-virtualenv py3-pip",
+    },
+    "pkgmgr_python3": {  # poetry: the runtime step installs poetry itself
+        "apt": "python3 python3-pip python3-venv",
+        "dnf": "python3 python3-pip",
+        "yum": "python3 python3-pip",
+        "apk": "python3 py3-pip",
+    },
+    "pkgmgr_npm": {
+        "apt": "npm", "dnf": "npm", "yum": "npm", "apk": "npm",
+    },
+    "tar": {"apt": "tar", "dnf": "tar", "yum": "tar", "apk": "tar"},
+    "curl": {"apt": "curl ca-certificates", "dnf": "curl ca-certificates",
+             "yum": "curl ca-certificates", "apk": "curl ca-certificates"},
+    "ca_certificates": {"apt": "ca-certificates", "dnf": "ca-certificates",
+                        "yum": "ca-certificates", "apk": "ca-certificates"},
+    "systemd": {"apt": "systemd", "dnf": "systemd", "yum": "systemd", "apk": "openrc"},
+}
+
+# Capability runtime check key -> runtime id, for version/missing-runtime
+# fixes delegated to the existing provisioning machinery.
+_RUNTIME_KEYS = {
+    "runtime_python3": "python",
+    "runtime_node": "node.js",
+    "runtime_java": "java",
+    "runtime_go": "go",
+    "runtime_bun": "bun",
+    "runtime_deno": "deno",
+}
+
+
+def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str:
+    """One bounded shell command fixing every fixable check in ``checks``.
+
+    Package installs for all missing tools are merged into a single
+    package-manager transaction (one ``apt-get update``), then runtime
+    provisioning and the deployment-directory fix run if needed.  A pip
+    fallback through ``ensurepip`` covers images whose pip package is
+    unavailable; the re-scan afterwards is the judge either way.
+    """
+    parts: list[str] = [SHELL_HELPERS.strip()]
+    keys = [c.key for c in checks]
+
+    package_keys = [key for key in keys if key in _PACKAGES]
+    if package_keys:
+        by_manager: dict[str, list[str]] = {}
+        for manager in ("apt", "dnf", "yum", "apk"):
+            packages: list[str] = []
+            for key in package_keys:
+                for package in _PACKAGES[key].get(manager, "").split():
+                    if package not in packages:
+                        packages.append(package)
+            by_manager[manager] = packages
+        branches = []
+        for manager, packages in by_manager.items():
+            if packages:
+                branches.append(
+                    f"{manager}) launchforge_try_install {' '.join(packages)} ;;"
+                )
+        parts.append(
+            'echo "[launchforge] AI Doctor: installing missing system tools"; '
+            'launchforge_manager=$(launchforge_pkg); '
+            'case "$launchforge_manager" in '
+            + " ".join(branches)
+            + ' *) echo "no supported package manager (apt, dnf, yum, apk) was found" >&2; exit 1 ;; esac'
+        )
+        if "pkgmgr_pip3" in keys or "python_venv" in keys:
+            # Belt and braces: if the distribution pip package could not be
+            # installed, ensurepip ships with CPython itself.
+            parts.append(
+                "python3 -m pip --version >/dev/null 2>&1 || "
+                "python3 -m ensurepip --upgrade >/dev/null 2>&1 || true"
+            )
+
+    runtime_ids = [_RUNTIME_KEYS[key] for key in keys if key in _RUNTIME_KEYS]
+    if runtime_ids:
+        runtime_set = normalize_runtimes(plan.get("detection") or {})
+        wanted = [r for r in runtime_set.runtimes if r.id in runtime_ids]
+        command = provision_command(type(runtime_set)(runtimes=wanted)) if wanted else ""
+        if command:
+            parts.append(command)
+
+    if "release_permissions" in keys:
+        resources = plan.get("resources") or {}
+        target = str(resources.get("deployment_path") or "/opt/launchforge")
+        parts.append(
+            f"install -d -m 755 {quote(target)} && "
+            f"chmod 755 {quote(target)} && "
+            f"echo '[launchforge] AI Doctor: deployment directory {target} is ready'"
+        )
+
+    return "\n".join(parts)
+
+
+def _fixable_failures(report: CapabilityReport) -> list[CapabilityCheck]:
+    """Blocking or warning checks the Doctor may fix in this round.
+
+    Warnings (curl, CA certificates) are fixed too when something else
+    already requires an install round, and on their own: they are cheap,
+    known-safe, and prevent later HTTPS/health failures.
+    """
+    return [
+        check for check in report.checks
+        if check.auto_fixable and check.outcome in {CheckOutcome.FAIL, CheckOutcome.WARN}
+    ]
+
+
+def _blocking(report: CapabilityReport) -> list[CapabilityCheck]:
+    return [c for c in report.checks if c.outcome is CheckOutcome.FAIL]
+
+
+def scan_and_remediate(
+    session: Session,
+    plan: dict[str, Any],
+    server_id: str,
+    on_event: EventFn | None = None,
+    max_rounds: int | None = None,
+    scan_fn: Callable[..., CapabilityReport] = scan,
+) -> CapabilityReport:
+    """Scan, auto-fix known-safe blockers, re-scan, and return the verdict.
+
+    The returned report is the final scan, with every remediation attempted
+    recorded on it.  It passes only when the final scan passes.
+    """
+    settings = get_settings()
+    rounds = max_rounds if max_rounds is not None else settings.execution_remediation_max_rounds
+    rounds = max(0, min(rounds, 2))  # hard bound: never loop on a broken host
+    emit = on_event or (lambda *_args: None)
+
+    report = scan_fn(session, plan, server_id)
+    remediations: list[CapabilityRemediation] = []
+
+    for attempt in range(1, rounds + 1):
+        fixable = _fixable_failures(report)
+        if not fixable:
+            break
+        labels = ", ".join(check.label for check in fixable)
+        emit(
+            "capability.remediation.start",
+            f"AI Doctor: {labels} missing on this server - installing automatically "
+            f"(attempt {attempt} of {rounds}). No action needed from you.",
+            "INFO",
+            {"attempt": attempt, "checks": [c.key for c in fixable]},
+        )
+        command = _install_command(fixable, plan)
+        detail = ""
+        try:
+            result = session.run(
+                command, timeout=settings.execution_remediation_timeout_seconds,
+            )
+            if not result.ok:
+                detail = (result.stderr or result.stdout or "").strip()[-500:]
+        except CommandTimeout as exc:
+            detail = str(exc)
+        except Exception as exc:  # transport drop etc.: report, then re-scan
+            detail = f"the install command could not complete: {exc}"
+
+        previous_keys = {c.key for c in fixable}
+        report = scan_fn(session, plan, server_id)
+        still = {c.key for c in _fixable_failures(report)}
+        for check in fixable:
+            fixed = check.key not in still and not any(
+                c.key == check.key and c.outcome is CheckOutcome.FAIL for c in report.checks
+            )
+            remediations.append(CapabilityRemediation(
+                key=check.key, label=check.label,
+                action=check.remediation or f"fix {check.label}",
+                outcome="FIXED" if fixed else ("FAILED" if detail else "STILL_FAILING"),
+                detail="" if fixed else detail,
+                attempt=attempt,
+            ))
+        fixed_labels = [c.label for c in fixable if c.key not in still]
+        if fixed_labels:
+            emit(
+                "capability.remediation.end",
+                f"AI Doctor fixed: {', '.join(fixed_labels)}. Re-scanning the server.",
+                "INFO",
+                {"attempt": attempt, "fixed": fixed_labels},
+            )
+        if detail and previous_keys <= still:
+            emit(
+                "capability.remediation.end",
+                f"AI Doctor could not install {labels}: {detail}",
+                "ERROR",
+                {"attempt": attempt, "checks": [c.key for c in fixable]},
+            )
+        if report.passed:
+            break
+
+    report.remediations = remediations
+    blocking = _blocking(report)
+    if blocking:
+        upgrades = [f"{c.label}: {c.remedy}" for c in blocking]
+        for record in remediations:
+            if record.outcome != "FIXED" and record.detail:
+                upgrades.append(
+                    f"AI Doctor tried to {record.action} automatically but it failed: {record.detail}"
+                )
+        report.required_upgrades = upgrades
+    return report

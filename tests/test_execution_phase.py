@@ -104,7 +104,7 @@ GOOD_FACTS = {
     "arch": "x86_64", "ram_mb": "1963", "disk_free_mb": "40000", "cpu_cores": "2",
     "disk_target": "/opt", "release_writable": "yes",
     "docker": "Docker version 27.0", "docker_running": "27.0", "compose": "2.29",
-    "python3": "3.11.2", "pip3": "pip 23.0", "node": "20.11.0", "npm": "10.2.4",
+    "python3": "3.11.2", "pip3": "pip 23.0", "venv": "present", "ca_certs": "present", "node": "20.11.0", "npm": "10.2.4",
     "git": "2.39", "systemd": "present", "curl": "present", "tar": "present",
     "pkg": "apt", "listening": "22,80", "gpu": "",
 }

@@ -1741,6 +1741,14 @@ function applyEvent(event) {
     case 'capability.start':
       setStage('CAPABILITY', 'is-active', 'Scanning');
       break;
+    case 'capability.remediation.start':
+      setStage('CAPABILITY', 'is-active', 'AI Doctor fixing server…');
+      setCurrentActivity(event.message || 'AI Doctor is fixing a server requirement', 'doctor');
+      break;
+    case 'capability.remediation.end':
+      setStage('CAPABILITY', event.level === 'ERROR' ? 'is-warn' : 'is-active',
+        event.level === 'ERROR' ? 'Auto-fix failed — see log' : 'Fixed — re-scanning');
+      break;
     case 'capability.end':
       setStage('CAPABILITY', event.level === 'ERROR' ? 'is-failed' : 'is-done', event.message);
       break;
@@ -1861,7 +1869,7 @@ function subscribeRun(runId) {
 
   // Named SSE events need explicit listeners; onmessage only sees unnamed ones.
   ['job.start', 'ssh.connected', 'ssh.host_key_changed', 'ssh.host_key_rejected', 'ssh.host_key_trusted',
-   'capability.start', 'capability.check',
+   'capability.start', 'capability.check', 'capability.remediation.start', 'capability.remediation.end',
    'capability.end', 'transfer.start', 'transfer.fetch', 'transfer.pack', 'file.write',
    'transfer.done', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
    'execution.start', 'step.start', 'step.retry', 'step.end', 'doctor.status', 'doctor.result', 'done', 'error', 'blocked',

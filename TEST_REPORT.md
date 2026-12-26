@@ -140,3 +140,43 @@ on "Connecting…" and `POST /api/tunnel` returned 502 (Pinggy unreachable).
 - Still unverified: bootstrap execution and deployment on the real Linode
   (waiting on the user running the bootstrap command), Windows `start.ps1`
   execution, Docker Compose runtime.
+
+## Capability auto-remediation (2026-12-26)
+
+User report: connection to his Linode succeeded, deployment blocked at the
+capability scan — "pip available: needs installed, found not reported".
+Instruction: the AI must fix every error in the way of deployment.
+
+- Root cause: the scan treated a missing installable tool as a hard block,
+  even though runtime provisioning later in the pipeline installs exactly
+  those packages. Fresh Ubuntu images ship python3 without pip/venv.
+- Fix (`app/capability_remediation.py` + scanner/pipeline wiring): checks
+  that are missing installable tools are marked `auto_fixable`; the Doctor
+  installs fixed distribution package sets (pip+venv+build tools, npm, tar,
+  curl, ca-certificates, systemd; runtime version upgrades via existing
+  provisioning; deployment-directory permissions) over the existing SSH
+  session — root or passwordless sudo, already enforced by the transport,
+  so no bootstrap/sudoers change and no reconnect needed. Bounded: max 2
+  rounds, 900s install timeout, re-scan after each round, deployment
+  continues in the same run. RAM/disk/arch/GPU/occupied-port/user-code
+  failures still block with explanations; an unknown process is never
+  killed to free a port.
+- Next-blocker audit: python_venv + CA-bundle capability checks added;
+  Python runtime verification now requires pip+venv so provisioning repairs
+  them even if the scan passed; PEP 668 does not apply inside the release
+  venv; ufw-active servers get the app/proxy ports opened during resource
+  provisioning. Caddy is not force-installed (proxy domain is local by
+  design; app serves on its host port).
+- Frontend: capability stage shows "AI Doctor fixing server…" / "Fixed —
+  re-scanning"; remediation events added to the SSE subscription.
+- New `tests/test_capability_remediation.py` (10 tests, mocked SSH/apt):
+  pip-missing → install → re-scan pass; install failure → blocked with
+  reason after exactly 2 attempts; RAM/occupied-port → block with zero
+  installs; mixed fixable+hardware; healthy server installs nothing; scan
+  stays read-only (preflight unchanged).
+- Full suite: **205 passed** (195 previous + 10 new). `node --check` clean.
+  Simulated fresh-Linode run: pip+venv auto-fixed in one install round,
+  scan passed; generated install command passes `bash -n`.
+- Still unverified: the real deployment on the user's Linode from his PC
+  instance (his bootstrap key; this environment must not deploy to it).
+  Next step is his Retry deployment after pulling this commit.

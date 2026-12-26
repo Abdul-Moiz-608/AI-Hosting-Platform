@@ -98,6 +98,23 @@ returns a 502 listing each attempt and why.
 Generated deployment files are created only when missing; existing user files
 are never overwritten.
 
+### AI Doctor auto-fix during deployment
+
+Before anything is transferred, LaunchForge scans the server against the
+plan's requirements. If a required system tool is missing — pip,
+python3-venv, npm, tar, curl, CA certificates, systemd, or a runtime older
+than the project declared — the AI Doctor installs it automatically over
+the existing SSH session (distribution packages, one bounded attempt set,
+then a re-scan) and the deployment continues in the same run. You will see
+"AI Doctor fixing server…" in the capability stage and the fix recorded in
+the transparency log. No reconnect or bootstrap re-run is needed: the fix
+uses the root/passwordless-sudo access bootstrap already set up.
+
+What still stops a deployment, with a clear explanation: insufficient RAM
+or disk, an unsupported CPU architecture, a missing GPU, a published port
+already in use by another process, and errors in your own application code.
+LaunchForge never edits your code to make a deployment pass.
+
 ## Architecture
 
 | Part | Technology | Purpose |
