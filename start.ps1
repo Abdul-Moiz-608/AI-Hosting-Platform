@@ -10,9 +10,33 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
   Write-Host "Python 3.11+ is required. Install it from https://www.python.org/downloads/ and run this again." -ForegroundColor Red
   exit 1
 }
+# If the API port is already taken, an old LaunchForge is almost certainly
+# still running in another terminal. Say so plainly instead of failing
+# later with a confusing error. Nothing is killed automatically.
+function Test-PortInUse([int]$Port) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try {
+    $async = $client.BeginConnect("127.0.0.1", $Port, $null, $null)
+    if (-not $async.AsyncWaitHandle.WaitOne(400)) { return $false }
+    $client.EndConnect($async)
+    return $true
+  } catch { return $false } finally { $client.Close() }
+}
+if (Test-PortInUse 8000) {
+  Write-Host "LaunchForge is already running (port 8000 is in use)." -ForegroundColor Yellow
+  Write-Host "Stop the old instance first: go to its terminal and press Ctrl+C, then rerun .\start.ps1." -ForegroundColor Yellow
+  Write-Host "Or just open http://127.0.0.1:8000 if that instance is the one you want." -ForegroundColor Yellow
+  exit 1
+}
+
 if (-not (Test-Path ".venv")) { python -m venv .venv }
-& .\.venv\Scripts\python.exe -m pip install --upgrade pip | Out-Null
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Write-Host "Installing Python dependencies..." -ForegroundColor Cyan
+& .\.venv\Scripts\python.exe -m pip install -q --upgrade pip
+& .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Installing Python dependencies failed (see output above). Check your network, then rerun .\start.ps1." -ForegroundColor Red
+  exit 1
+}
 
 if (-not (Test-Path ".env")) {
   $vault = & .\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
@@ -42,33 +66,96 @@ New-Item -ItemType Directory -Force data | Out-Null
 # --- AI Deployment Doctor ---------------------------------------------------
 # Older .env files may predate the Doctor: add the missing keys (with a
 # generated shared token) so the API and the Doctor agree on URL + token.
-function Get-EnvValue([string]$Key) {
-  $line = Get-Content .env | Where-Object { $_ -match "^$Key=" } | Select-Object -Last 1
+# Read .env once, compute every missing key, and write the repaired file in
+# ONE lock-tolerant write (shared access + retries). The old one-key-at-a-time
+# Add-Content crashed with a raw stack trace when .env was briefly locked by
+# another process (old instance, editor, antivirus). If the file stays
+# locked, we warn and continue: DOCTOR_URL has the same default in
+# app/config.py, and both values are passed to the API/Doctor through this
+# session's environment, so startup never depends on winning the lock.
+$envPath = Join-Path $PSScriptRoot ".env"
+function Read-EnvLines {
+  for ($attempt = 1; $attempt -le 10; $attempt++) {
+    try {
+      $stream = [System.IO.File]::Open($envPath, [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+      try {
+        $reader = New-Object System.IO.StreamReader($stream)
+        try { return @($reader.ReadToEnd() -split "`r?`n") }
+        finally { $reader.Dispose() }
+      } finally { $stream.Dispose() }
+    } catch {
+      if ($attempt -eq 10) { throw }
+      Start-Sleep -Milliseconds 300
+    }
+  }
+}
+function Write-EnvLines([string[]]$Lines) {
+  $text = ($Lines -join "`r`n")
+  if (-not $text.EndsWith("`r`n")) { $text += "`r`n" }
+  $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+  for ($attempt = 1; $attempt -le 10; $attempt++) {
+    try {
+      $stream = [System.IO.File]::Open($envPath, [System.IO.FileMode]::Create,
+        [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+      try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush() }
+      finally { $stream.Dispose() }
+      return $true
+    } catch {
+      if ($attempt -lt 10) { Start-Sleep -Milliseconds 300 }
+    }
+  }
+  return $false
+}
+function Get-EnvValueFrom([string[]]$Lines, [string]$Key) {
+  $line = $Lines | Where-Object { $_ -match "^$Key=" } | Select-Object -Last 1
   if (-not $line) { return "" }
   return ($line -replace "^$Key=", "").Trim().Trim('"').Trim("'")
 }
-function Ensure-EnvKey([string]$Key, [string]$Value) {
-  if (Get-EnvValue $Key) { return }
-  $lines = @(Get-Content .env)
-  if ($lines | Where-Object { $_ -match "^$Key=" }) {
-    # Present but empty: fill it in place instead of adding a duplicate.
-    $done = $false
-    $lines = $lines | ForEach-Object {
-      if (-not $done -and $_ -match "^$Key=") { $done = $true; "$Key=$Value" } else { $_ }
+
+$envLines = @()
+try { $envLines = @(Read-EnvLines) } catch {
+  Write-Host ".env could not be read (locked by another process?). Continuing with defaults for this session." -ForegroundColor Yellow
+  Write-Host "  Close the other LaunchForge terminal/editor holding .env, then rerun .\start.ps1 to persist settings." -ForegroundColor Yellow
+}
+$doctorUrl = (Get-EnvValueFrom $envLines "DOCTOR_URL").TrimEnd("/")
+$doctorToken = Get-EnvValueFrom $envLines "DOCTOR_SHARED_TOKEN"
+$envAdditions = @{}
+if (-not $doctorUrl) {
+  $doctorUrl = "http://127.0.0.1:8010"
+  $envAdditions["DOCTOR_URL"] = $doctorUrl
+}
+if (-not $doctorToken) {
+  $doctorToken = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+  $envAdditions["DOCTOR_SHARED_TOKEN"] = $doctorToken
+}
+if ($envAdditions.Count -gt 0 -and $envLines.Count -gt 0) {
+  $repaired = @($envLines)
+  foreach ($key in $envAdditions.Keys) {
+    if ($repaired | Where-Object { $_ -match "^$key=" }) {
+      # Present but empty: fill the first such line in place.
+      $done = $false
+      $repaired = @($repaired | ForEach-Object {
+        if (-not $done -and $_ -match "^$key=") { $done = $true; "$key=$($envAdditions[$key])" } else { $_ }
+      })
+    } else {
+      $repaired += "$key=$($envAdditions[$key])"
     }
-    $lines | Set-Content -Encoding utf8 .env
-  } else {
-    Add-Content -Encoding utf8 .env "$Key=$Value"
   }
-  Write-Host "Added $Key to .env (was missing)." -ForegroundColor Yellow
+  if (Write-EnvLines $repaired) {
+    foreach ($key in $envAdditions.Keys) {
+      Write-Host "Added $key to .env (was missing)." -ForegroundColor Yellow
+    }
+  } else {
+    Write-Host ".env is locked by another process, so the missing Doctor settings could not be saved." -ForegroundColor Yellow
+    Write-Host "  Continuing for this session only. Close the other LaunchForge terminal/editor holding .env," -ForegroundColor Yellow
+    Write-Host "  then rerun .\start.ps1 so the settings are written permanently." -ForegroundColor Yellow
+  }
 }
-Ensure-EnvKey "DOCTOR_URL" "http://127.0.0.1:8010"
-if (-not (Get-EnvValue "DOCTOR_SHARED_TOKEN")) {
-  $generated = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
-  Ensure-EnvKey "DOCTOR_SHARED_TOKEN" $generated
-}
-$doctorUrl = (Get-EnvValue "DOCTOR_URL").TrimEnd("/")
-$doctorToken = Get-EnvValue "DOCTOR_SHARED_TOKEN"
+# Session environment wins over .env in the API settings, so API and Doctor
+# always agree on URL + token even when the .env repair could not be saved.
+$env:DOCTOR_URL = $doctorUrl
+$env:DOCTOR_SHARED_TOKEN = $doctorToken
 try {
   $doctorUri = [Uri]$doctorUrl
   $doctorHost = $doctorUri.Host
@@ -141,8 +228,8 @@ function Start-Doctor {
   }
 
   Write-Host "Starting AI Doctor at $doctorUrl (logs: data\doctor.log, data\doctor.err.log)..." -ForegroundColor Cyan
-  # Start-Process inherits this environment; restore it right after spawning
-  # so the token is not left set for the API process.
+  # Start-Process inherits this environment. DOCTOR_URL/DOCTOR_SHARED_TOKEN
+  # stay set on purpose: the API reads the same values from this session.
   $env:DOCTOR_HOST = $doctorHost
   $env:DOCTOR_PORT = "$doctorPort"
   $env:DOCTOR_SHARED_TOKEN = $doctorToken
@@ -153,7 +240,7 @@ function Start-Doctor {
       -RedirectStandardOutput (Join-Path $PSScriptRoot "data\doctor.log") `
       -RedirectStandardError (Join-Path $PSScriptRoot "data\doctor.err.log")
   } finally {
-    Remove-Item Env:DOCTOR_HOST, Env:DOCTOR_PORT, Env:DOCTOR_SHARED_TOKEN -ErrorAction SilentlyContinue
+    Remove-Item Env:DOCTOR_HOST, Env:DOCTOR_PORT -ErrorAction SilentlyContinue
   }
 
   $deadline = (Get-Date).AddSeconds(15) # bounded health wait

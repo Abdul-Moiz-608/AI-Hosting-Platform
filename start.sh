@@ -7,9 +7,26 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 command -v python3 >/dev/null || { echo "Python 3.11+ is required."; exit 1; }
+# If the API port is already taken, an old LaunchForge is almost certainly
+# still running in another terminal. Say so plainly; kill nothing.
+if python3 -c "
+import socket, sys
+s = socket.socket()
+s.settimeout(0.4)
+sys.exit(0 if s.connect_ex(('127.0.0.1', 8000)) == 0 else 1)
+" 2>/dev/null; then
+  echo "LaunchForge is already running (port 8000 is in use)."
+  echo "Stop the old instance first: go to its terminal and press Ctrl+C, then rerun ./start.sh."
+  echo "Or just open http://127.0.0.1:8000 if that instance is the one you want."
+  exit 1
+fi
 [ -d .venv ] || python3 -m venv .venv
-./.venv/bin/python -m pip install --upgrade pip >/dev/null
-./.venv/bin/python -m pip install -r requirements.txt
+echo "Installing Python dependencies..."
+./.venv/bin/python -m pip install -q --upgrade pip
+./.venv/bin/python -m pip install -q -r requirements.txt || {
+  echo "Installing Python dependencies failed (see output above). Check your network, then rerun ./start.sh."
+  exit 1
+}
 if [ ! -f .env ]; then
   VAULT=$(./.venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
   ADMIN=$(./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))")
@@ -37,30 +54,39 @@ mkdir -p data
 # --- AI Deployment Doctor ---------------------------------------------------
 # Older .env files may predate the Doctor: add the missing keys (with a
 # generated shared token) so the API and the Doctor agree on URL + token.
-ensure_env_key() { # $1=key $2=value; no-op when the key already has a value
-  grep -qE "^$1=.+" .env && return 0
-  if grep -qE "^$1=" .env; then # present but empty: fill it in place
-    awk -v k="$1" -v v="$2" 'BEGIN { done = 0 }
-      $0 ~ "^" k "=" && !done { print k "=" v; done = 1; next }
-      { print }' .env > .env.tmp && mv .env.tmp .env
-  else
-    [ -n "$(tail -c 1 .env)" ] && echo >> .env # keep the new key on its own line
-    printf '%s=%s\n' "$1" "$2" >> .env
-  fi
-  echo "Added $1 to .env (was missing)."
-}
-ensure_env_key DOCTOR_URL "http://127.0.0.1:8010"
-if ! grep -qE '^DOCTOR_SHARED_TOKEN=.+' .env; then
-  ensure_env_key DOCTOR_SHARED_TOKEN "$(./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))")"
-fi
-
 env_value() { # last KEY=value in .env, quotes/CR stripped; never printed
-  grep -E "^$1=" .env | tail -n 1 | cut -d= -f2- | tr -d '\r' \
-    | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+  grep -E "^$1=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' \
+    | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true
 }
+# Compute every missing key first, then append them all in ONE write. If
+# .env cannot be written (locked/read-only), warn and continue for this
+# session: DOCTOR_URL has the same default in app/config.py, and both values
+# are exported below so the API and Doctor agree either way.
 DOCTOR_URL=$(env_value DOCTOR_URL)
-DOCTOR_URL=${DOCTOR_URL%/}
 DOCTOR_TOKEN=$(env_value DOCTOR_SHARED_TOKEN)
+ENV_ADDITIONS=""
+[ -n "$DOCTOR_URL" ] || { DOCTOR_URL="http://127.0.0.1:8010"; ENV_ADDITIONS="${ENV_ADDITIONS}DOCTOR_URL=$DOCTOR_URL
+"; }
+[ -n "$DOCTOR_TOKEN" ] || {
+  DOCTOR_TOKEN=$(./.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))")
+  ENV_ADDITIONS="${ENV_ADDITIONS}DOCTOR_SHARED_TOKEN=$DOCTOR_TOKEN
+"
+}
+if [ -n "$ENV_ADDITIONS" ]; then
+  # Keep the first added key on its own line if .env lacks a trailing newline.
+  [ -n "$(tail -c 1 .env 2>/dev/null)" ] && ENV_ADDITIONS="
+$ENV_ADDITIONS"
+  if printf '%s' "$ENV_ADDITIONS" >> .env 2>/dev/null; then
+    echo "Added missing Doctor settings to .env."
+  else
+    echo ".env could not be written (locked or read-only?), so the missing Doctor settings were not saved."
+    echo "  Continuing for this session only. Close the other LaunchForge terminal/editor holding .env,"
+    echo "  then rerun ./start.sh so the settings are written permanently."
+  fi
+fi
+DOCTOR_URL=${DOCTOR_URL%/}
+# Session environment wins over .env in the API settings.
+export DOCTOR_URL DOCTOR_SHARED_TOKEN="$DOCTOR_TOKEN"
 read -r DOCTOR_HOST DOCTOR_PORT <<EOF
 $(./.venv/bin/python -c "
 import sys

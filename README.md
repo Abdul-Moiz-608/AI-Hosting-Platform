@@ -74,6 +74,18 @@ connecting never hangs indefinitely. `POST /api/tunnel` returns the live
 `public_url` and which `provider` supplied it; if every provider fails it
 returns a 502 listing each attempt and why.
 
+### Troubleshooting: ".env is locked" / "already running" at startup
+
+- **"LaunchForge is already running (port 8000 is in use)"** — an old
+  instance is still running in another terminal. Stop it there with
+  Ctrl+C, then rerun `.\start.ps1` (or `./start.sh`). The start script
+  never kills processes for you.
+- **".env is locked by another process"** — something (an old instance,
+  an editor with `.env` open, antivirus) is holding the file while the
+  start script adds missing Doctor settings. Startup continues for that
+  session with the same defaults; close whatever holds `.env` and rerun
+  the start script once so the settings are saved permanently.
+
 ### Troubleshooting: stuck on "Connecting…" / tunnel 502
 
 - Make sure the Windows **OpenSSH Client** is installed (Settings → Apps →

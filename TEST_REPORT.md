@@ -379,3 +379,21 @@ Instruction: the AI must fix every error in the way of deployment.
   (his PC holds the bootstrap key). Success on retry = Doctor card no
   longer UNAVAILABLE, caddy auto-installs (or static fallback serves), unit
   installs, service starts, health passes, app live on host port.
+
+## start.ps1 .env lock crash fix (2026-12-26)
+- User crash: Add-Content could not access .env (locked by another
+  process) while repairing missing DOCTOR_URL, raw PowerShell stack trace.
+- Fix: start.ps1 reads .env once, computes all missing Doctor keys, and
+  writes once via FileStream with FileShare.ReadWrite + 10 retries; if
+  still locked it warns in plain language and continues for the session
+  (DOCTOR_URL default matches app/config.py; URL+token passed via session
+  environment so API and Doctor agree). Port 8000 in use is detected up
+  front with a clear "already running, Ctrl+C the old terminal" message;
+  nothing is killed. pip install is now quiet (-q) with a status line.
+- start.sh: same single-append .env repair with warn-and-continue,
+  port-8000 already-running check, quiet pip.
+- Verified: bash -n start.sh; port-in-use simulation prints the friendly
+  message and exits 1 before pip; .env repair snippet adds missing
+  DOCTOR_URL/DOCTOR_SHARED_TOKEN in one append and exports them.
+  Full suite: **250 passed**. No PowerShell in this VM, so start.ps1
+  execution remains unverified here (meticulous PS 5.1-compatible review).
