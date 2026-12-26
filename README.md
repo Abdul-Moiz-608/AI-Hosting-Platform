@@ -45,7 +45,18 @@ docker compose ps
 
 ## Connect a VPS (bootstrap command)
 
-1. Open the dashboard and add your server's IP/hostname and SSH port.
+There is **no provider to select**. Paste the IP address or hostname of a
+server from any platform and LaunchForge automatically detects which provider
+it belongs to (AWS, Google Cloud, Microsoft Azure, Oracle Cloud, Alibaba
+Cloud, Hetzner, DigitalOcean, Vultr, Linode/Akamai, OVHcloud, Contabo,
+Hostinger, or a generic VPS) from the IP's ASN/ISP registration, showing the
+detected provider, location, and ASN as you type. Detection is best-effort:
+private, unknown, or unreachable IPs simply fall back to "Generic VPS" and
+connect through the same bootstrap command — detection never blocks adding a
+server.
+
+1. Open the dashboard and add your server's IP/hostname and SSH port. The
+   provider is detected and displayed automatically.
 2. LaunchForge generates a dedicated SSH deploy key and a short-lived,
    single-use bootstrap token — it never asks for your server password.
 3. Copy the generated command and run it once on the VPS as root/sudo.
@@ -73,6 +84,7 @@ are never overwritten.
 | Part | Technology | Purpose |
 | --- | --- | --- |
 | Dashboard + API | Python, FastAPI, static HTML/CSS/JS | Servers, repositories, plans, deployments, events |
+| Provider detection | ASN/ISP lookup (`app/provider_detection.py`) | Auto-detects the hosting provider from any server IP; generic-VPS fallback |
 | Deployment engine | Python, Paramiko SSH, systemd, Caddy | Native execution on the VPS, health checks, rollback |
 | Queue | Redis (in-memory fallback locally) | Deployment jobs |
 | Database | SQLite locally, PostgreSQL via `DATABASE_URL` | Servers, jobs, plans, runs, events |

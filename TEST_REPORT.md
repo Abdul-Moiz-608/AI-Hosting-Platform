@@ -1,0 +1,114 @@
+# LaunchForge Test Report
+
+Date: 2026-12-26. Environment: Linux VM, Python 3.12, Node 24. No Docker, no
+real VPS available in this environment (see "Not verified" below).
+
+## Summary
+
+| Area | Command / method | Result |
+| --- | --- | --- |
+| Python backend (38 modules in `app/`, `docker/worker.py`) | `python -m compileall app tests docker` | ✅ all compile |
+| Python test suite (19 test files) | `python -m pytest -q` | ✅ **186 passed**, 0 failed |
+| AI Deployment Doctor (19 TypeScript files) | `npm test` (tsc build + node test runner) | ✅ **67 passed**, 0 failed |
+| Frontend JS (`app/static/app.js`, `app/static/fx.js`) | `node --check` | ✅ syntax valid |
+| Frontend HTML/JS wiring | ID cross-check script (113 HTML IDs vs 108 JS `#id` selectors) | ✅ no missing IDs |
+| Start script (Linux/macOS) | `bash -n start.sh` | ✅ syntax valid |
+| Start script (Windows) | Manual review of `start.ps1` | ✅ reviewed; cannot execute PowerShell here |
+| Live API smoke | uvicorn + curl (below) | ✅ |
+| Live provider detection | Real lookup of `8.222.236.12` | ✅ Alibaba Cloud, Singapore, AS45102 |
+| Docker Compose / Dockerfiles | Static review only | ⚠️ Docker not installed here |
+| Real VPS one-click deployment | — | ⚠️ needs a test server IP (not yet available) |
+
+## Python modules covered
+
+All 38 modules in `app/` compile and are exercised by the suite where they
+contain logic: `main`, `config`, `database`, `models`, `security`, `services`,
+`github`, `capability_scanner`, `deployment_artifacts`, `deployment_models`,
+`deployment_planner`, `deployment_queue`, `deployment_resources`,
+`deployment_strategy`, `deployment_validation`, `doctor_control`,
+`doctor_evidence`, `doctor_tools`, `ai_doctor_bridge`, `env_schema`,
+`env_store`, `environment_stage`, `execution_models`, `execution_pipeline`,
+`execution_transport`, `install_progress`, `project_transfer`,
+`project_validation`, `provider_adapter`, `provider_detection` (new),
+`repository_analysis`, `runtime_matrix`, `runtime_provisioning`,
+`runtime_requirements`, `step_runner`, `transparency`, `tunnels`, plus
+`docker/worker.py`.
+
+Test files: `test_admin_auth`, `test_analysis_token_budget`,
+`test_deploy_upgrade`, `test_doctor_failure_evidence`, `test_doctor_output`,
+`test_doctor_tools`, `test_env_chain`, `test_env_e2e`, `test_env_label`,
+`test_execution_phase`, `test_execution_safety`, `test_github_metadata`,
+`test_mixed_runtime`, `test_multiapp_and_runtime_matrix`,
+`test_provider_adapter`, `test_provider_detection` (new, 40 tests),
+`test_repository_analysis_frameworks`, `test_service_identity`,
+`test_static_deployment`.
+
+Provider detection tests mock all network access and cover: ASN mapping for
+AWS, Google Cloud, Azure, Oracle Cloud, Alibaba Cloud, Hetzner, DigitalOcean,
+Vultr, Linode/Akamai, OVHcloud, Contabo, Hostinger; org/ISP text mapping;
+hostname resolution; private IP → generic VPS; invalid host → generic;
+ipwho.is and PTR/RDAP fallbacks; total API failure → generic; result caching;
+detect endpoint auth (401 without admin token) and response shape; server
+creation without a provider auto-detecting and storing the provider.
+
+## AI Deployment Doctor
+
+19 TypeScript source files (`audit/`, `budget/`, `context/`, `diagnosis/`,
+`doctor/`, `integration/`, `knowledge-base/`, `ownership/`, `policy/`,
+`remediation/`, `index.ts`, `types.ts`) build cleanly with `tsc`; 67 tests in
+3 test files pass. Live smoke: `GET /health` → `{"status":"ok"}`; job
+submission without the shared token → 401.
+
+## Frontend
+
+- Provider `<select>` removed; typing/pasting a host IP debounces 600 ms and
+  calls `POST /api/servers/detect-provider`, showing an animated scanning
+  state, then the detected provider/location/ASN, or "Generic VPS — connects
+  via bootstrap command" for unknown/private IPs. Detection never blocks
+  adding a server; the create request sends no provider field.
+- Full cinematic redesign (original code, no external assets/CDN, works
+  offline): layered canvas particle/orbital scene, pointer-reactive gradient,
+  3D tilt glass cards, animated pipeline visualization, scroll reveals,
+  `prefers-reduced-motion` support, responsive layout.
+- Native deployment remains first and "Recommended"; Docker remains disabled
+  with "Coming Soon" (including the strategy-edit path).
+- All pre-existing element IDs/hooks preserved except the removed
+  `srv-provider`/`provider-info`; ID cross-check passes with zero missing.
+- No headless browser in this environment, so no screenshot was captured;
+  visual confirmation in a real browser is still recommended.
+
+## Live API smoke (temporary DB, generated secrets)
+
+- `GET /` dashboard → 200; `GET /static/fx.js` → 200.
+- `GET /api/health` → `{"status":"ok"}`.
+- `GET /api/servers` without admin token → 401.
+- `POST /api/servers/detect-provider {"host":"8.222.236.12"}` →
+  `alibaba_cloud`, "Alibaba Cloud", Singapore, AS45102, high confidence
+  (live ip-api.com lookup).
+- `POST /api/servers/detect-provider {"host":"192.168.1.50"}` → generic
+  `byo_vps`, no network lookup for private IPs.
+- Detect endpoint without admin token → 401.
+- `POST /api/servers {"host":"8.222.236.12","ssh_port":22}` (no provider
+  field) → server created as "Alibaba Cloud server",
+  `resolved_provider=alibaba_cloud`, `provider_status=DETECTED`,
+  `AWAITING_BOOTSTRAP`, with a generated bootstrap command. (A placeholder
+  `PUBLIC_API_BASE_URL` was used for this smoke test only; no real server was
+  contacted.)
+
+## Not verified (honest limits)
+
+- **Real one-click deployment to a VPS** — no test server IP is available
+  yet. Bootstrap execution, systemd/Caddy setup, health check, live URL, and
+  rollback on a real machine remain unverified until a server is provided.
+- **Docker Compose stack and Dockerfiles** — Docker is not installed in this
+  environment; files were reviewed statically only. Docker deployment
+  backend code was not changed, per requirements; the UI shows it as
+  Coming Soon.
+- **Windows `start.ps1` execution** — reviewed, not run (no PowerShell here).
+- **Browser rendering** — no headless browser available for a screenshot.
+
+## Secrets hygiene
+
+No `.env` in the repository tree; `.gitignore` covers `.env`, `node_modules/`,
+`__pycache__/`, and `data/`. Smoke tests used generated throwaway secrets in
+a temporary database outside the repo.

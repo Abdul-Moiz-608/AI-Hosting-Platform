@@ -26,7 +26,8 @@ try:
     from .deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from .security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
     from .tunnels import PinggyTunnel, TunnelError, TunnelManager
-    from .provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider, resolve_provider
+    from .provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
+    from .provider_detection import detect_provider
     from .execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
     from .execution_transport import HostKeyMismatch, TransportError
     from .environment_stage import validate_environment
@@ -43,7 +44,8 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
     from tunnels import PinggyTunnel, TunnelError, TunnelManager
-    from provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider, resolve_provider
+    from provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
+    from provider_detection import detect_provider
     from execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
     from execution_transport import HostKeyMismatch, TransportError
     from environment_stage import validate_environment
@@ -139,8 +141,14 @@ async def require_admin_token(request, call_next):
 
 class ServerCreate(BaseModel):
     host: str = Field(min_length=1, max_length=255)
-    provider: str = Field(min_length=1, max_length=32)
+    # Optional: the provider is auto-detected from the host IP/hostname.
+    # A supplied value is recorded as declared, but detection wins.
+    provider: str | None = Field(default=None, max_length=32)
     ssh_port: int = Field(default=22, ge=1, le=65535)
+
+
+class DetectProviderRequest(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
 
 
 class FactReport(BaseModel):
@@ -201,7 +209,7 @@ def normalized_strategy(strategy: str | None) -> str | None:
 
 
 def serialize(server: Server) -> dict:
-    return {"id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "created_at": server.created_at.isoformat()}
+    return {"id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "provider_label": PROVIDER_LABELS.get(server.resolved_provider or server.declared_provider or "", "Other / BYO VPS"), "created_at": server.created_at.isoformat()}
 
 
 def last_contact_at(server: Server) -> datetime | None:
@@ -1062,27 +1070,41 @@ def bootstrap_payload(server: Server, token: str, base_url: str) -> dict:
     }
 
 
+@app.post("/api/servers/detect-provider")
+def detect_server_provider(payload: DetectProviderRequest):
+    """Auto-detect the cloud/VPS provider from a host IP or hostname.
+
+    Registered before the /api/servers/{server_id} routes so "detect-provider"
+    is never treated as a server id.  Covered by the same admin-token
+    middleware as every other /api route.  Never fails on lookup problems:
+    unrecognised hosts return the generic BYO VPS result.
+    """
+    return detect_provider(payload.host.strip()).to_dict()
+
+
 @app.post("/api/servers", status_code=201)
 def register_server(payload: ServerCreate, db: Session = Depends(get_db)):
     base_url = public_api_base_url()
     host = payload.host.strip()
-    try:
-        declared_provider = normalize_provider(payload.provider)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    supplied_provider = None
+    if payload.provider and payload.provider.strip():
+        try:
+            supplied_provider = normalize_provider(payload.provider)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     if not host_reachable(host, payload.ssh_port):
         logger.info("Rejected registration for an unreachable host")
         raise HTTPException(422, UNREACHABLE_MESSAGE)
-    resolution = resolve_provider(host, declared_provider)
-    if resolution.status == "CONFLICT":
-        raise HTTPException(409, {"code": "PROVIDER_CONFLICT", "selected": PROVIDER_LABELS[declared_provider], "detected": PROVIDER_LABELS.get(resolution.resolved_provider or "", "another provider"), "message": "Provider mismatch detected. Please verify your provider."})
+    # The provider is auto-detected from the host; a supplied value is only
+    # recorded as declared and never blocks registration on a mismatch.
+    detection = detect_provider(host)
+    declared_provider = supplied_provider or detection.provider
     public_key, private_key = generate_ssh_keypair()
     token, digest = new_bootstrap_token()
-    provider = resolution.resolved_provider or declared_provider
-    server = Server(id=str(uuid4()), label=f"{PROVIDER_LABELS[declared_provider]} server", host=host, declared_provider=declared_provider, resolved_provider=provider, provider_status=resolution.status, ssh_port=payload.ssh_port, public_key=public_key, encrypted_private_key=LocalVault().encrypt(private_key), token_digest=digest, token_expires_at=datetime.utcnow() + timedelta(minutes=BOOTSTRAP_TOKEN_TTL_MINUTES))
+    server = Server(id=str(uuid4()), label=f"{detection.label} server", host=host, declared_provider=declared_provider, resolved_provider=detection.provider, provider_status=detection.status, ssh_port=payload.ssh_port, public_key=public_key, encrypted_private_key=LocalVault().encrypt(private_key), token_digest=digest, token_expires_at=datetime.utcnow() + timedelta(minutes=BOOTSTRAP_TOKEN_TTL_MINUTES))
     db.add(server)
     db.commit()
-    return bootstrap_payload(server, token, base_url)
+    return {**bootstrap_payload(server, token, base_url), "provider_detection": detection.to_dict()}
 
 
 @app.get("/api/servers/{server_id}/provider-adapter")
@@ -1094,7 +1116,11 @@ def provider_adapter_phase(server_id: str, db: Session = Depends(get_db)):
     provider = server.resolved_provider or server.declared_provider
     if not provider:
         raise HTTPException(409, "This server has no resolved provider.")
-    return {"server_id": server.id, "provider": PROVIDER_LABELS[provider], "provider_status": server.provider_status or "UNKNOWN", "connection_status": connection_status(server), "steps": adapter_for(provider).steps()}
+    try:
+        provider = normalize_provider(provider)
+    except ValueError:
+        provider = "byo_vps"  # Legacy/unknown value: generic adapter handoff.
+    return {"server_id": server.id, "provider": PROVIDER_LABELS.get(provider, provider), "provider_status": server.provider_status or "UNKNOWN", "connection_status": connection_status(server), "steps": adapter_for(provider).steps()}
 
 
 @app.delete("/api/servers/{server_id}", status_code=204)

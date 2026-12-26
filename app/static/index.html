@@ -3,19 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a0d1a">
+  <meta name="theme-color" content="#060807">
   <title>launchforge · AI-powered deployment</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link href="/static/styles.css" rel="stylesheet">
 </head>
 <body>
 
-  <!-- Ambient blobs -->
+  <!-- Cinematic layered backdrop (original, canvas-driven, offline) -->
+  <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+  <div class="fx-grid-horizon" aria-hidden="true"></div>
+  <div id="fx-pointer" class="fx-pointer" aria-hidden="true"></div>
   <div class="ambient ambient-one"></div>
   <div class="ambient ambient-two"></div>
   <div class="ambient ambient-three"></div>
+  <div class="fx-vignette" aria-hidden="true"></div>
 
   <!-- ═══ TOPBAR ═══ -->
   <nav class="topbar" id="topbar">
@@ -67,6 +68,9 @@
     <!-- Hero -->
     <section class="hero-section">
       <canvas id="star-canvas" class="star-canvas" aria-hidden="true"></canvas>
+      <div class="orbit orbit-a" aria-hidden="true"><span></span></div>
+      <div class="orbit orbit-b" aria-hidden="true"><span></span></div>
+      <div class="hero-beam" aria-hidden="true"></div>
       <div class="container-wide hero-content">
         <div class="hero-eyebrow"><span class="eyebrow-dot"></span> AI-Automated Infrastructure</div>
         <h1 class="hero-title">
@@ -77,6 +81,14 @@
         <p class="hero-sub">LaunchForge reads your repository, fingerprints your stack, selects the optimal template, and ships — all without you touching a config file.</p>
         <div class="hero-actions">
           <button class="button button-primary button-hero" data-route="servers"><i data-lucide="rocket"></i><span>Start Deployment</span></button>
+        </div>
+        <div class="pipeline-viz" aria-label="Deployment pipeline: repository, analysis, plan, approval, live deployment">
+          <div class="pipe-track"><span class="pipe-pulse"></span></div>
+          <div class="pipe-node is-done"><span class="pipe-dot"></span><strong>Repo</strong><small>connect</small></div>
+          <div class="pipe-node is-done"><span class="pipe-dot"></span><strong>Analyze</strong><small>AI fingerprint</small></div>
+          <div class="pipe-node is-active"><span class="pipe-dot"></span><strong>Plan</strong><small>compile</small></div>
+          <div class="pipe-node"><span class="pipe-dot"></span><strong>Approve</strong><small>your gate</small></div>
+          <div class="pipe-node"><span class="pipe-dot"></span><strong>Live</strong><small>native deploy</small></div>
         </div>
         <div class="hero-stats">
           <div class="stat-pill"><span class="stat-num">< 60s</span><span class="stat-label">Avg. analysis</span></div>
@@ -94,25 +106,25 @@
       <h2 class="features-title">From push to production,<br>autonomously.</h2>
       <div class="features-grid">
         <div class="feature-card glass-card">
-          <div class="feature-icon-wrap" style="--ico-color:#6c63ff"><i data-lucide="github"></i></div>
+          <div class="feature-icon-wrap" style="--ico-color:#b6f09c"><i data-lucide="github"></i></div>
           <h3>Paste your repo URL</h3>
           <p>Drop any public or private GitHub URL. LaunchForge validates access, reads your tree, and begins analysis immediately.</p>
           <div class="feature-tag">Step 1</div>
         </div>
         <div class="feature-card glass-card">
-          <div class="feature-icon-wrap" style="--ico-color:#00e5c7"><i data-lucide="scan-search"></i></div>
+          <div class="feature-icon-wrap" style="--ico-color:#2dd4bf"><i data-lucide="scan-search"></i></div>
           <h3>AI stack detection</h3>
           <p>Our Groq-powered engine fingerprints your framework, language, runtime, and build toolchain — no Dockerfile required.</p>
           <div class="feature-tag">Step 2</div>
         </div>
         <div class="feature-card glass-card">
-          <div class="feature-icon-wrap" style="--ico-color:#ffb347"><i data-lucide="server-cog"></i></div>
+          <div class="feature-icon-wrap" style="--ico-color:#f5b942"><i data-lucide="server-cog"></i></div>
           <h3>Template matched</h3>
           <p>The closest production template is selected and parameterised to your exact project specs, with zero manual overrides needed.</p>
           <div class="feature-tag">Step 3</div>
         </div>
         <div class="feature-card glass-card">
-          <div class="feature-icon-wrap" style="--ico-color:#e96ef5"><i data-lucide="zap"></i></div>
+          <div class="feature-icon-wrap" style="--ico-color:#a3e635"><i data-lucide="zap"></i></div>
           <h3>Ship it</h3>
           <p>Your VPS spins up, your code lands, and your app is live. You get a public URL in seconds, not hours.</p>
           <div class="feature-tag">Step 4</div>
@@ -185,24 +197,19 @@
           <p>Register your VPS securely. We generate an SSH key pair — you keep your password private.</p>
           <form id="server-form" class="server-connect-form" novalidate>
             <div class="field-group">
-              <label for="srv-provider">Where is your server hosted?</label>
-              <div class="input-with-icon">
-                <i data-lucide="cloud"></i>
-                <select id="srv-provider" name="provider" required>
-                  <option value="aws">AWS</option>
-                  <option value="digitalocean">DigitalOcean</option>
-                  <option value="oracle_cloud">Oracle Cloud</option>
-                  <option value="hostinger">Hostinger</option>
-                  <option value="byo_vps" disabled>Other BYO/VPS (Coming Soon)</option>
-                </select>
-              </div>
-              <p id="provider-info" class="provider-info" aria-live="polite"></p>
-            </div>
-            <div class="field-group">
-              <label for="srv-host">Server IP</label>
+              <label for="srv-host">Server IP or hostname</label>
               <div class="input-with-icon">
                 <i data-lucide="globe"></i>
-                <input id="srv-host" name="host" placeholder="203.0.113.10" required>
+                <input id="srv-host" name="host" placeholder="203.0.113.10" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+              </div>
+              <p class="input-hint"><i data-lucide="scan-search"></i> No provider to pick — we fingerprint the host automatically.</p>
+            </div>
+            <div id="provider-detection" class="provider-detection is-idle" aria-live="polite">
+              <div class="detect-radar" aria-hidden="true"><span class="detect-sweep"></span><span class="detect-core"></span></div>
+              <div class="detect-copy">
+                <span id="provider-detection-status" class="detect-status">Provider auto-detection ready</span>
+                <strong id="provider-detection-label" class="detect-label">Enter a host to identify its cloud</strong>
+                <span id="provider-detection-detail" class="detect-detail">AWS, DigitalOcean, Oracle, Hostinger and generic VPS hosts are recognised from the address alone.</span>
               </div>
             </div>
             <div class="field-group">
@@ -639,7 +646,7 @@
   <!-- Toast region -->
   <div id="toast-region" class="toast-region" aria-live="polite"></div>
 
-  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.js"></script>
+  <script src="/static/fx.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

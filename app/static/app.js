@@ -211,8 +211,8 @@ navigate(location.hash.replace('#', '') || 'home');
       ctx.beginPath();
       ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
       ctx.fillStyle = isDark
-        ? `rgba(180,190,255,${s.alpha})`
-        : `rgba(80,90,180,${s.alpha * 0.5})`;
+        ? `rgba(182,240,156,${s.alpha})`
+        : `rgba(13,84,74,${s.alpha * 0.55})`;
       ctx.fill();
     });
     raf = requestAnimationFrame(draw);
@@ -221,7 +221,8 @@ navigate(location.hash.replace('#', '') || 'home');
   const ro = new ResizeObserver(resize);
   ro.observe(canvas);
   resize();
-  draw();
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { draw(); cancelAnimationFrame(raf); }
+  else draw();
 
   // Pause when tab hidden
   document.addEventListener('visibilitychange', () => {
@@ -396,17 +397,97 @@ async function ensurePublicUrl() {
 /* ── Server form (original logic — preserved exactly) ─────── */
 const form      = document.querySelector('#server-form');
 const onboarding = document.querySelector('#onboarding');
-const providerInfo = document.querySelector('#provider-info');
-const PROVIDER_INFO = {
-  aws: 'Amazon Web Services EC2 and Lightsail servers.',
-  digitalocean: 'DigitalOcean Droplets and managed VPS servers.',
-  oracle_cloud: 'Oracle Cloud Infrastructure compute instances.',
-  hostinger: 'Hostinger VPS servers.',
-  byo_vps: 'Generic VPS connection; provider-specific automation is coming soon.',
+/* ── Provider auto-detection ───────────────────────────────────
+   The host address is fingerprinted as the user types; the result is
+   advisory only — submit never waits on it and sends no provider field
+   (the backend auto-detects). The wrapped fetch above adds the admin
+   Authorization header exactly as for every other /api/ call. */
+const PROVIDER_LABELS = {
+  aws: 'AWS', amazon: 'AWS', digitalocean: 'DigitalOcean',
+  oracle_cloud: 'Oracle Cloud', oracle: 'Oracle Cloud',
+  hostinger: 'Hostinger', byo_vps: 'Generic VPS', generic: 'Generic VPS',
 };
-function updateProviderInfo() { providerInfo.textContent = PROVIDER_INFO[form.provider.value] || ''; }
-form.provider.addEventListener('change', updateProviderInfo);
-updateProviderInfo();
+function providerLabelFrom(data) {
+  if (!data || typeof data !== 'object') return '';
+  const label = data.provider_label || data.label || data.detected_provider_label ||
+    data.resolved_provider_label || data.provider_name;
+  if (label) return String(label);
+  const key = String(data.resolved_provider || data.detected_provider || data.provider || '').toLowerCase();
+  return PROVIDER_LABELS[key] || (key && key !== 'unknown' ? key : '');
+}
+const hostInput = document.querySelector('#srv-host');
+const detectionCard = document.querySelector('#provider-detection');
+let detectionTimer = null;
+let detectionSeq = 0;
+let detectionAbort = null;
+
+function renderDetection(state, status, label, detail) {
+  if (!detectionCard) return;
+  detectionCard.className = `provider-detection is-${state}`;
+  document.querySelector('#provider-detection-status').textContent = status;
+  document.querySelector('#provider-detection-label').textContent = label;
+  document.querySelector('#provider-detection-detail').textContent = detail;
+}
+function renderGenericDetection(detail) {
+  renderDetection('generic', 'Auto-detected',
+    'Generic VPS — connects via bootstrap command',
+    detail || 'No known cloud fingerprint for this host. That is fine: the one-time bootstrap command connects any VPS.');
+}
+function resetDetection() {
+  detectionSeq += 1;
+  clearTimeout(detectionTimer);
+  if (detectionAbort) detectionAbort.abort();
+  renderDetection('idle', 'Provider auto-detection ready',
+    'Enter a host to identify its cloud',
+    'AWS, DigitalOcean, Oracle, Hostinger and generic VPS hosts are recognised from the address alone.');
+}
+async function detectProvider(host, seq) {
+  renderDetection('scanning', 'Scanning host fingerprint…',
+    'Identifying provider', `Resolving ${host} and matching its network against known clouds.`);
+  if (detectionAbort) detectionAbort.abort();
+  detectionAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  try {
+    const response = await fetch('/api/servers/detect-provider', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host }),
+      signal: detectionAbort ? detectionAbort.signal : undefined,
+    });
+    if (seq !== detectionSeq) return;
+    if (!response.ok) { renderGenericDetection(); return; }
+    const data = await response.json().catch(() => ({}));
+    if (seq !== detectionSeq) return;
+    const key = String(data.resolved_provider || data.detected_provider || data.provider || '').toLowerCase();
+    const isPrivate = data.is_private || data.private || data.scope === 'private';
+    if (isPrivate || !key || ['unknown', 'generic', 'byo_vps'].includes(key)) {
+      const place = [data.city, data.country].filter(Boolean).join(', ');
+      renderGenericDetection(place ? `${place} · connects via the one-time bootstrap command.` : '');
+      return;
+    }
+    const place = [data.city, data.country].filter(Boolean).join(', ');
+    const network = [data.asn ? `ASN ${data.asn}` : '', data.isp || data.org || data.organization || '']
+      .filter(Boolean).join(' · ');
+    renderDetection('detected', 'Provider auto-detected',
+      providerLabelFrom(data) || 'Cloud provider',
+      [place, network, 'Connects via bootstrap command — no provider selection needed.']
+        .filter(Boolean).join(' · '));
+  } catch (error) {
+    if (seq !== detectionSeq || error.name === 'AbortError') return;
+    renderGenericDetection(); /* detection failure must never block submit */
+  }
+}
+if (hostInput) {
+  const scheduleDetection = () => {
+    const host = hostInput.value.trim();
+    clearTimeout(detectionTimer);
+    if (!host) { resetDetection(); return; }
+    if (host.length < 3) return;
+    const seq = ++detectionSeq;
+    detectionTimer = setTimeout(() => detectProvider(host, seq), 600);
+  };
+  hostInput.addEventListener('input', scheduleDetection);
+  hostInput.addEventListener('paste', () => setTimeout(scheduleDetection, 0));
+}
 
 /* Shared by registration and reconnect so both render the same panel. */
 function showOnboarding(server) {
@@ -425,14 +506,14 @@ function showOnboarding(server) {
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (form.provider.value === 'byo_vps') return;
   const button = form.querySelector('button');
   button.dataset.defaultText = 'Connect server';
-  setButtonLoading(button, 'Connecting… Verifying provider…', true);
+  setButtonLoading(button, 'Connecting…', true);
 
   try {
     await ensurePublicUrl();
     const data = Object.fromEntries(new FormData(form));
+    delete data.provider; /* backend auto-detects the provider from the host */
     data.ssh_port = Number(data.ssh_port);
 
     const response = await fetch('/api/servers', {
@@ -443,16 +524,18 @@ form.addEventListener('submit', async event => {
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       const detail = error.detail;
-      if (detail && typeof detail === 'object' && detail.code === 'PROVIDER_CONFLICT') {
-        throw new Error(`Selected: ${detail.selected}. Detected: ${detail.detected}. ${detail.message}`);
-      }
-      throw new Error(typeof detail === 'string' ? detail : 'Could not register server');
+      throw new Error(typeof detail === 'string' ? detail
+        : (detail && detail.message) || 'Could not register server');
     }
     const server = await response.json();
 
     showOnboarding(server);
     form.reset();
-    showToast(server.provider_status === 'VERIFIED' ? `✓ ${server.resolved_provider === 'aws' ? 'AWS' : 'Provider'} verified` : 'Server connected', 'shield-check');
+    resetDetection();
+    const detectedLabel = providerLabelFrom(server);
+    showToast(server.provider_status === 'VERIFIED' && detectedLabel
+      ? `✓ ${detectedLabel} verified`
+      : detectedLabel ? `Server connected · ${detectedLabel}` : 'Server connected', 'shield-check');
     await loadServers();
   } catch (error) {
     showToast(error.message, 'circle-alert');
@@ -1287,7 +1370,7 @@ document.querySelector('#plan-change-strategy')?.addEventListener('click', () =>
   document.querySelector('#deployment-selection').classList.remove('d-none');
   document.querySelectorAll('.deployment-option[data-strategy]').forEach(option => {
     option.classList.remove('is-selected');
-    option.disabled = false;
+    if (option.dataset.strategy !== 'docker') option.disabled = false;
   });
   document.querySelector('#deployment-selection').scrollIntoView({ behavior: 'smooth', block: 'start' });
   showToast('Select a strategy to rebuild the plan', 'undo-2');
