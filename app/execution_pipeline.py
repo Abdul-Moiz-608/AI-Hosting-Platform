@@ -345,7 +345,7 @@ def execute_run(run_id: str) -> None:
         _save(db, run, phase=RunPhase.ENVIRONMENT.value)
         emit(run_id, "environment.start", (
             "Validating the environment schema discovered in the repository against the values you "
-            "approved in Sevus. Only variable names, sources and secret references are recorded."
+            "approved in LaunchForge. Only variable names, sources and secret references are recorded."
         ), phase=RunPhase.ENVIRONMENT.value)
         environment = validate_environment(db, plan, job.repository_url)
         _save_report(db, run, "environment", environment)
@@ -583,7 +583,7 @@ def _needs_environment(db, run: DeploymentRun, environment) -> None:
     """Halt before startup because required environment values are missing.
 
     A distinct terminal state, because the fix is different from every other stop:
-    the user enters values in Sevus and resumes. Nothing was built and nothing was
+    the user enters values in LaunchForge and resumes. Nothing was built and nothing was
     started, so there is nothing to roll back.
     """
     _save(db, run, phase=RunPhase.ENVIRONMENT.value, status=RunStatus.NEEDS_ENVIRONMENT.value,
@@ -595,9 +595,9 @@ def _needs_environment(db, run: DeploymentRun, environment) -> None:
              "variables": [v.model_dump(mode="json") for v in environment.variables],
              "reliable": environment.reliable,
              "remedies": [
-                 f"Enter a value for {name} in Sevus." for name in environment.missing[:10]
+                 f"Enter a value for {name} in LaunchForge." for name in environment.missing[:10]
              ] + ([] if environment.reliable else [
-                 "Add a .env.example to the repository so Sevus can discover the full schema.",
+                 "Add a .env.example to the repository so LaunchForge can discover the full schema.",
              ]),
          })
 

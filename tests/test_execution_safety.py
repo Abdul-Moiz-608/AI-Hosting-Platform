@@ -59,13 +59,13 @@ class FakeSession:
 
 
 BASE_RESOURCES = {
-    "host_port": 30500, "app_port": 8000, "deployment_path": "/opt/sevus/demo",
-    "release_directory": "/opt/sevus/demo/releases/abc123",
-    "env_file_path": "/opt/sevus/demo/shared/.env",
-    "current_symlink": "/opt/sevus/demo/current",
+    "host_port": 30500, "app_port": 8000, "deployment_path": "/opt/launchforge/demo",
+    "release_directory": "/opt/launchforge/demo/releases/abc123",
+    "env_file_path": "/opt/launchforge/demo/shared/.env",
+    "current_symlink": "/opt/launchforge/demo/current",
     "image_name": "demo:abc123", "container_name": "demo-app",
     "service_name": "demo-app", "app_slug": "demo",
-    "health_check_path": "/", "networks": ["sevus-edge"], "volumes": [],
+    "health_check_path": "/", "networks": ["launchforge-edge"], "volumes": [],
 }
 TRANSFER_CTX = {"total_files": 10, "artifact_files": 2, "commit_sha": "a" * 40,
                 "compose_file": "docker-compose.yml"}

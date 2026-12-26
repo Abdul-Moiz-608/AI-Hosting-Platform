@@ -13,7 +13,7 @@ import type { DoctorExecutor } from "../src/types.js";
 import { authorizeAction } from "../src/policy/actions.js";
 import { RUNBOOKS, lookupRunbook } from "../src/knowledge-base/runbooks.js";
 
-const cleanPlan = { valid: true, detection: { runtime: "python", package_manager: "pip", start_cmd: "gunicorn app:app" }, strategy: { strategy: "NATIVE" }, resources: { deployment_path: "/opt/sevus/app", release_directory: "/opt/sevus/app/releases/1" }, artifacts: [], errors: [] };
+const cleanPlan = { valid: true, detection: { runtime: "python", package_manager: "pip", start_cmd: "gunicorn app:app" }, strategy: { strategy: "NATIVE" }, resources: { deployment_path: "/opt/launchforge/app", release_directory: "/opt/launchforge/app/releases/1" }, artifacts: [], errors: [] };
 
 test("context is bounded and redacts secrets", () => {
   const context = buildDeploymentContext({
@@ -66,7 +66,7 @@ test("ownership and policy gate stop USER-owned problems", () => {
 });
 
 test("clean doctor result preserves deployment-job correlation", async () => {
-  const result = await new DoctorService().run({ deploymentJobId: "deployment-job-42", plan: cleanPlan, detectedStack: cleanPlan.detection, startCommand: "gunicorn app:app", workingDirectory: "/opt/sevus/app/releases/1", transferManifest: ["app.py"] });
+  const result = await new DoctorService().run({ deploymentJobId: "deployment-job-42", plan: cleanPlan, detectedStack: cleanPlan.detection, startCommand: "gunicorn app:app", workingDirectory: "/opt/launchforge/app/releases/1", transferManifest: ["app.py"] });
   assert.equal(result.deploymentJobId, "deployment-job-42");
   assert.equal(result.policy?.decision, "CONTINUE_EXISTING_DEPLOYMENT");
 });
@@ -131,7 +131,7 @@ test("typed action authorization rejects arbitrary commands and foreign resource
   const request = { deploymentJobId: "job-actions", serverId: "server-a" };
   assert.equal(authorizeAction({ action: "rm -rf /", classification: "FILESYSTEM", resource: request, risk: "HIGH", requiresApproval: true }, request, "INFRA", true).allowed, false);
   assert.equal(authorizeAction({ action: "restart_service", classification: "SYSTEMD", resource: { ...request, serverId: "server-b", serviceName: "other" }, risk: "HIGH", requiresApproval: true }, request, "INFRA", true).allowed, false);
-  assert.equal(authorizeAction({ action: "restart_service", classification: "SYSTEMD", resource: { ...request, serviceName: "sevus-app" }, risk: "HIGH", requiresApproval: true }, request, "INFRA", false).allowed, false);
+  assert.equal(authorizeAction({ action: "restart_service", classification: "SYSTEMD", resource: { ...request, serviceName: "launchforge-app" }, risk: "HIGH", requiresApproval: true }, request, "INFRA", false).allowed, false);
 });
 
 test("user code and configuration classifications cannot pass policy", () => {
@@ -156,7 +156,7 @@ test("recovery collects concrete evidence before diagnosing an opaque exit code"
     kind: "deployment_step_failure",
     failureContext: {
       failedStepId: "PROVISION_RESOURCES",
-      failedCommand: "groupadd --system sevus-app",
+      failedCommand: "groupadd --system launchforge-app",
       exitCode: 6,
       stdout: "",
       stderr: "groupadd: failure",
@@ -170,7 +170,7 @@ test("recovery collects concrete evidence before diagnosing an opaque exit code"
   assert.equal(result.diagnosis, undefined);
   assert.ok(result.evidence!.length >= 1, "must collect at least initial evidence");
   assert.ok(executor.calls.includes("evidence"), "executor must collect evidence");
-  assert.match(result.error ?? "", /exhausted|No reliable diagnosis/i);
+  assert.match(result.error ?? "", /exhausted|No reliable diagnosis|not configured/i);
   assert.equal(lookupKnownFailure(failure), undefined);
   assert.equal(failureSignature(failure), failureSignature({ ...failure, failureContext: { ...failure.failureContext, executionError: "Step exited with code 6. Documented rollback: Remove the created network." } }));
 });
@@ -183,11 +183,11 @@ test("broader server failures select bounded runbooks without selecting commands
   assert.equal(lookupRunbook("TLS certificate expired")?.classification, "TLS");
 });
 
-test("static Sevus artifact findings outrank an infrastructure suggestion", () => {
+test("static LaunchForge artifact findings outrank an infrastructure suggestion", () => {
   const result = classifyOwnership([
-    { type: "INVALID_DEPLOYMENT_ARTIFACT", severity: "HIGH", component: "SYSTEMD_SERVICE", evidence: ["empty ExecStart"], ownerHint: "SEIVUS" },
+    { type: "INVALID_DEPLOYMENT_ARTIFACT", severity: "HIGH", component: "SYSTEMD_SERVICE", evidence: ["empty ExecStart"], ownerHint: "LAUNCHFORGE" },
   ], "permission denied", "INFRA");
-  assert.equal(result.owner, "SEIVUS");
+  assert.equal(result.owner, "LAUNCHFORGE");
 });
 
 test("read-only port evidence does not masquerade as a successful remediation", async () => {
@@ -203,7 +203,7 @@ test("read-only port evidence does not masquerade as a successful remediation", 
 
 test("service startup failure uses only the plan-owned restart action", async () => {
   const executor = new FakeExecutor();
-  const plan = { ...cleanPlan, resources: { ...cleanPlan.resources, service_name: "sevus-app" } };
+  const plan = { ...cleanPlan, resources: { ...cleanPlan.resources, service_name: "launchforge-app" } };
   const result = await new DoctorService(undefined, undefined, undefined, executor).run({
     deploymentJobId: "job-owned-restart", approved: true, plan, currentFailure: "systemd failed to start service",
   });

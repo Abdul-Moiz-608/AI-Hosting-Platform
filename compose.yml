@@ -1,10 +1,10 @@
-# Sevus platform stack. This runs Sevus itself.
+# LaunchForge platform stack. This runs LaunchForge itself.
 #
-# It does NOT change how Sevus deploys customer applications. Customers still
+# It does NOT change how LaunchForge deploys customer applications. Customers still
 # choose Docker or Native in the dashboard; that selection is owned by
 # app/deployment_strategy.py and is untouched by this file.
 
-name: sevus
+name: launchforge
 
 services:
   redis:

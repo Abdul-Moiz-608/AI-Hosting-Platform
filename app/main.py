@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
@@ -80,8 +80,9 @@ UNREACHABLE_MESSAGE = "IP address does not exist or is unreachable."
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # Run tunnel start in a thread pool so Uvicorn can start listening immediately
-    loop = asyncio.get_running_loop()
-    loop.run_in_executor(None, _safe_start_tunnel)
+    if settings.tunnel_auto_start:
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, _safe_start_tunnel)
     try:
         yield
     finally:
@@ -101,6 +102,39 @@ def _safe_start_tunnel():
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in settings.cors_origins.split(",")], allow_methods=["*"], allow_headers=["*"])
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# ── Admin / doctor authentication ──────────────────────────────────────────
+# Dashboard and deployment APIs are protected when ADMIN_TOKEN is set (the
+# setup scripts generate one). Bootstrap, heartbeat and handshake keep their
+# own single-use/agent tokens. Doctor callbacks/control calls authenticate
+# with DOCTOR_SHARED_TOKEN when configured.
+_PUBLIC_API_PATHS = {"/api/health"}
+_AGENT_PATH_SUFFIXES = ("/bootstrap-config", "/heartbeat", "/handshake")
+_DOCTOR_PATH_MARKERS = ("/doctor-status", "/doctor-result", "/doctor/")
+
+def _bearer_token(request) -> str:
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-admin-token", "").strip()
+
+@app.middleware("http")
+async def require_admin_token(request, call_next):
+    path = request.url.path
+    if not path.startswith("/api/") or path in _PUBLIC_API_PATHS:
+        return await call_next(request)
+    if path.startswith("/api/servers/") and path.endswith(_AGENT_PATH_SUFFIXES):
+        return await call_next(request)
+    if any(marker in path for marker in _DOCTOR_PATH_MARKERS):
+        doctor_token = request.headers.get("x-doctor-token", "").strip()
+        if settings.doctor_shared_token and doctor_token == settings.doctor_shared_token:
+            return await call_next(request)
+        if not settings.admin_token and not settings.doctor_shared_token:
+            return await call_next(request)
+    if settings.admin_token and _bearer_token(request) != settings.admin_token:
+        return JSONResponse(status_code=401, content={"detail": "Admin token required. Enter the ADMIN_TOKEN from your .env file."})
+    return await call_next(request)
+
 
 
 class ServerCreate(BaseModel):
@@ -1160,7 +1194,7 @@ def bootstrap_script_content() -> str:
       • All dynamic shell values are quoted to prevent injection.
     """
     return r"""#!/usr/bin/env bash
-# ── Sevus one-command server bootstrap ──────────────────────────────────────
+# ── LaunchForge one-command server bootstrap ──────────────────────────────────────
 set -euo pipefail
 
 # ── 1. Require env vars (fail fast with a clear message) ─────────────────────
@@ -1179,7 +1213,7 @@ json_field() {
 }
 
 # ── 3. Fetch bootstrap config (exchanges token for SSH public key) ────────────
-echo "[sevus] Fetching bootstrap configuration…"
+echo "[launchforge] Fetching bootstrap configuration…"
 config=$(curl --fail --silent --show-error \
   "$API_BASE/api/servers/$SERVER_ID/bootstrap-config" \
   -H "Authorization: Bearer $BOOTSTRAP_TOKEN")
@@ -1188,14 +1222,14 @@ public_key=$(json_field public_key "$config")
 
 # ── 4. Validate the public key before touching anything ──────────────────────
 if [ -z "$public_key" ]; then
-  echo "[sevus] ERROR: bootstrap-config did not return an SSH public key." >&2
+  echo "[launchforge] ERROR: bootstrap-config did not return an SSH public key." >&2
   exit 1
 fi
 case "$public_key" in
   ssh-rsa\ *|ecdsa-sha2-*|ssh-ed25519\ *)
     : ;;  # valid key type
   *)
-    echo "[sevus] ERROR: received value does not look like an SSH public key." >&2
+    echo "[launchforge] ERROR: received value does not look like an SSH public key." >&2
     exit 1
     ;;
 esac
@@ -1210,7 +1244,7 @@ fi
 home_dir=$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)
 home_dir="${home_dir:-/root}"
 
-echo "[sevus] Installing SSH key for user '$target_user' in $home_dir/.ssh/"
+echo "[launchforge] Installing SSH key for user '$target_user' in $home_dir/.ssh/"
 
 # ── 6. Create ~/.ssh with correct permissions (never overwrites existing) ─────
 install -d -m 700 "$home_dir/.ssh"
@@ -1223,10 +1257,10 @@ chmod 600 "$home_dir/.ssh/authorized_keys"
 
 # ── 8. Idempotent key append (exact-line match prevents duplicates) ───────────
 if grep -qxF "$public_key" "$home_dir/.ssh/authorized_keys" 2>/dev/null; then
-  echo "[sevus] SSH key already present — skipping duplicate."
+  echo "[launchforge] SSH key already present — skipping duplicate."
 else
   printf '%s\n' "$public_key" >> "$home_dir/.ssh/authorized_keys"
-  echo "[sevus] SSH key appended successfully."
+  echo "[launchforge] SSH key appended successfully."
 fi
 
 # ── 9. Fix ownership (important when run as root on behalf of another user) ───
@@ -1245,13 +1279,13 @@ sshd=$(systemctl is-active ssh 2>/dev/null \
 
 # ── 11. Optional: install Docker if missing (Debian/Ubuntu only) ──────────────
 if ! command -v docker >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-  echo "[sevus] Docker not found — installing via apt…"
+  echo "[launchforge] Docker not found — installing via apt…"
   apt-get update -y -qq && apt-get install -y -qq docker.io
   docker_version=$(docker --version 2>/dev/null | head -n1 || echo "not-installed")
 fi
 
 # ── 12. Handshake: register facts + receive long-lived agent token ─────────────
-echo "[sevus] Completing handshake with Sevus API…"
+echo "[launchforge] Completing handshake with LaunchForge API…"
 handshake=$(curl --fail --silent --show-error \
   -X POST "$API_BASE/api/servers/$SERVER_ID/handshake" \
   -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
@@ -1262,17 +1296,17 @@ agent_token=$(json_field agent_token "$handshake")
 
 # ── 13. Persist agent token + install heartbeat cron ─────────────────────────
 if [ -n "$agent_token" ]; then
-  install -d -m 700 /etc/sevus
-  printf '%s' "$agent_token" > /etc/sevus/agent.token
-  chmod 600 /etc/sevus/agent.token
+  install -d -m 700 /etc/launchforge
+  printf '%s' "$agent_token" > /etc/launchforge/agent.token
+  chmod 600 /etc/launchforge/agent.token
 
-  printf '*/5 * * * * root curl -fsS -m 20 -X POST "%s/api/servers/%s/heartbeat" -H "Authorization: Bearer $(cat /etc/sevus/agent.token)" >/dev/null 2>&1\n' \
-    "$API_BASE" "$SERVER_ID" > /etc/cron.d/sevus-heartbeat
-  chmod 644 /etc/cron.d/sevus-heartbeat
-  echo "[sevus] Heartbeat cron installed."
+  printf '*/5 * * * * root curl -fsS -m 20 -X POST "%s/api/servers/%s/heartbeat" -H "Authorization: Bearer $(cat /etc/launchforge/agent.token)" >/dev/null 2>&1\n' \
+    "$API_BASE" "$SERVER_ID" > /etc/cron.d/launchforge-heartbeat
+  chmod 644 /etc/cron.d/launchforge-heartbeat
+  echo "[launchforge] Heartbeat cron installed."
 fi
 
-echo "[sevus] Bootstrap complete. Server is now registered with Sevus."
+echo "[launchforge] Bootstrap complete. Server is now registered with LaunchForge."
 """
 
 

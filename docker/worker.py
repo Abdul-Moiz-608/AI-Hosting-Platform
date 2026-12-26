@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Container entrypoint for Sevus's existing deployment worker.
+"""Container entrypoint for LaunchForge's existing deployment worker.
 
 This file adds no queue, job, or deployment logic. It exists only so the
 consumer that app/deployment_queue.py already implements can own a process (and
@@ -29,7 +29,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
     )
-    log = logging.getLogger("sevus.worker")
+    log = logging.getLogger("launchforge.worker")
 
     redis_url = get_settings().redis_url.strip()
     if not redis_url:
@@ -44,7 +44,7 @@ def main() -> int:
         )
         while True:
             time.sleep(3600)
-    log.info("Sevus deployment worker starting: queue=%s target=%s", QUEUE_NAME, _safe_target(redis_url))
+    log.info("LaunchForge deployment worker starting: queue=%s target=%s", QUEUE_NAME, _safe_target(redis_url))
     _redis_queue_worker(redis_url)
     return 0
 

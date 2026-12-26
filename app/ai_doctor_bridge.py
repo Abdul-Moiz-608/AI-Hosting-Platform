@@ -25,7 +25,7 @@ def _post_json(url: str, payload: dict, timeout: float = 8.0, attempts: int = 3)
     last: Exception | None = None
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            request = Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json"}, method="POST")
+            request = Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json", "Accept": "application/json", **({"X-Doctor-Token": get_settings().doctor_shared_token} if get_settings().doctor_shared_token else {})}, method="POST")
             with urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8")
                 return json.loads(raw) if raw else {}

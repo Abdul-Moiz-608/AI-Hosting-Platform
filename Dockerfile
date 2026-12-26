@@ -1,11 +1,11 @@
-# Runtime image for the Sevus platform itself (API + deployment worker).
+# Runtime image for the LaunchForge platform itself (API + deployment worker).
 #
-# This image runs Sevus. It has nothing to do with how Sevus deploys a
+# This image runs LaunchForge. It has nothing to do with how LaunchForge deploys a
 # customer's application: that stays a planning-only concern owned by
 # app/deployment_strategy.py and app/deployment_artifacts.py, and the customer's
 # Docker / Native choice is unaffected by anything in this file.
 #
-# Deliberately NOT installed here: the Docker CLI. Sevus never executes
+# Deliberately NOT installed here: the Docker CLI. LaunchForge never executes
 # `docker` locally -- the only subprocesses it spawns are `git` (shallow clone
 # for repository analysis) and `ssh` (the Pinggy tunnel). So this container
 # needs no Docker socket, no docker-in-docker, and no privileged mode.
@@ -38,16 +38,15 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Unprivileged runtime user. HOME must be writable because ssh writes
 # ~/.ssh/known_hosts under StrictHostKeyChecking=accept-new.
-RUN useradd --create-home --shell /bin/bash --uid 10001 sevus \
- && install -d -m 700 -o sevus -g sevus /home/sevus/.ssh \
- && install -d -m 755 -o sevus -g sevus /app/data
+RUN useradd --create-home --shell /bin/bash --uid 10001 launchforge \
+ && install -d -m 700 -o launchforge -g launchforge /home/launchforge/.ssh \
+ && install -d -m 755 -o launchforge -g launchforge /app/data
 
-COPY --chown=sevus:sevus app ./app
-COPY --chown=sevus:sevus reset_repository_state.py ./
-COPY --chown=sevus:sevus docker/worker.py ./docker/worker.py
+COPY --chown=launchforge:launchforge app ./app
+COPY --chown=launchforge:launchforge docker/worker.py ./docker/worker.py
 
-USER sevus
-ENV HOME=/home/sevus
+USER launchforge
+ENV HOME=/home/launchforge
 
 EXPOSE 8000
 

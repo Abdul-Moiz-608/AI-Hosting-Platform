@@ -881,7 +881,7 @@ def discover_environment_schema(root: Path, *, allow_repo_dotenv: bool = False) 
     if not schema.reliable:
         schema.notes.append(
             "No reliable environment schema was found. Add a .env.example to the repository, or define "
-            "the variables manually in Sevus. Nothing was guessed."
+            "the variables manually in LaunchForge. Nothing was guessed."
         )
     logger.info(
         "Environment discovery found %s variable(s) across %s template file(s); reliable=%s",

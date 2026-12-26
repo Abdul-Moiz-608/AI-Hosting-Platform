@@ -56,7 +56,7 @@ MAX_CAPTURED_CHARS = 20_000
 # streams. A runaway build log is bounded here rather than on the host.
 MAX_STREAMED_CHARS = 4_000_000
 # Marker the progress probe prints before the new log bytes.
-_STATE_MARKER = "SEVUS_STATE"
+_STATE_MARKER = "LAUNCHFORGE_STATE"
 
 
 class TransportError(RuntimeError):
@@ -229,9 +229,9 @@ class Session:
 
     def _paths(self, work_dir: str, tag: str) -> tuple[str, str, str]:
         return (
-            posixpath.join(work_dir, f".sevus-{tag}.log"),
-            posixpath.join(work_dir, f".sevus-{tag}.exit"),
-            posixpath.join(work_dir, f".sevus-{tag}.pgid"),
+            posixpath.join(work_dir, f".launchforge-{tag}.log"),
+            posixpath.join(work_dir, f".launchforge-{tag}.exit"),
+            posixpath.join(work_dir, f".launchforge-{tag}.pgid"),
         )
 
     def _launch(self, command: str, work_dir: str, tag: str, privileged: bool) -> CommandResult:
@@ -265,13 +265,13 @@ class Session:
         """
         log_path, code_path, pgid_path = self._paths(work_dir, tag)
         probe = (
-            f"if [ -f {quote(code_path)} ]; then sevus_state=$(cat {quote(code_path)} 2>/dev/null); "
-            f"else sevus_state=RUNNING; fi; "
-            f"sevus_size=$(wc -c < {quote(log_path)} 2>/dev/null || echo 0); "
-            f"sevus_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
-            f"if [ -n \"$sevus_pid\" ] && kill -0 \"$sevus_pid\" 2>/dev/null; then sevus_alive=1; "
-            f"else sevus_alive=0; fi; "
-            f"printf '%s %s %s %s\\n' {quote(_STATE_MARKER)} \"$sevus_state\" \"$sevus_size\" \"$sevus_alive\"; "
+            f"if [ -f {quote(code_path)} ]; then launchforge_state=$(cat {quote(code_path)} 2>/dev/null); "
+            f"else launchforge_state=RUNNING; fi; "
+            f"launchforge_size=$(wc -c < {quote(log_path)} 2>/dev/null || echo 0); "
+            f"launchforge_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
+            f"if [ -n \"$launchforge_pid\" ] && kill -0 \"$launchforge_pid\" 2>/dev/null; then launchforge_alive=1; "
+            f"else launchforge_alive=0; fi; "
+            f"printf '%s %s %s %s\\n' {quote(_STATE_MARKER)} \"$launchforge_state\" \"$launchforge_size\" \"$launchforge_alive\"; "
             # tail -c +N is a plain read, not a pipeline: nothing can mask an error
             # and nothing truncates the stream on the host.
             f"tail -c +{max(1, offset + 1)} {quote(log_path)} 2>/dev/null || true"
@@ -295,13 +295,13 @@ class Session:
         """Terminate a detached step's whole process group. Never leaves an orphan."""
         _, _, pgid_path = self._paths(work_dir, tag)
         command = (
-            f"sevus_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
-            f"if [ -n \"$sevus_pid\" ]; then "
+            f"launchforge_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
+            f"if [ -n \"$launchforge_pid\" ]; then "
             # The worker was started with setsid, so its pid is its process-group
             # id: the negative signal reaches every child it spawned.
-            f"kill -TERM -\"$sevus_pid\" 2>/dev/null || kill -TERM \"$sevus_pid\" 2>/dev/null || true; "
+            f"kill -TERM -\"$launchforge_pid\" 2>/dev/null || kill -TERM \"$launchforge_pid\" 2>/dev/null || true; "
             f"sleep 3; "
-            f"kill -KILL -\"$sevus_pid\" 2>/dev/null || kill -KILL \"$sevus_pid\" 2>/dev/null || true; "
+            f"kill -KILL -\"$launchforge_pid\" 2>/dev/null || kill -KILL \"$launchforge_pid\" 2>/dev/null || true; "
             f"fi; echo terminated"
         )
         try:
@@ -446,10 +446,10 @@ class Session:
             resumed += 1
             self.kill_detached(work_dir, tag, privileged)
             notice = (
-                f"\n[sevus] no progress for {stall_seconds}s — resuming the step "
+                f"\n[launchforge] no progress for {stall_seconds}s — resuming the step "
                 f"(attempt {resumed + 1}).\n"
                 if outcome == "stalled" else
-                f"\n[sevus] the step stopped without an exit code — resuming it "
+                f"\n[launchforge] the step stopped without an exit code — resuming it "
                 f"(attempt {resumed + 1}).\n"
             )
             collected.append(notice)

@@ -3,3 +3,7 @@ __pycache__/
 *.py[cod]
 data/
 .venv/
+*.pyc
+node_modules/
+dist/
+:memory:

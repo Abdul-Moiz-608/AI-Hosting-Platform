@@ -167,7 +167,7 @@ def test_java21():
     install = _command(JAVA_DETECTION, "INSTALL_RUNTIME")
     check("java runtime is installed", "default-jdk" in install, install[:120])
     check("java runtime is verified", install.count("java -version") >= 2, install[:200])
-    check("java install is idempotent", "runtime present: Java" in install and "sevus_have=$" in install)
+    check("java install is idempotent", "runtime present: Java" in install and "launchforge_have=$" in install)
 
     deps = _command(JAVA_DETECTION, "INSTALL_DEPENDENCIES")
     check("java deps prefer the committed wrapper", "./mvnw" in deps, deps[:160])
@@ -490,7 +490,7 @@ def test_single_runtime_paths_unchanged():
     check("static needs no runtime install", not _command(STATIC_DETECTION, "INSTALL_RUNTIME"))
     php_install = _command(PHP_DETECTION, "INSTALL_RUNTIME")
     check("php is verified rather than installed", "php --version" in php_install, php_install[:120])
-    check("php is not force-installed", "sevus_try_install php" not in php_install)
+    check("php is not force-installed", "launchforge_try_install php" not in php_install)
 
 
 def main() -> int:

@@ -8,7 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8")
-    app_name: str = "Sevus"
+    app_name: str = "LaunchForge"
     environment: str = "development"
     api_host: str = "0.0.0.0"
     
@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     pinggy_timeout_seconds: int = 45
     pinggy_health_path: str = "/api/health"
     vault_master_key: str
+    # When set, dashboard/API routes require this token (Bearer or X-Admin-Token).
+    # Leave empty only for trusted local development.
+    admin_token: str = ""
+    # Shared secret between the API and the AI Deployment Doctor service.
+    doctor_shared_token: str = ""
+    tunnel_auto_start: bool = False
     database_url: str = "sqlite:///./data/onboarding.db"
     cors_origins: str = "http://localhost:8000"
     github_token: str = ""
@@ -43,12 +49,12 @@ class Settings(BaseSettings):
 
     # Part D - deployment planning. Every value below is a planning input only;
     # nothing here executes on a server.
-    deployment_base_path: str = "/opt/sevus"
+    deployment_base_path: str = "/opt/launchforge"
     deployment_release_root: str = "releases"
     deployment_port_range_start: int = 30000
     deployment_port_range_end: int = 30999
     deployment_proxy_domain: str = "apps.local"
-    deployment_network_prefix: str = "sevus"
+    deployment_network_prefix: str = "launchforge"
     deployment_health_path: str = "/"
     deployment_build_timeout_seconds: int = 900
     deployment_health_timeout_seconds: int = 180

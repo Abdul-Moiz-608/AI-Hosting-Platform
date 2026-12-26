@@ -43,7 +43,7 @@ def diagnostic_tools(plan: dict | None = None) -> tuple[DiagnosticTool, ...]:
         DiagnosticTool("dns_resolution", "DNS", "Resolver and hostname resolution", "getent hosts localhost 2>&1 || true; getent ahosts localhost 2>&1 || true"),
         DiagnosticTool("git_state", "Git", "Repository identity and worktree state", "git --version 2>&1; git rev-parse --show-toplevel 2>/dev/null || true; git branch --show-current 2>/dev/null || true; git status --short 2>/dev/null | head -n 30"),
         DiagnosticTool("security_access", "Security/access", "SSH identity, sudo availability and security enforcement presence", "id; sudo -n true 2>/dev/null && echo sudo=available || echo sudo=unavailable; command -v getenforce && getenforce 2>/dev/null || true; command -v aa-status && aa-status 2>/dev/null | head -n 8 || true"),
-        DiagnosticTool("seivus_deployment", "Seivus deployment state", "Plan-owned paths, release and service metadata", f"printf 'release={release}\\nservice={service}\\ncontainer={container}\\nport={port}\\n'; readlink -f {release} 2>/dev/null || true"),
+        DiagnosticTool("launchforge_deployment", "LaunchForge deployment state", "Plan-owned paths, release and service metadata", f"printf 'release={release}\\nservice={service}\\ncontainer={container}\\nport={port}\\n'; readlink -f {release} 2>/dev/null || true"),
     ]
     if docker_mode:
         common.extend([

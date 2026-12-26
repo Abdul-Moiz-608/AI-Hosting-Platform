@@ -8,7 +8,7 @@ export class HttpDoctorExecutor implements DoctorExecutor{
   for(let attempt=1;attempt<=attempts;attempt++){
    const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),this.timeoutMs);
    try{
-    const response=await this.fetcher(`${this.baseUrl.replace(/\/$/,"")}${path}`,{method:"POST",headers:{"Content-Type":"application/json","X-Doctor-Job-Id":request.deploymentJobId,...request.deploymentRunId?{"X-Doctor-Run-Id":request.deploymentRunId}:{}},body:JSON.stringify({deploymentJobId:request.deploymentJobId,serverId:request.serverId,deploymentRunId:request.deploymentRunId,failedStepId:request.failedStepId,...body}),signal:controller.signal});
+    const response=await this.fetcher(`${this.baseUrl.replace(/\/$/,"")}${path}`,{method:"POST",headers:{"Content-Type":"application/json",...(process.env.DOCTOR_SHARED_TOKEN?{"X-Doctor-Token":process.env.DOCTOR_SHARED_TOKEN}:{}),"X-Doctor-Job-Id":request.deploymentJobId,...request.deploymentRunId?{"X-Doctor-Run-Id":request.deploymentRunId}:{}},body:JSON.stringify({deploymentJobId:request.deploymentJobId,serverId:request.serverId,deploymentRunId:request.deploymentRunId,failedStepId:request.failedStepId,...body}),signal:controller.signal});
     const text=await response.text();let data:Json={};try{data=text?JSON.parse(text):{};}catch{data={raw:text.slice(0,2000)};}
     if(response.ok)return data;
     const message=String(data.detail??data.error??data.message??`HTTP ${response.status}`);const retryable=[408,425,429,500,502,503,504].includes(response.status);last=new Error(message);if(!retryable||attempt===attempts)throw last;

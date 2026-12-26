@@ -13,7 +13,7 @@ def test_failure_context_preserves_real_step_contract_and_last_success():
                 {"step_id": "CREATE_RELEASE", "title": "Create release", "outcome": "SUCCEEDED", "started_at": "2026-08-31T13:38:32Z"},
                 {
                     "step_id": "PROVISION_RESOURCES", "title": "Provision assigned resources", "outcome": "FAILED",
-                    "command": "mkdir -p /opt/sevus/app/data && docker network create sevus-edge",
+                    "command": "mkdir -p /opt/launchforge/app/data && docker network create launchforge-edge",
                     "exit_code": 6, "signal": None, "started_at": "2026-08-31T13:38:33Z",
                     "stdout": "", "stderr": "docker: network already exists\n", "output": "docker: network already exists\n",
                     "note": "The step exited with code 6.",

@@ -18,24 +18,25 @@ export function createDoctorServer(doctor?: DoctorService, executor?: DoctorExec
     let correlatedRunId = request.deploymentRunId;
     const job = service.run(request, async (status, detail, deploymentRunId) => {
       if (deploymentRunId) correlatedRunId = deploymentRunId;
-      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status, detail, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status, detail, deploymentRunId: correlatedRunId }) }).catch(() => {});
     });
     jobs.set(request.deploymentJobId, job);
     void job.then(async (result) => {
       results.set(request.deploymentJobId, result);
-      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...result as object, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result as object, deploymentRunId: correlatedRunId }) }).catch(() => {});
     }).catch(async (error) => {
       const result = { deploymentJobId: request.deploymentJobId, status: "FAILED", outcome: "FAILED", error: String(error) };
       results.set(request.deploymentJobId, result);
-      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "FAILED", detail: "AI Doctor failed; existing deployment flow remains available.", deploymentRunId: correlatedRunId }) }).catch(() => {});
-      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...result, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status: "FAILED", detail: "AI Doctor failed; existing deployment flow remains available.", deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result, deploymentRunId: correlatedRunId }) }).catch(() => {});
     });
     return job;
   };
-  return createServer(async (req: { url: any; method: string; }, res: any) => {
+  return createServer(async (req, res) => {
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname;
       if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok" });
+      if (process.env.DOCTOR_SHARED_TOKEN && req.headers["x-doctor-token"] !== process.env.DOCTOR_SHARED_TOKEN) return json(res, 401, { error: "doctor token required" });
       if (req.method === "POST" && path === "/doctor/jobs") {
         const request = await body(req) as DoctorRequest;
         if (!request.deploymentJobId) return json(res, 422, { error: "deploymentJobId is required" });

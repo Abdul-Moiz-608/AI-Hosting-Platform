@@ -76,7 +76,7 @@ def test_environment_pipeline() -> None:
         repository = f"https://example.test/{uuid4()}"
         plan = {
             "detection": {"env_schema": schema.to_payload(), "env_discovery": schema.to_dict()},
-            "resources": {"env_file_path": "/opt/sevus/shared/app.env", "release_directory": "/opt/sevus/releases/a"},
+            "resources": {"env_file_path": "/opt/launchforge/shared/app.env", "release_directory": "/opt/launchforge/releases/a"},
         }
         db = SessionLocal()
         try:
@@ -96,7 +96,7 @@ def test_environment_pipeline() -> None:
             step = write_runtime_env(db, remote, plan, repository, resolved)
             payload, path, mode = remote.uploaded or (b"", "", 0)
             check("runtime environment generation succeeds", step.outcome.value == "SUCCEEDED", step.note)
-            check("runtime environment is outside the release with mode 0600", path == "/opt/sevus/shared/app.env" and mode == 0o600)
+            check("runtime environment is outside the release with mode 0600", path == "/opt/launchforge/shared/app.env" and mode == 0o600)
             check("runtime file has values but stage output does not", b"token-value" in payload and "token-value" not in step.output + step.note)
         finally:
             db.query(EnvironmentValue).filter(EnvironmentValue.repository_url == repository).delete()

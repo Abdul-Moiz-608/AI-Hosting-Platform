@@ -40,7 +40,7 @@ quote = shlex.quote
 
 # The step runner greps this out of a step's output and records the exact version
 # in the deployment event stream and the stage result contract.
-VERSION_MARKER = "SEVUS_RUNTIME_VERSION"
+VERSION_MARKER = "LAUNCHFORGE_RUNTIME_VERSION"
 
 
 # ── Shared shell helpers ───────────────────────────────────────────────────
@@ -48,7 +48,7 @@ VERSION_MARKER = "SEVUS_RUNTIME_VERSION"
 # they work under dash as well as bash.
 
 SHELL_HELPERS = r"""
-sevus_ge() {
+launchforge_ge() {
   # True when version $1 is greater than or equal to version $2.
   [ -n "$1" ] || return 1
   [ "$1" = "$2" ] && return 0
@@ -58,7 +58,7 @@ sevus_ge() {
   [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | sed -n 1p)" = "$2" ]
 }
 
-sevus_pkg() {
+launchforge_pkg() {
   if command -v apt-get >/dev/null 2>&1; then echo apt
   elif command -v dnf >/dev/null 2>&1; then echo dnf
   elif command -v yum >/dev/null 2>&1; then echo yum
@@ -66,29 +66,29 @@ sevus_pkg() {
   else echo ''; fi
 }
 
-sevus_apt_refreshed=0
-sevus_apt_update() {
-  [ "$sevus_apt_refreshed" = 1 ] && return 0
+launchforge_apt_refreshed=0
+launchforge_apt_update() {
+  [ "$launchforge_apt_refreshed" = 1 ] && return 0
   DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
-  sevus_apt_refreshed=1
+  launchforge_apt_refreshed=1
 }
 
-sevus_try_install() {
+launchforge_try_install() {
   # Install the package list for the detected manager. A package set that does
   # not exist on this distribution is a soft failure: the caller re-probes and
   # decides whether the runtime is usable, so a missing optional package never
   # aborts provisioning on its own.
-  manager=$(sevus_pkg)
+  manager=$(launchforge_pkg)
   [ -n "$manager" ] || { echo 'no supported package manager (apt, dnf, yum, apk) was found' >&2; return 1; }
   case "$manager" in
-    apt) sevus_apt_update && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" ;;
+    apt) launchforge_apt_update && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" ;;
     dnf) dnf install -y -q "$@" ;;
     yum) yum install -y -q "$@" ;;
     apk) apk add --no-cache "$@" ;;
   esac
 }
 
-sevus_arch() {
+launchforge_arch() {
   case "$(uname -m)" in
     x86_64|amd64) echo amd64 ;;
     aarch64|arm64) echo arm64 ;;
@@ -96,9 +96,9 @@ sevus_arch() {
   esac
 }
 
-sevus_report() {
+launchforge_report() {
   # $1 runtime id, $2 exact version. Machine-readable, one line, no values.
-  printf '%s %s=%s\n' 'SEVUS_RUNTIME_VERSION' "$1" "$2"
+  printf '%s %s=%s\n' 'LAUNCHFORGE_RUNTIME_VERSION' "$1" "$2"
 }
 """
 
@@ -166,7 +166,7 @@ def version_probe(runtime_id: str) -> str:
 
 def _comparable_function(runtime_id: str) -> str:
     body = _COMPARABLE.get(runtime_id, 'printf %s "$1"')
-    return f"sevus_comparable() {{ {body}; }}\n"
+    return f"launchforge_comparable() {{ {body}; }}\n"
 
 
 # ── Per-runtime provisioning ───────────────────────────────────────────────
@@ -181,16 +181,16 @@ def _python_install(version: str) -> str:
     """
     if not version:
         return (
-            'sevus_try_install python3 python3-pip python3-venv || '
-            'sevus_try_install python3 python3-pip || '
-            'sevus_try_install python3 py3-pip || true'
+            'launchforge_try_install python3 python3-pip python3-venv || '
+            'launchforge_try_install python3 python3-pip || '
+            'launchforge_try_install python3 py3-pip || true'
         )
     return (
-        f'sevus_try_install python{version} python{version}-venv python{version}-dev '
+        f'launchforge_try_install python{version} python{version}-venv python{version}-dev '
         f'python3-pip || true; '
-        f'sevus_try_install python{version} python{version}-pip || true; '
+        f'launchforge_try_install python{version} python{version}-pip || true; '
         # Debian/Ubuntu split venv out; RHEL ships it inside the versioned package.
-        f'sevus_try_install python3 python3-pip python3-venv || true'
+        f'launchforge_try_install python3 python3-pip python3-venv || true'
     )
 
 
@@ -205,18 +205,18 @@ def _node_install(version: str) -> str:
     shell that consumes it.
     """
     settings = get_settings()
-    distro = 'sevus_try_install nodejs npm || true'
+    distro = 'launchforge_try_install nodejs npm || true'
     if not version or not settings.runtime_provision_vendor_sources:
         return distro
     return (
-        'sevus_node_manager=$(sevus_pkg); '
-        'case "$sevus_node_manager" in '
-        f'  apt) sevus_apt_update || true; sevus_try_install ca-certificates curl gnupg || true; '
+        'launchforge_node_manager=$(launchforge_pkg); '
+        'case "$launchforge_node_manager" in '
+        f'  apt) launchforge_apt_update || true; launchforge_try_install ca-certificates curl gnupg || true; '
         f'       curl -fsSL https://deb.nodesource.com/setup_{version}.x | bash - && '
-        f'       sevus_apt_refreshed=0 && sevus_try_install nodejs || {distro} ;; '
-        f'  dnf|yum) sevus_try_install ca-certificates curl || true; '
+        f'       launchforge_apt_refreshed=0 && launchforge_try_install nodejs || {distro} ;; '
+        f'  dnf|yum) launchforge_try_install ca-certificates curl || true; '
         f'       curl -fsSL https://rpm.nodesource.com/setup_{version}.x | bash - && '
-        f'       sevus_try_install nodejs || {distro} ;; '
+        f'       launchforge_try_install nodejs || {distro} ;; '
         f'  *) {distro} ;; '
         'esac'
     )
@@ -226,17 +226,17 @@ def _java_install(version: str) -> str:
     """Install a JDK for the declared feature release."""
     if not version:
         return (
-            'sevus_try_install default-jdk || sevus_try_install java-latest-openjdk-devel || '
-            'sevus_try_install java-11-openjdk-devel || sevus_try_install openjdk17 || true'
+            'launchforge_try_install default-jdk || launchforge_try_install java-latest-openjdk-devel || '
+            'launchforge_try_install java-11-openjdk-devel || launchforge_try_install openjdk17 || true'
         )
     return (
-        f'sevus_try_install openjdk-{version}-jdk || '
-        f'sevus_try_install java-{version}-openjdk-devel || '
-        f'sevus_try_install openjdk{version} || '
-        f'sevus_try_install openjdk{version}-jdk || '
+        f'launchforge_try_install openjdk-{version}-jdk || '
+        f'launchforge_try_install java-{version}-openjdk-devel || '
+        f'launchforge_try_install openjdk{version} || '
+        f'launchforge_try_install openjdk{version}-jdk || '
         # Last resort: the distribution's default JDK. The verification pass below
         # still refuses it when it is older than the project declared.
-        'sevus_try_install default-jdk || sevus_try_install java-latest-openjdk-devel || true'
+        'launchforge_try_install default-jdk || launchforge_try_install java-latest-openjdk-devel || true'
     )
 
 
@@ -247,25 +247,25 @@ def _go_install(version: str) -> str:
     ``go.mod`` itself, so installing the declared feature release is enough.
     """
     settings = get_settings()
-    distro = 'sevus_try_install golang-go || sevus_try_install golang || sevus_try_install go || true'
+    distro = 'launchforge_try_install golang-go || launchforge_try_install golang || launchforge_try_install go || true'
     if not version or not settings.runtime_provision_vendor_sources:
         return distro
     return (
         f'{distro}; '
-        'sevus_go_have=$(sevus_comparable "$(' + _PROBES["go"] + ')"); '
-        f'if ! sevus_ge "$sevus_go_have" {quote(version)}; then '
-        '  sevus_go_arch=$(sevus_arch); '
-        '  if [ -z "$sevus_go_arch" ]; then '
+        'launchforge_go_have=$(launchforge_comparable "$(' + _PROBES["go"] + ')"); '
+        f'if ! launchforge_ge "$launchforge_go_have" {quote(version)}; then '
+        '  launchforge_go_arch=$(launchforge_arch); '
+        '  if [ -z "$launchforge_go_arch" ]; then '
         '    echo "Go must be installed from go.dev on this architecture, which is not supported." >&2; '
         '  else '
-        '    sevus_try_install curl ca-certificates tar || true; '
-        f'    sevus_go_url="https://go.dev/dl/go{version}.0.linux-${{sevus_go_arch}}.tar.gz"; '
-        '    echo "installing Go from $sevus_go_url"; '
-        '    if curl -fsSL --retry 3 -o /tmp/sevus-go.tar.gz "$sevus_go_url"; then '
+        '    launchforge_try_install curl ca-certificates tar || true; '
+        f'    launchforge_go_url="https://go.dev/dl/go{version}.0.linux-${{launchforge_go_arch}}.tar.gz"; '
+        '    echo "installing Go from $launchforge_go_url"; '
+        '    if curl -fsSL --retry 3 -o /tmp/launchforge-go.tar.gz "$launchforge_go_url"; then '
         # Replacing /usr/local/go wholesale is what the vendor documents, and it
         # is what makes a re-run idempotent instead of merging two toolchains.
-        '      rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/sevus-go.tar.gz && '
-        '      rm -f /tmp/sevus-go.tar.gz && '
+        '      rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/launchforge-go.tar.gz && '
+        '      rm -f /tmp/launchforge-go.tar.gz && '
         '      ln -sf /usr/local/go/bin/go /usr/local/bin/go && '
         '      ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt; '
         '    else echo "the Go toolchain could not be downloaded from go.dev" >&2; fi; '
@@ -313,7 +313,7 @@ def _package_set_install(spec: RuntimeSpec) -> str:
     packages = spec.packages or {}
     ordered = [packages.get(key, "") for key in ("apt", "dnf", "yum", "apk")]
     unique = [value for value in dict.fromkeys(ordered) if value]
-    return " || ".join(f"sevus_try_install {value}" for value in unique) + " || true" if unique else "true"
+    return " || ".join(f"launchforge_try_install {value}" for value in unique) + " || true" if unique else "true"
 
 
 def package_manager_install(packages: dict[str, str]) -> str:
@@ -374,8 +374,8 @@ def provision_runtime(runtime: ResolvedRuntime) -> str:
     need = quote(wanted) if wanted else '""'
     # A declared version is a floor; without one, any working installation is fine.
     version_satisfied = (
-        f'[ -n "$sevus_have" ] && sevus_ge "$sevus_cmp" {need}' if wanted
-        else '[ -n "$sevus_have" ]'
+        f'[ -n "$launchforge_have" ] && launchforge_ge "$launchforge_cmp" {need}' if wanted
+        else '[ -n "$launchforge_have" ]'
     )
     # A runtime is not usable merely because its executable exists: Node needs
     # npm, for example. Keep this check in both the idempotent and post-install
@@ -384,8 +384,8 @@ def provision_runtime(runtime: ResolvedRuntime) -> str:
     requirement = f"{label} {wanted}" if wanted else label
     if wanted:
         failure = (
-            f'"This project declares {requirement}, but the server reports \'$sevus_have\' after '
-            f'provisioning. Sevus will not build against an incompatible runtime. Install '
+            f'"This project declares {requirement}, but the server reports \'$launchforge_have\' after '
+            f'provisioning. LaunchForge will not build against an incompatible runtime. Install '
             f'{requirement} on the server, or deploy this project with the Docker strategy."'
         )
     else:
@@ -396,19 +396,19 @@ def provision_runtime(runtime: ResolvedRuntime) -> str:
 
     return (
         f"{_comparable_function(runtime_id)}"
-        f'sevus_have=$({probe}); '
-        f'sevus_cmp=$(sevus_comparable "$sevus_have"); '
+        f'launchforge_have=$({probe}); '
+        f'launchforge_cmp=$(launchforge_comparable "$launchforge_have"); '
         f'if {satisfied}; then '
-        f'  echo "runtime present: {label} $sevus_have (needed {requirement})"; '
+        f'  echo "runtime present: {label} $launchforge_have (needed {requirement})"; '
         f'else '
-        f'  echo "provisioning runtime: {requirement} (server has \'${{sevus_have:-none}}\')"; '
+        f'  echo "provisioning runtime: {requirement} (server has \'${{launchforge_have:-none}}\')"; '
         f'  {{ {install} ; }}; '
-        f'  sevus_have=$({probe}); '
-        f'  sevus_cmp=$(sevus_comparable "$sevus_have"); '
+        f'  launchforge_have=$({probe}); '
+        f'  launchforge_cmp=$(launchforge_comparable "$launchforge_have"); '
         f'fi; '
         f'if {satisfied}; then '
-        f'  echo "verified runtime: {label} $sevus_have"; '
-        f'  sevus_report {quote(runtime_id)} "$sevus_have"; '
+        f'  echo "verified runtime: {label} $launchforge_have"; '
+        f'  launchforge_report {quote(runtime_id)} "$launchforge_have"; '
         f'else '
         f'  echo {failure} >&2; exit 1; '
         f'fi'
@@ -426,7 +426,7 @@ def provision_command(runtime_set: RuntimeSet) -> str:
 
 
 def parse_reported_versions(output: str) -> dict[str, str]:
-    """Lift ``SEVUS_RUNTIME_VERSION <id>=<version>`` markers out of step output."""
+    """Lift ``LAUNCHFORGE_RUNTIME_VERSION <id>=<version>`` markers out of step output."""
     versions: dict[str, str] = {}
     for line in (output or "").splitlines():
         stripped = line.strip()
@@ -462,9 +462,9 @@ def runtime_env_prelude(runtime_set: RuntimeSet) -> str:
         parts.append(
             'if ! java -version 2>&1 | sed -n 1p | grep -qE '
             f'\'"(1\\.)?{version}[.\\"_]\'; then '
-            f'for sevus_jvm in /usr/lib/jvm/*{version}* /usr/lib/jvm/java-{version}* '
+            f'for launchforge_jvm in /usr/lib/jvm/*{version}* /usr/lib/jvm/java-{version}* '
             f'/usr/lib/jvm/java-1.{version}* /usr/lib/jvm/jdk-{version}*; do '
-            'if [ -x "$sevus_jvm/bin/javac" ]; then JAVA_HOME="$sevus_jvm"; '
+            'if [ -x "$launchforge_jvm/bin/javac" ]; then JAVA_HOME="$launchforge_jvm"; '
             'export JAVA_HOME; PATH="$JAVA_HOME/bin:$PATH"; export PATH; break; fi; '
             'done; fi'
         )
@@ -503,7 +503,7 @@ def required_upgrade_hint(runtime: ResolvedRuntime, detected: str) -> str:
     """The remedy shown when a server cannot be brought to the declared version."""
     return (
         f"This project declares {runtime.label}, but the server reports "
-        f"{detected or 'no installation'}. Sevus provisions {runtime.spec.label} from the "
+        f"{detected or 'no installation'}. LaunchForge provisions {runtime.spec.label} from the "
         "distribution's packages"
         + (" and from the vendor's own distribution" if get_settings().runtime_provision_vendor_sources else "")
         + ". Install a compatible version on the server, or deploy this project with the "

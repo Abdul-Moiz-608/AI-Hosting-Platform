@@ -488,7 +488,7 @@ def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection
         payload["env_schema"] = []
         payload["env_discovery"] = {"reliable": False, "notes": [
             "Environment discovery could not complete for this repository. Define the variables "
-            "manually in Sevus before deploying."
+            "manually in LaunchForge before deploying."
         ]}
 
     return Detection.model_validate(payload)

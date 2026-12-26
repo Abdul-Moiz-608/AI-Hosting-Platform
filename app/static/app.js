@@ -1,8 +1,36 @@
 /* ═══════════════════════════════════════════════════════════════
-   SEVUS · app.js
+   LAUNCHFORGE · app.js
    SPA router + all original backend logic (untouched)
    UI enhancements: micro-interactions, transitions, animations
 ═══════════════════════════════════════════════════════════════ */
+
+
+/* ── Admin token ────────────────────────────────────────────────
+   When ADMIN_TOKEN is set on the server, API calls need it. The token
+   is asked once and kept in this browser only. */
+(function () {
+  const nativeFetch = window.fetch.bind(window);
+  let prompting = false;
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const isApi = url.startsWith('/api/') || url.includes('/api/');
+    const token = localStorage.getItem('launchforge-admin-token');
+    const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined));
+    if (isApi && token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`);
+    let response = await nativeFetch(input, { ...init, headers });
+    if (isApi && response.status === 401 && !prompting) {
+      prompting = true;
+      const entered = window.prompt('Enter your LaunchForge admin token (ADMIN_TOKEN from the .env file):');
+      prompting = false;
+      if (entered) {
+        localStorage.setItem('launchforge-admin-token', entered.trim());
+        headers.set('Authorization', `Bearer ${entered.trim()}`);
+        response = await nativeFetch(input, { ...init, headers });
+      }
+    }
+    return response;
+  };
+})();
 
 /* ── Helpers ─────────────────────────────────────────────────── */
 const escapeHtml = value => {
@@ -49,7 +77,7 @@ function setButtonLoading(button, loadingText, loading) {
 
 /* ── Theme ───────────────────────────────────────────────────── */
 const themeToggle = document.querySelector('#theme-toggle');
-const savedTheme  = localStorage.getItem('sevus-theme') ||
+const savedTheme  = localStorage.getItem('launchforge-theme') ||
   (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = savedTheme;
 themeToggle.innerHTML = `<i data-lucide="${savedTheme === 'dark' ? 'sun' : 'moon'}"></i>`;
@@ -57,7 +85,7 @@ themeToggle.innerHTML = `<i data-lucide="${savedTheme === 'dark' ? 'sun' : 'moon
 themeToggle.addEventListener('click', () => {
   const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
   document.documentElement.dataset.theme = theme;
-  localStorage.setItem('sevus-theme', theme);
+  localStorage.setItem('launchforge-theme', theme);
   themeToggle.innerHTML = `<i data-lucide="${theme === 'dark' ? 'sun' : 'moon'}"></i>`;
   refreshIcons();
 });
@@ -390,7 +418,7 @@ function showOnboarding(server) {
   publicUrl.textContent = server.public_url;
 
   onboarding.classList.remove('d-none');
-  sessionStorage.setItem('sevus-connected-server-id', server.id);
+  sessionStorage.setItem('launchforge-connected-server-id', server.id);
   document.querySelector('#empty-state').classList.add('d-none');
   onboarding.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -671,13 +699,13 @@ async function pollJob(jobId) {
 
 /* ── Deployment method selection (Native / Docker) ──────────── */
 let selectedStrategy = null;
-let activeDeploymentJobId = sessionStorage.getItem('sevus-deployment-job-id');
+let activeDeploymentJobId = sessionStorage.getItem('launchforge-deployment-job-id');
 let strategyChangeMode = false;
 let planReviewBusy = false;
 
 function rememberDeploymentJob(jobId) {
   activeDeploymentJobId = jobId;
-  sessionStorage.setItem('sevus-deployment-job-id', jobId);
+  sessionStorage.setItem('launchforge-deployment-job-id', jobId);
 }
 
 function renderJobStatus(jobId, status) {
@@ -692,6 +720,7 @@ function renderJobStatus(jobId, status) {
 }
 
 async function startDeployment(strategy, optionButton) {
+  if (strategy === 'docker') { showToast('Docker deployment is coming soon. Native deployment is available now.', 'container'); return; }
   if (strategyChangeMode) {
     await changeDeploymentStrategy(strategy, optionButton);
     return;
@@ -748,7 +777,7 @@ async function startDeployment(strategy, optionButton) {
     result.style.color  = 'var(--danger)';
   } finally {
     options.forEach(option => {
-      if (option.dataset.strategy) option.disabled = false;
+      if (option.dataset.strategy && option.dataset.strategy !== 'docker') option.disabled = false;
     });
   }
 }
@@ -779,7 +808,7 @@ async function changeDeploymentStrategy(strategy, optionButton) {
   } catch (error) {
     showToast(error.message, 'circle-alert');
   } finally {
-    options.forEach(option => { option.disabled = false; });
+    options.forEach(option => { if (option.dataset.strategy !== 'docker') option.disabled = false; });
   }
 }
 
@@ -1265,7 +1294,7 @@ document.querySelector('#plan-change-strategy')?.addEventListener('click', () =>
 });
 
 async function showProviderAdapter() {
-  const serverId = sessionStorage.getItem('sevus-connected-server-id');
+  const serverId = sessionStorage.getItem('launchforge-connected-server-id');
   if (!serverId) return;
   const response = await fetch(`/api/servers/${encodeURIComponent(serverId)}/provider-adapter`);
   const data = await response.json().catch(() => ({}));
@@ -1349,7 +1378,7 @@ async function restoreDeploymentReview() {
     const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !['READY', 'APPROVED'].includes(data.status) || !data.plan) {
-      sessionStorage.removeItem('sevus-deployment-job-id');
+      sessionStorage.removeItem('launchforge-deployment-job-id');
       activeDeploymentJobId = null;
       return;
     }
@@ -1382,7 +1411,7 @@ const execPreflightBtn = document.querySelector('#exec-preflight');
 const execCancelBtn = document.querySelector('#exec-cancel');
 const execLog      = document.querySelector('#exec-log');
 
-let activeRunId  = sessionStorage.getItem('sevus-run-id');
+let activeRunId  = sessionStorage.getItem('launchforge-run-id');
 let execStream   = null;
 let execLastSeq  = 0;
 let execLogLines = 0;
@@ -1760,7 +1789,7 @@ async function attachRun(runId) {
   resetExecutionView({ preserveLog: execLogLines > 0 });
   execHydratedRunId = runId;
   activeRunId = runId;
-  sessionStorage.setItem('sevus-run-id', runId);
+  sessionStorage.setItem('launchforge-run-id', runId);
   (run.events || []).forEach(applyEvent);
   renderRun(run);
   if (['PENDING', 'RUNNING'].includes(run.status)) subscribeRun(runId);
@@ -1801,14 +1830,14 @@ async function startExecution(url, button, loadingText) {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ server_id: sessionStorage.getItem('sevus-connected-server-id') || null }),
+      body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = data.detail;
       if (detail && typeof detail === 'object' && detail.run_id) {
         // A run is already going: attach to it instead of starting a second one.
-        sessionStorage.setItem('sevus-run-id', detail.run_id);
+        sessionStorage.setItem('launchforge-run-id', detail.run_id);
         execLastSeq = 0;
         await refreshRun(detail.run_id);
         subscribeRun(detail.run_id);
@@ -1817,7 +1846,7 @@ async function startExecution(url, button, loadingText) {
       throw new Error(typeof detail === 'string' ? detail : 'The deployment could not be started.');
     }
     resetExecutionView();
-    sessionStorage.setItem('sevus-run-id', data.run_id);
+    sessionStorage.setItem('launchforge-run-id', data.run_id);
     activeRunId = data.run_id;
     setRunStatus(data.status || 'PENDING');
     subscribeRun(data.run_id);
@@ -1889,7 +1918,7 @@ execPreflightBtn?.addEventListener('click', async () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ server_id: sessionStorage.getItem('sevus-connected-server-id') || null }),
+        body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
       },
     );
     const data = await response.json().catch(() => ({}));
@@ -1954,7 +1983,7 @@ async function restoreExecution() {
     execHydratedRunId = run.run_id;
     (run.events || []).forEach(applyEvent);
     renderRun(run);
-    sessionStorage.setItem('sevus-run-id', run.run_id);
+    sessionStorage.setItem('launchforge-run-id', run.run_id);
     if (['PENDING', 'RUNNING'].includes(run.status)) subscribeRun(run.run_id);
     void watchApprovedJob(activeDeploymentJobId);
   } catch (error) {

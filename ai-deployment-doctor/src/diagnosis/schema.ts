@@ -1,5 +1,5 @@
 import { FAILURE_CLASSIFICATIONS, type DiagnosisResult, type Owner } from "../types.js";
-const owners = new Set<Owner>(["SEIVUS", "INFRA", "USER"]);
+const owners = new Set<Owner>(["LAUNCHFORGE", "INFRA", "USER"]);
 const actions = new Set<DiagnosisResult["action"]>(["AUTO_REMEDIATE", "COLLECT_EVIDENCE", "STOP"]);
 const MAX_STRING = 4000;
 function cleanString(value: unknown, max = MAX_STRING): string { return String(value ?? "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, " ").trim().slice(0, max); }

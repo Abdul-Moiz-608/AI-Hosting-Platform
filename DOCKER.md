@@ -1,7 +1,7 @@
-# Running Sevus in Docker
+# Running LaunchForge in Docker
 
-This containerises **the Sevus platform itself**. It does not change how
-Sevus deploys customer applications: customers still choose **Docker** or
+This containerises **the LaunchForge platform itself**. It does not change how
+LaunchForge deploys customer applications: customers still choose **Docker** or
 **Native** in the dashboard, and that choice is decided exactly as before by
 `app/deployment_strategy.py`.
 
@@ -51,7 +51,7 @@ as usual; nothing in the Docker setup assumes SQLite.
 
 ## Why there is no Docker socket mount
 
-Sevus never executes `docker` locally. The only subprocesses it spawns are
+LaunchForge never executes `docker` locally. The only subprocesses it spawns are
 `git` (shallow clone during repository analysis, `app/repository_analysis.py`)
 and `ssh` (the Pinggy tunnel, `app/tunnels.py`). Deployment artifacts such as
 Dockerfiles and compose files are *generated as text* and planned — nothing is
@@ -59,7 +59,7 @@ executed on a host by the platform.
 
 So this stack intentionally uses **no `/var/run/docker.sock` mount, no
 docker-in-docker, and no privileged containers**. Both containers run as the
-unprivileged `sevus` user. If a future change makes Sevus execute Docker
+unprivileged `launchforge` user. If a future change makes LaunchForge execute Docker
 commands for customer deployments, do not reach for DinD or `privileged: true` —
 run those commands on the target server over the existing SSH path, which is
 where customer deployments already belong.
@@ -74,5 +74,5 @@ where customer deployments already belong.
   processed twice. To run the worker only in the API process, stop the worker
   service: `docker compose up -d --scale worker=0`.
 - Both containers write to the same SQLite file. SQLite serialises writers with a
-  busy timeout, and Sevus's writes are small and short. If you move to
+  busy timeout, and LaunchForge's writes are small and short. If you move to
   Postgres, set `DATABASE_URL` and this concern disappears.

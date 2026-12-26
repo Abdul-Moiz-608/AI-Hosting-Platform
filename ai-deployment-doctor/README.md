@@ -1,6 +1,6 @@
 # AI Deployment Doctor (Parts 1 + 2)
 
-This service is the planning-time doctor for an existing Sevus deployment job.
+This service is the planning-time doctor for an existing LaunchForge deployment job.
 It builds a bounded/redacted context, audits the Python-generated plan, checks a
 deterministic knowledge-base fast path, and applies an ownership and policy
 gate. Part 2 adds bounded remediation, verification, recovery, audit, and
@@ -18,7 +18,7 @@ npm run build
 npm start
 ```
 
-## Run with the Sevus Docker stack
+## Run with the LaunchForge Docker stack
 
 From the repository root, Docker Compose runs FastAPI, the worker, Redis, and
 the Doctor on the same network:
@@ -47,7 +47,7 @@ The callback endpoint in the Python API is
 The doctor now uses strict primary failure classifications and compact machine-readable
 runbooks before invoking Kimi. Python exposes a bounded read-only diagnostic tool
 registry for OS, resources, network, processes, runtimes, web/TLS, Docker,
-filesystem, logs, data services, DNS, Git, security, and Seivus deployment state.
+filesystem, logs, data services, DNS, Git, security, and LaunchForge deployment state.
 
 Python remains the only deployment executor. The Python control adapter is under
 `/api/deployment-jobs/{job_id}/doctor/*`. True multi-instance canary routing and

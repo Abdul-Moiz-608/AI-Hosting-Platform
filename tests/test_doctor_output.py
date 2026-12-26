@@ -29,7 +29,7 @@ class TestDoctorToolsOutput(unittest.TestCase):
     def test_native_plan_produces_correct_tool_count(self):
         plan = {
             "strategy": {"strategy": "NATIVE"},
-            "resources": {"service_name": "sevus-app", "container_name": "", "release_directory": "/opt/sevus/app", "host_port": 30000},
+            "resources": {"service_name": "launchforge-app", "container_name": "", "release_directory": "/opt/launchforge/app", "host_port": 30000},
         }
         tools = diagnostic_tools(plan)
         self.assertIsInstance(tools, tuple)
@@ -46,7 +46,7 @@ class TestDoctorToolsOutput(unittest.TestCase):
     def test_docker_plan_produces_docker_specific_tools(self):
         plan = {
             "strategy": {"strategy": "DOCKER"},
-            "resources": {"service_name": "", "container_name": "sevus-app", "release_directory": "/opt/sevus/app", "host_port": 30000},
+            "resources": {"service_name": "", "container_name": "launchforge-app", "release_directory": "/opt/launchforge/app", "host_port": 30000},
         }
         tools = diagnostic_tools(plan)
         tool_ids = [t.id for t in tools]
@@ -56,7 +56,7 @@ class TestDoctorToolsOutput(unittest.TestCase):
     def test_native_plan_includes_systemd_and_web_server_tools(self):
         plan = {
             "strategy": {"strategy": "NATIVE"},
-            "resources": {"service_name": "sevus-app", "release_directory": "/opt/sevus/app"},
+            "resources": {"service_name": "launchforge-app", "release_directory": "/opt/launchforge/app"},
         }
         tools = diagnostic_tools(plan)
         tool_ids = [t.id for t in tools]
@@ -73,7 +73,7 @@ class TestDoctorToolsOutput(unittest.TestCase):
             plan = {"strategy": {"strategy": strategy}, "resources": {"service_name": "app", "container_name": "app", "release_directory": "/opt/app", "host_port": 8000}}
             tools = diagnostic_tools(plan)
             tool_ids = [t.id for t in tools]
-            for expected in ["server_baseline", "resource_snapshot", "network_snapshot", "executable_runtime", "filesystem_permissions", "database_cache", "application_health", "dns_resolution", "git_state", "security_access", "seivus_deployment"]:
+            for expected in ["server_baseline", "resource_snapshot", "network_snapshot", "executable_runtime", "filesystem_permissions", "database_cache", "application_health", "dns_resolution", "git_state", "security_access", "launchforge_deployment"]:
                 self.assertIn(expected, tool_ids, f"{expected} must be present for strategy {strategy}")
 
 
@@ -240,7 +240,7 @@ class TestDoctorPayloadOutput(unittest.TestCase):
         mock_plan.plan = {
             "valid": True,
             "strategy": {"strategy": "NATIVE"},
-            "resources": {"deployment_path": "/opt/app", "release_directory": "/opt/app/releases/1", "host_port": 30000, "service_name": "sevus-app"},
+            "resources": {"deployment_path": "/opt/app", "release_directory": "/opt/app/releases/1", "host_port": 30000, "service_name": "launchforge-app"},
             "artifacts": [],
             "errors": [],
         }

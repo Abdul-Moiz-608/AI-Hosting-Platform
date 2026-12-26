@@ -106,7 +106,7 @@ def assign_resources(
     slug = repository_slug(repository_url)
     # Deterministic, collision-safe project identifier used for systemd service
     # names, container names, log identifiers, and all per-project isolation.
-    project_id = f"sevus-{slug}"
+    project_id = f"launchforge-{slug}"
     app_port = _application_port(detection)
     reused = False
 
@@ -116,13 +116,13 @@ def assign_resources(
     else:
         host_port = _allocate_host_port(repository_url, taken_ports)
 
-    base_path = (settings.deployment_base_path or "/opt/sevus").rstrip("/") or "/opt/sevus"
+    base_path = (settings.deployment_base_path or "/opt/launchforge").rstrip("/") or "/opt/launchforge"
     deployment_path = f"{base_path}/{slug}"
     release_id = (commit_sha or "initial")[:12]
     release_root = (settings.deployment_release_root or "releases").strip("/")
     release_directory = f"{deployment_path}/{release_root}/{release_id}"
 
-    network_prefix = (settings.deployment_network_prefix or "sevus").strip("-") or "sevus"
+    network_prefix = (settings.deployment_network_prefix or "launchforge").strip("-") or "launchforge"
     networks = [f"{network_prefix}-edge"]
     volumes = [VolumeMount(name=f"{slug}-data", target=f"{deployment_path}/data")]
     if strategy in (DeploymentStrategy.DOCKER, DeploymentStrategy.DOCKER_COMPOSE):
@@ -135,7 +135,7 @@ def assign_resources(
     domain = (settings.deployment_proxy_domain or "apps.local").strip(". ")
     assignment = ResourceAssignment(
         app_slug=slug,
-        # Deterministic service name: sevus-<project-id>.service.
+        # Deterministic service name: launchforge-<project-id>.service.
         # Installing/updating one project's service affects only that project.
         service_name=project_id,
         # Container name is per-project so Docker projects never collide.

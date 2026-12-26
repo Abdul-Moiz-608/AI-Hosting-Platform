@@ -1,4 +1,4 @@
-# Build context for the Sevus platform image.
+# Build context for the LaunchForge platform image.
 
 # Secrets: .env is injected at runtime via compose env_file, never baked into a layer.
 .env

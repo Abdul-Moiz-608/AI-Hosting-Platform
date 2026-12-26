@@ -174,7 +174,7 @@ def test_different_projects_different_services():
     check("project A has a service name", bool(svc_a))
     check("project B has a service name", bool(svc_b))
     check("service names are different", svc_a != svc_b, f"{svc_a} vs {svc_b}")
-    check("service names follow sevus- prefix", svc_a.startswith("sevus-") and svc_b.startswith("sevus-"),
+    check("service names follow launchforge- prefix", svc_a.startswith("launchforge-") and svc_b.startswith("launchforge-"),
           f"{svc_a}, {svc_b}")
 
     unit_a = f"/etc/systemd/system/{svc_a}.service"

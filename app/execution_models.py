@@ -40,7 +40,7 @@ class RunStatus(str, Enum):
     BLOCKED = "BLOCKED"
     # The run stopped because required environment values are missing. It is
     # distinct from BLOCKED because the user resolves it by entering values in
-    # Sevus and resuming, not by changing the server or the project.
+    # LaunchForge and resuming, not by changing the server or the project.
     NEEDS_ENVIRONMENT = "NEEDS_ENVIRONMENT"
     FAILED = "FAILED"
     SUCCEEDED = "SUCCEEDED"

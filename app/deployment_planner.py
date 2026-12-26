@@ -367,7 +367,7 @@ def _environment_warnings(detection: dict[str, Any], resources: ResourceAssignme
             f"{len(required)} environment variable(s) are required before this application can start: "
             f"{', '.join(required[:10])}"
             f"{f' and {len(required) - 10} more' if len(required) > 10 else ''}. "
-            f"Enter their values in Sevus; they are stored encrypted and written to "
+            f"Enter their values in LaunchForge; they are stored encrypted and written to "
             f"{resources.env_file_path} on the server immediately before startup."
         )
     if secrets:

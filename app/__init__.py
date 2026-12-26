@@ -1,1 +1,1 @@
-"""Sevus application package."""
+"""LaunchForge application package."""

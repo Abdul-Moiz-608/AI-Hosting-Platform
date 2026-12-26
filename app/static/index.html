@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0a0d1a">
-  <title>sevus · AI-powered deployment</title>
+  <title>launchforge · AI-powered deployment</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -22,7 +22,7 @@
     <div class="container-wide nav-inner">
       <a class="brand" href="#" data-route="home">
         <span class="brand-mark">
-          <svg viewBox="0 0 197.993783 195.369898" xmlns="http://www.w3.org/2000/svg" fill="currentColor" role="img" aria-label="Sevus logo">
+          <svg viewBox="0 0 197.993783 195.369898" xmlns="http://www.w3.org/2000/svg" fill="currentColor" role="img" aria-label="LaunchForge logo">
             <g transform="translate(-133.991568,209.804969) scale(0.100000,-0.100000)">
               <path d="M1742 2080 c-399 -105 -537 -612 -247 -905 158 -160 394 -202 598
               -105 92 44 147 107 331 384 181 274 217 315 292 336 223 63 404 -201 263 -382
@@ -40,7 +40,7 @@
             </g>
           </svg>
         </span>
-        <span>Sevus</span>
+        <span>LaunchForge</span>
       </a>
       <div class="nav-links">
         <a class="nav-link" href="#" data-route="home">Home</a>
@@ -74,7 +74,7 @@
           deployed at the<br>
           <span class="gradient-text">speed of thought.</span>
         </h1>
-        <p class="hero-sub">Sevus reads your repository, fingerprints your stack, selects the optimal template, and ships — all without you touching a config file.</p>
+        <p class="hero-sub">LaunchForge reads your repository, fingerprints your stack, selects the optimal template, and ships — all without you touching a config file.</p>
         <div class="hero-actions">
           <button class="button button-primary button-hero" data-route="servers"><i data-lucide="rocket"></i><span>Start Deployment</span></button>
         </div>
@@ -96,7 +96,7 @@
         <div class="feature-card glass-card">
           <div class="feature-icon-wrap" style="--ico-color:#6c63ff"><i data-lucide="github"></i></div>
           <h3>Paste your repo URL</h3>
-          <p>Drop any public or private GitHub URL. Sevus validates access, reads your tree, and begins analysis immediately.</p>
+          <p>Drop any public or private GitHub URL. LaunchForge validates access, reads your tree, and begins analysis immediately.</p>
           <div class="feature-tag">Step 1</div>
         </div>
         <div class="feature-card glass-card">
@@ -355,12 +355,13 @@
               </div>
               <div class="option-badge">Recommended</div>
             </button>
-            <button class="deployment-option" data-strategy="docker">
+            <button class="deployment-option disabled" data-strategy="docker" disabled aria-disabled="true" title="Docker deployment is coming soon">
               <div class="option-icon"><i data-lucide="container"></i></div>
               <div class="option-content">
                 <h4>Docker</h4>
                 <p>Containerized deployment with Docker or Docker Compose</p>
               </div>
+              <div class="option-badge disabled-badge">Coming Soon</div>
             </button>
             <button class="deployment-option disabled" disabled>
               <div class="option-icon"><i data-lucide="cloud-cog"></i></div>

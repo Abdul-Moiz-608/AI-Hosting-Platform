@@ -1,6 +1,5 @@
-declare const require: (moduleName: string) => { createHash: (algorithm: string) => { update: (value: string) => { digest: (encoding: string) => string } } };
 
-const { createHash } = require("node:crypto");
+import { createHash } from "node:crypto";
 
 const MAX_CONTEXT_CHARS = 48_000;
 const MAX_LIST_ITEMS = 100;

@@ -58,7 +58,7 @@ def prevalidate(db, job_id: str, server_id: str | None = None) -> dict:
         return {
             "passed": False,
             "summary": "Generated deployment artifacts failed static validation; no server mutation is allowed.",
-            "owner": "SEIVUS",
+            "owner": "LAUNCHFORGE",
             "checks": [{"name": "generated_artifacts", "passed": False, "detail": "; ".join(artifact_validation["errors"])}],
             "artifactValidation": artifact_validation,
         }
@@ -100,7 +100,7 @@ def collect_evidence(db, job_id: str, server_id: str | None = None, run_id: str 
     port_status = tool_results.get("application_health") or tool_results.get("network_snapshot", "port not declared")
     runtime = tool_results.get("executable_runtime", "") + "\n" + tool_results.get("python_runtime", "") + "\n" + tool_results.get("node_runtime", "")
     permissions = tool_results.get("filesystem_permissions", "release directory not declared")
-    previous = tool_results.get("seivus_deployment", "")
+    previous = tool_results.get("launchforge_deployment", "")
     return redact({
         "exitCode": failure.get("exitCode"), "signal": failure.get("signal"),
         "failedStepId": failure.get("failedStepId"), "failedStepTitle": failure.get("failedStepTitle"),

@@ -1,6 +1,6 @@
 """Regression tests for static site deployment and systemd service validation.
 
-Covers the Seivus deployment failure scenario where a static site's systemd
+Covers the LaunchForge deployment failure scenario where a static site's systemd
 service fails with exit code 3 because the ExecStart command (caddy) is not
 installed on the server, and verifies the fixes:
 
@@ -186,7 +186,7 @@ def test_install_service_unit_validates_execstart():
 def test_missing_executable_detected():
     cmd = _command(STATIC_DETECTION, "INSTALL_SERVICE_UNIT", url="https://github.com/acme/static-site")
     check("install command checks ExecStart", "exec_bin" in cmd and "command -v" in cmd, cmd[:300])
-    check("error message mentions SEVUS_EXEC_MISSING", "SEVUS_EXEC_MISSING" in cmd, cmd[:300])
+    check("error message mentions LAUNCHFORGE_EXEC_MISSING", "LAUNCHFORGE_EXEC_MISSING" in cmd, cmd[:300])
     check("error message tells user to install or add to venv",
           "install" in cmd.lower() and "virtual environment" in cmd.lower(), cmd[:400])
 
@@ -206,7 +206,7 @@ def test_missing_executable_detected():
 
 def test_working_directory_validated():
     cmd = _command(STATIC_DETECTION, "INSTALL_SERVICE_UNIT", url="https://github.com/acme/static-site")
-    check("WorkingDirectory check exists", "SEVUS_WORKDIR_MISSING" in cmd, cmd[:400])
+    check("WorkingDirectory check exists", "LAUNCHFORGE_WORKDIR_MISSING" in cmd, cmd[:400])
     check("WorkingDirectory check tests directory existence",
           "[ ! -d \"$workdir\" ]" in cmd, cmd[:400])
 
@@ -295,7 +295,7 @@ def test_two_projects_independent():
     check("project A has a service name", bool(svc_a))
     check("project B has a service name", bool(svc_b))
     check("service names are different", svc_a != svc_b, f"{svc_a} vs {svc_b}")
-    check("service names follow sevus- prefix", svc_a.startswith("sevus-") and svc_b.startswith("sevus-"),
+    check("service names follow launchforge- prefix", svc_a.startswith("launchforge-") and svc_b.startswith("launchforge-"),
           f"{svc_a}, {svc_b}")
 
     unit_a = f"/etc/systemd/system/{svc_a}.service"
@@ -340,28 +340,28 @@ def test_two_projects_independent():
 def test_actionable_reasons_for_systemd():
     from app.execution_transport import CommandResult
 
-    # SEVUS_EXEC_MISSING
-    result = CommandResult(exit_code=3, stdout="", stderr="SEVUS_EXEC_MISSING: caddy not found")
+    # LAUNCHFORGE_EXEC_MISSING
+    result = CommandResult(exit_code=3, stdout="", stderr="LAUNCHFORGE_EXEC_MISSING: caddy not found")
     reason = _actionable_reason("INSTALL_SERVICE_UNIT", result)
-    check("SEVUS_EXEC_MISSING hint is actionable",
+    check("LAUNCHFORGE_EXEC_MISSING hint is actionable",
           "executable" in reason.lower() or "virtual environment" in reason.lower() or "does not exist" in reason.lower(),
           reason)
 
-    # SEVUS_WORKDIR_MISSING
-    result = CommandResult(exit_code=3, stdout="", stderr="SEVUS_WORKDIR_MISSING: /opt/missing")
+    # LAUNCHFORGE_WORKDIR_MISSING
+    result = CommandResult(exit_code=3, stdout="", stderr="LAUNCHFORGE_WORKDIR_MISSING: /opt/missing")
     reason = _actionable_reason("INSTALL_SERVICE_UNIT", result)
-    check("SEVUS_WORKDIR_MISSING hint is actionable",
+    check("LAUNCHFORGE_WORKDIR_MISSING hint is actionable",
           "WorkingDirectory" in reason or "does not exist" in reason.lower(), reason)
 
-    # SEVUS_ENVFILE_MISSING
-    result = CommandResult(exit_code=3, stdout="", stderr="SEVUS_ENVFILE_MISSING: /opt/.env")
+    # LAUNCHFORGE_ENVFILE_MISSING
+    result = CommandResult(exit_code=3, stdout="", stderr="LAUNCHFORGE_ENVFILE_MISSING: /opt/.env")
     reason = _actionable_reason("INSTALL_SERVICE_UNIT", result)
-    check("SEVUS_ENVFILE_MISSING hint is actionable",
+    check("LAUNCHFORGE_ENVFILE_MISSING hint is actionable",
           "EnvironmentFile" in reason or "does not exist" in reason.lower(), reason)
 
     # systemd service failure
     result = CommandResult(exit_code=3, stdout="",
-                          stderr="Failed to start sevus-demo.service: Unit sevus-demo.service not found.")
+                          stderr="Failed to start launchforge-demo.service: Unit launchforge-demo.service not found.")
     reason = _actionable_reason("START_SERVICE", result)
     check("systemd service failure hint is actionable",
           "diagnostics" in reason.lower() or "journal" in reason.lower() or "failed to start" in reason.lower(),
@@ -426,11 +426,11 @@ def test_valid_absolute_executable_accepted():
     check("command validates ExecStart via command -v", "command -v" in cmd, cmd[:400])
     check("command checks venv locations", "venv_dir/bin/$exec_bin" in cmd or ".venv" in cmd, cmd[:400])
     check("command resolves absolute path", "exec_resolved" in cmd, cmd[:400])
-    check("command blocks on missing exec", "SEVUS_EXEC_MISSING" in cmd, cmd[:400])
+    check("command blocks on missing exec", "LAUNCHFORGE_EXEC_MISSING" in cmd, cmd[:400])
     check("command reports strategy", "Serving strategy:" in cmd, cmd[:400])
     check("command reports project path", "Project path:" in cmd, cmd[:400])
     check("command reports remediation", "Remediation:" in cmd, cmd[:400])
-    check("command only installs after validation", cmd.index("SEVUS_EXEC_MISSING") < cmd.index("install -m 644"), cmd[:500])
+    check("command only installs after validation", cmd.index("LAUNCHFORGE_EXEC_MISSING") < cmd.index("install -m 644"), cmd[:500])
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -440,7 +440,7 @@ def test_valid_absolute_executable_accepted():
 def test_missing_executable_blocks_installation():
     cmd = _command(STATIC_DETECTION, "INSTALL_SERVICE_UNIT", url="https://github.com/acme/static-site")
     check("command checks ExecStart via command -v", "command -v" in cmd, cmd[:400])
-    check("command has SEVUS_EXEC_MISSING marker", "SEVUS_EXEC_MISSING" in cmd, cmd[:400])
+    check("command has LAUNCHFORGE_EXEC_MISSING marker", "LAUNCHFORGE_EXEC_MISSING" in cmd, cmd[:400])
     check("error mentions executable does not exist", "does not exist" in cmd, cmd[:400])
     check("error mentions not executable", "not executable" in cmd, cmd[:400])
     check("error includes remediation guidance", "Remediation:" in cmd, cmd[:400])
@@ -455,7 +455,7 @@ def test_missing_executable_blocks_installation():
 def test_non_executable_path_blocks_installation():
     cmd = _command(STATIC_DETECTION, "INSTALL_SERVICE_UNIT", url="https://github.com/acme/static-site")
     check("command verifies executability", "-x" in cmd, cmd[:400])
-    check("command blocks non-executable paths", "SEVUS_EXEC_MISSING" in cmd, cmd[:400])
+    check("command blocks non-executable paths", "LAUNCHFORGE_EXEC_MISSING" in cmd, cmd[:400])
     check("command checks venv bin directories", "venv_dir/bin/$exec_bin" in cmd or ".venv" in cmd, cmd[:400])
 
 
@@ -485,7 +485,7 @@ def test_systemd_analyze_verify_fails_for_invalid_unit():
     session = FakeSession(
         default=(0, "ok"),
         responses={
-            "SEVUS_EXEC_MISSING": (1, "SEVUS_EXEC_MISSING: caddy not found"),
+            "LAUNCHFORGE_EXEC_MISSING": (1, "LAUNCHFORGE_EXEC_MISSING: caddy not found"),
         },
     )
     plan = _plan(STATIC_DETECTION, url="https://github.com/acme/static-invalid")
@@ -502,18 +502,18 @@ def test_systemd_analyze_verify_fails_for_invalid_unit():
 
 def test_failed_installation_leaves_no_broken_unit():
     cmd = _command(STATIC_DETECTION, "INSTALL_SERVICE_UNIT", url="https://github.com/acme/static-site")
-    # The validation (SEVUS_EXEC_MISSING check) must appear BEFORE the
+    # The validation (LAUNCHFORGE_EXEC_MISSING check) must appear BEFORE the
     # `install -m 644` command in the shell chain.  This guarantees that if
     # validation fails, the unit is never installed.
-    exec_check_pos = cmd.find("SEVUS_EXEC_MISSING")
+    exec_check_pos = cmd.find("LAUNCHFORGE_EXEC_MISSING")
     install_pos = cmd.find("install -m 644")
     check("validation before installation", exec_check_pos < install_pos, cmd[:500])
     # The exit 1 must also be before install.
     exit_pos = cmd.find("exit 1")
     check("exit 1 before install", exit_pos < install_pos, cmd[:500])
     # WorkingDirectory and EnvironmentFile checks also before install.
-    workdir_pos = cmd.find("SEVUS_WORKDIR_MISSING")
-    envfile_pos = cmd.find("SEVUS_ENVFILE_MISSING")
+    workdir_pos = cmd.find("LAUNCHFORGE_WORKDIR_MISSING")
+    envfile_pos = cmd.find("LAUNCHFORGE_ENVFILE_MISSING")
     check("workdir check before install", workdir_pos < install_pos, cmd[:500])
     check("envfile check before install", envfile_pos < install_pos, cmd[:500])
 
@@ -527,7 +527,7 @@ def test_existing_strategies_not_broken():
     native_cmd = _command(PYTHON_DETECTION, "INSTALL_SERVICE_UNIT",
                           strategy="NATIVE", url="https://github.com/acme/python-app")
     check("NATIVE strategy produces install command", "install -m 644" in native_cmd, native_cmd[:300])
-    check("NATIVE strategy validates ExecStart", "SEVUS_EXEC_MISSING" in native_cmd, native_cmd[:300])
+    check("NATIVE strategy validates ExecStart", "LAUNCHFORGE_EXEC_MISSING" in native_cmd, native_cmd[:300])
 
     # DOCKER strategy does not produce systemd commands.
     docker_plan = _plan(NODE_DETECTION, strategy="DOCKER", url="https://github.com/acme/node-app")

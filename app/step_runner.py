@@ -605,7 +605,7 @@ def _install_service_unit(ctx: StepContext) -> str:
         "true; fi && "
         # Block installation if no verified executable was found.
         "if [ -z \"$exec_resolved\" ]; then "
-        "echo \"SEVUS_EXEC_MISSING: Service start command validation failed: '$exec_bin' does not exist "
+        "echo \"LAUNCHFORGE_EXEC_MISSING: Service start command validation failed: '$exec_bin' does not exist "
         "or is not executable. The systemd unit was not installed.\" >&2; "
         "echo \"  Serving strategy: " + str(ctx.strategy) + "\" >&2; "
         "echo \"  Expected start command: $exec_line\" >&2; "
@@ -621,7 +621,7 @@ def _install_service_unit(ctx: StepContext) -> str:
     parts.append(
         "workdir=$(grep -m1 '^WorkingDirectory=' $unit | sed 's/^WorkingDirectory=//') && "
         "if [ -n \"$workdir\" ] && [ ! -d \"$workdir\" ]; then "
-        "echo \"SEVUS_WORKDIR_MISSING: WorkingDirectory '$workdir' does not exist.\" >&2; exit 1; fi"
+        "echo \"LAUNCHFORGE_WORKDIR_MISSING: WorkingDirectory '$workdir' does not exist.\" >&2; exit 1; fi"
     )
 
     # 3. Verify EnvironmentFile exists (lines prefixed with '-' are optional).
@@ -630,7 +630,7 @@ def _install_service_unit(ctx: StepContext) -> str:
         "envfile=$(echo \"$envline\" | sed 's/^EnvironmentFile=-//' | sed 's/^EnvironmentFile=//') && "
         "optional_env=$(echo \"$envline\" | grep -c '^-') && "
         "if [ \"$optional_env\" -eq 0 ] && [ -n \"$envfile\" ] && [ ! -f \"$envfile\" ]; then "
-        "echo \"SEVUS_ENVFILE_MISSING: EnvironmentFile '$envfile' does not exist.\" >&2; exit 1; fi"
+        "echo \"LAUNCHFORGE_ENVFILE_MISSING: EnvironmentFile '$envfile' does not exist.\" >&2; exit 1; fi"
     )
 
     # ── Install only after validation passes ────────────────────────────────
@@ -876,16 +876,16 @@ _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("unsupported class file major version", "invalid target release", "class file has wrong version",
       "requires java", "source option", "release version"),
      "The project was built against the wrong Java release. Declare the version in pom.xml or "
-     "build.gradle so Sevus provisions it."),
+     "build.gradle so LaunchForge provisions it."),
     (("syntaxerror", "cannot find module", "modulenotfounderror", "importerror", "ts1", "ts2"),
      "The project's own source failed to compile. Fix the reported file and line, then retry."),
     # ── systemd / service-startup hints (before generic "not found") ────────
-    (("sevus_exec_missing",),
+    (("launchforge_exec_missing",),
      "Service start command validation failed: the executable does not exist or is not executable. "
      "Install the missing command on the server, or add it to the project's virtual environment."),
-    (("sevus_workdir_missing",),
+    (("launchforge_workdir_missing",),
      "The WorkingDirectory specified by the service unit does not exist on the server."),
-    (("sevus_envfile_missing",),
+    (("launchforge_envfile_missing",),
      "The EnvironmentFile specified by the service unit does not exist on the server."),
     (("failed with result 'exit-code'", "failed to start", "unit .* entered failed state"),
      "The systemd service failed to start. Check the diagnostics below for the journal "
@@ -895,7 +895,7 @@ _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
      "exact exit code and any error messages."),
     (("command not found", "not found", "127"),
      "A command the build needs is not installed on the server. Declare the runtime in the "
-     "repository so Sevus provisions it, or add the tool to the server."),
+     "repository so LaunchForge provisions it, or add the tool to the server."),
 )
 
 
@@ -1054,7 +1054,7 @@ def run_plan(
             result = StepResult(
                 step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk, note=note,
                 actionable_failure_reason=(
-                    "This plan asks for a step this version of Sevus cannot run. Re-plan the "
+                    "This plan asks for a step this version of LaunchForge cannot run. Re-plan the "
                     "deployment so the plan matches the current step library."
                 ),
             )

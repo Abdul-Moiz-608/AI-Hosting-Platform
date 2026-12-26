@@ -1,55 +1,122 @@
-# Sevus — Phase 1: Server Onboarding
+# LaunchForge
 
-This first service registers a VPS **without collecting its password**, generates a dedicated SSH deploy key, creates a short-lived one-time bootstrap token, and gathers basic machine facts after the server runs the bootstrap command.
+**AI-powered one-click deployment for your own servers.**
 
-## Run locally
+LaunchForge connects to your VPS with a single bootstrap command, analyses a
+GitHub repository, builds a deterministic deployment plan, and deploys the
+application natively with systemd + Caddy HTTPS. When a deployment fails, the
+AI Deployment Doctor classifies the failure, applies known safe fixes first,
+and uses AI diagnosis only for unknown problems — always within a fixed
+attempt budget, with rollback to the last healthy release.
+
+> Native deployment is available now. Docker deployment is shown in the
+> dashboard as **Coming Soon**; the Docker backend code is retained and
+> unchanged for a future release.
+
+## Quick start (local, one click)
+
+Windows PowerShell:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# Put that value in VAULT_MASTER_KEY in .env.
-# Set PUBLIC_API_BASE_URL to an externally reachable HTTPS domain before onboarding a VPS.
-# Bind to all interfaces when the API is reached from another machine.
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+git clone https://github.com/Abdul-Moiz-608/AI-Hosting-Platform.git
+Set-Location AI-Hosting-Platform
+.\start.ps1
 ```
 
-## Run the full Sevus stack with Docker Desktop
+Linux/macOS:
 
-With Docker Desktop running, start FastAPI, the worker, Redis, and the AI
-Deployment Doctor together:
+```bash
+git clone https://github.com/Abdul-Moiz-608/AI-Hosting-Platform.git
+cd AI-Hosting-Platform
+./start.sh
+```
+
+The start script creates a virtual environment, installs dependencies,
+generates `.env` with fresh secrets on first run, and starts the dashboard at
+<http://127.0.0.1:8000>. The dashboard asks once for the admin token
+(`ADMIN_TOKEN` in `.env`).
+
+Full stack with Docker Compose (API, worker, Redis, AI Doctor):
 
 ```powershell
 docker compose up -d --build
 docker compose ps
 ```
 
-Open http://localhost:8000. Compose wires the API and worker to the Doctor at
-`http://doctor:8010`; the Doctor is exposed locally at
-http://127.0.0.1:8010/health for verification.
+## Connect a VPS (bootstrap command)
 
-Open http://localhost:8000 locally. For a DigitalOcean VPS, configure a public DNS name
-or HTTPS tunnel/reverse proxy and set `PUBLIC_API_BASE_URL` to that URL. Also allow inbound
-traffic to port 8000 (or, preferably, terminate TLS at a reverse proxy) and add the dashboard
-origin to `CORS_ORIGINS` when it is hosted on a different origin.
+1. Open the dashboard and add your server's IP/hostname and SSH port.
+2. LaunchForge generates a dedicated SSH deploy key and a short-lived,
+   single-use bootstrap token — it never asks for your server password.
+3. Copy the generated command and run it once on the VPS as root/sudo.
+4. The server installs the deploy key, reports its facts (OS, RAM, disk,
+   runtimes), receives a long-lived heartbeat token, and appears as **READY**.
 
-## Pinggy tunnels for deployed apps
+For the VPS to reach a locally running LaunchForge, either set
+`PUBLIC_API_BASE_URL` to an externally reachable HTTPS URL, or keep
+`TUNNEL_AUTO_START=true` so the built-in tunnel provides one.
 
-The reusable `app.tunnels.PinggyTunnel` provider starts a managed SSH tunnel with
-`ssh -p 443 -R0:localhost:<PORT> free.pinggy.io`. Pass the detected application
-port to it only after the application's local health check succeeds. The provider
-captures SSH output, extracts Pinggy's generated HTTPS URL, checks
-`<public-url>/api/health`, and raises `TunnelError` if the URL or health check
-fails. Use `TunnelManager.start_for(deployment_id, tunnel)` and call
-`TunnelManager.stop_for(deployment_id)` when that deployment stops, is cancelled,
-or is replaced.
+## Deploy an application
 
-## Production packages / services to add later
+1. Paste a GitHub repository URL.
+2. LaunchForge detects framework, runtime, package manager, build/start
+   commands, port, services, and required environment variables.
+3. Review the plan and fill in required environment values.
+4. Click **Native** deploy.
+5. Watch live step events, health checks, and the final live URL.
 
-- PostgreSQL + `psycopg[binary]` and Alembic rather than SQLite.
-- A cloud KMS (AWS KMS, Google Cloud KMS, Azure Key Vault, or HashiCorp Vault) for per-server envelope encryption.
-- Redis with Celery or RQ for deploy jobs and retries.
-- Authentication/organizations, audit logs, OpenTelemetry, and Sentry.
+Generated deployment files are created only when missing; existing user files
+are never overwritten.
 
-Never commit `.env`, reveal private keys in a browser, or expose this development server directly to the Internet.
+## Architecture
+
+| Part | Technology | Purpose |
+| --- | --- | --- |
+| Dashboard + API | Python, FastAPI, static HTML/CSS/JS | Servers, repositories, plans, deployments, events |
+| Deployment engine | Python, Paramiko SSH, systemd, Caddy | Native execution on the VPS, health checks, rollback |
+| Queue | Redis (in-memory fallback locally) | Deployment jobs |
+| Database | SQLite locally, PostgreSQL via `DATABASE_URL` | Servers, jobs, plans, runs, events |
+| AI Deployment Doctor | TypeScript service | Bounded diagnosis, policy gate, remediation, audit trail |
+| AI providers | Groq (analysis), Kimi (doctor) | Only for ambiguous/unknown cases |
+
+## Configuration
+
+Copy `.env.example` to `.env` for manual setup. Key variables:
+
+| Variable | Purpose |
+| --- | --- |
+| `VAULT_MASTER_KEY` | Encrypts stored SSH private keys (required) |
+| `ADMIN_TOKEN` | Protects dashboard/API routes when set |
+| `DOCTOR_SHARED_TOKEN` | Authenticates API to Doctor calls |
+| `PUBLIC_API_BASE_URL` | External HTTPS URL the VPS uses to reach LaunchForge |
+| `TUNNEL_AUTO_START` | Start the public tunnel automatically (local use) |
+| `DATABASE_URL` | SQLite by default; PostgreSQL for production |
+| `REDIS_URL` | Job queue; empty selects the in-memory queue |
+| `GROQ_API_KEY` | Optional AI repository analysis |
+| `KIMI_API_KEY` | Optional AI Doctor diagnosis |
+| `DOCTOR_URL` | AI Deployment Doctor service URL |
+
+Never commit `.env`, private keys, or tokens.
+
+## Tests
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+$env:VAULT_MASTER_KEY = python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+python -m pytest tests -q
+
+Set-Location ai-deployment-doctor
+npm install
+npm test
+```
+
+## Current status and limitations
+
+- Native deployment path is the supported release path.
+- Docker deployment backend is retained but disabled in the UI (Coming Soon).
+- Final end-to-end verification requires a real VPS IP and, for HTTPS, a
+  domain pointing at that server.
+- For multi-user production hosting, add user accounts/organisations and run
+  PostgreSQL + Redis; the current admin token is single-operator protection.

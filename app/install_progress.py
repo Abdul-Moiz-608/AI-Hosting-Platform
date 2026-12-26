@@ -32,8 +32,8 @@ from typing import Iterable
 logger = logging.getLogger(__name__)
 
 # Emitted by the install commands themselves when the manifest makes a total
-# knowable before the install starts: "SEVUS_INSTALL_TOTAL python 42".
-TOTAL_MARKER = "SEVUS_INSTALL_TOTAL"
+# knowable before the install starts: "LAUNCHFORGE_INSTALL_TOTAL python 42".
+TOTAL_MARKER = "LAUNCHFORGE_INSTALL_TOTAL"
 
 # A package name never needs more than this, and the cap keeps a hostile log line
 # out of the event stream.
@@ -312,8 +312,8 @@ def total_marker(scope: str, expression: str) -> str:
     than reporting a percentage against a made-up total.
     """
     return (
-        f"sevus_total=$({expression} 2>/dev/null || echo 0); "
-        f'case "${{sevus_total:-0}}" in ""|0|*[!0-9]*) : ;; '
+        f"launchforge_total=$({expression} 2>/dev/null || echo 0); "
+        f'case "${{launchforge_total:-0}}" in ""|0|*[!0-9]*) : ;; '
         f"*) printf '%s %s %s\\n' {shlex.quote(TOTAL_MARKER)} {shlex.quote(scope)} "
-        f'"$sevus_total" ;; esac'
+        f'"$launchforge_total" ;; esac'
     )

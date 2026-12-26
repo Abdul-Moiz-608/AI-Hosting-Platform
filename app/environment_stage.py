@@ -110,10 +110,10 @@ def validate_environment(db, plan: dict[str, Any], repository_url: str) -> Envir
     for name in sorted(provided - known):
         variables.append(EnvVariableSchema(
             name=name, required=False, confidence=Confidence.HIGH.value,
-            sources=[{"kind": "user", "location": "Sevus", "confidence": Confidence.HIGH.value,
-                      "detail": "added manually in Sevus"}],
+            sources=[{"kind": "user", "location": "LaunchForge", "confidence": Confidence.HIGH.value,
+                      "detail": "added manually in LaunchForge"}],
             is_secret=is_secret_name(name),
-            description="Added manually in Sevus; not found by repository discovery.",
+            description="Added manually in LaunchForge; not found by repository discovery.",
             provided=True, secret_ref=references.get(name, ""),
             label=env_name_to_label(name),
         ))
@@ -132,7 +132,7 @@ def validate_environment(db, plan: dict[str, Any], repository_url: str) -> Envir
         report.error = (
             f"{len(missing)} required environment variable(s) have no value: {', '.join(missing[:10])}"
             f"{f' and {len(missing) - 10} more' if len(missing) > 10 else ''}. "
-            "The deployment stopped before the application was started. Enter the values in Sevus and "
+            "The deployment stopped before the application was started. Enter the values in LaunchForge and "
             "resume; they are stored encrypted and are never written to a log or an event."
         )
     logger.info(
@@ -284,8 +284,8 @@ _CAUSE_RULES: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
          "undefined environment", "settings.env", "validationerror"),
         "The application stopped because a configuration value it needs is missing or empty.",
         (
-            "Check the environment variables listed above and enter the missing values in Sevus.",
-            "Add a .env.example to the repository so Sevus can discover the full schema.",
+            "Check the environment variables listed above and enter the missing values in LaunchForge.",
+            "Add a .env.example to the repository so LaunchForge can discover the full schema.",
         ),
     ),
     (
@@ -317,7 +317,7 @@ _CAUSE_RULES: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
         "The application was built or started against an incompatible runtime version.",
         (
             "Declare the runtime version in the repository (.python-version, .nvmrc, pom.xml, go.mod) "
-            "so Sevus provisions it.",
+            "so LaunchForge provisions it.",
             "Retry the deployment; the runtime step installs and verifies the declared version.",
         ),
     ),
@@ -329,7 +329,7 @@ _CAUSE_RULES: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...]], ...] = (
         "A configuration value is present but not valid, or points at something unreachable.",
         (
             "Check the values of the connection strings and credentials above, then re-enter the "
-            "corrected value in Sevus.",
+            "corrected value in LaunchForge.",
             "Confirm any backing service the application connects to is running and reachable from "
             "this server.",
         ),
@@ -438,7 +438,7 @@ def diagnose_health(
                 f"{summary} The application's logs name {', '.join(mentioned[:5])}, which "
                 f"{'is' if len(mentioned) == 1 else 'are'} part of its environment schema."
             ).strip()
-            detail.insert(0, f"Set or correct {', '.join(mentioned[:5])} in Sevus and resume.")
+            detail.insert(0, f"Set or correct {', '.join(mentioned[:5])} in LaunchForge and resume.")
         if environment.missing:
             likely = "missing_env"
             detail.insert(0, (

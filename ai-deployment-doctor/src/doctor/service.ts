@@ -39,7 +39,7 @@ export class DoctorService {
     const trail = new AuditTrail(request);
     const evidence: EvidenceBundle[] = [];
     // Preserve whether a manifest was supplied; the bounded context normalizes
-    // absent lists to [], which must not become a false Sevus artifact finding.
+    // absent lists to [], which must not become a false LaunchForge artifact finding.
     const audit = auditDeployment({ ...context, transferManifest: request.transferManifest, plan: (request.plan ?? undefined) as Record<string, unknown> | undefined });
     trail.record("doctor.started", "STARTED");
     await notify("STARTED");

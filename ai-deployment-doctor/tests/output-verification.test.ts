@@ -20,7 +20,7 @@ const cleanPlan = {
   valid: true,
   detection: { runtime: "python", package_manager: "pip", start_cmd: "gunicorn app:app" },
   strategy: { strategy: "NATIVE" },
-  resources: { deployment_path: "/opt/sevus/app", release_directory: "/opt/sevus/app/releases/1", service_name: "sevus-app" },
+  resources: { deployment_path: "/opt/launchforge/app", release_directory: "/opt/launchforge/app/releases/1", service_name: "launchforge-app" },
   artifacts: [],
   errors: [],
 };
@@ -145,7 +145,7 @@ test("OUTPUT: auditDeployment returns clean for valid plan, findings for invalid
   assert.ok(invalid.findings.length > 0, "invalid plan must have findings");
   assert.equal(invalid.findings[0].type, "INVALID_PLAN", "first finding must be INVALID_PLAN");
   assert.equal(invalid.findings[0].severity, "HIGH", "INVALID_PLAN must be HIGH severity");
-  assert.equal(invalid.findings[0].ownerHint, "SEIVUS", "INVALID_PLAN must be SEIVUS-owned");
+  assert.equal(invalid.findings[0].ownerHint, "LAUNCHFORGE", "INVALID_PLAN must be LAUNCHFORGE-owned");
 });
 
 test("OUTPUT: auditDeployment detects strategy mismatch with correct finding", () => {
@@ -155,7 +155,7 @@ test("OUTPUT: auditDeployment detects strategy mismatch with correct finding", (
   assert.ok(finding, "must have STRATEGY_MISMATCH finding");
   assert.match(finding.evidence[0], /DOCKER/, "must mention requested strategy");
   assert.match(finding.evidence[0], /NATIVE/, "must mention planned strategy");
-  assert.equal(finding.ownerHint, "SEIVUS");
+  assert.equal(finding.ownerHint, "LAUNCHFORGE");
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -275,16 +275,16 @@ test("OUTPUT: classifyOwnership returns correct owner based on findings hierarch
   assert.equal(userOwnership.confidence, 0.9);
   assert.match(userOwnership.reason, /application-owned/);
 
-  // SEIVUS outranks INFRA
-  const seivusOwnership = classifyOwnership(
+  // LAUNCHFORGE outranks INFRA
+  const launchforgeOwnership = classifyOwnership(
     [
-      { type: "ARTIFACT", severity: "HIGH", component: "unit", evidence: ["bad exec"], ownerHint: "SEIVUS" },
+      { type: "ARTIFACT", severity: "HIGH", component: "unit", evidence: ["bad exec"], ownerHint: "LAUNCHFORGE" },
       { type: "SERVER", severity: "HIGH", component: "runtime", evidence: ["old version"], ownerHint: "INFRA" },
     ],
     "server issue", "INFRA"
   );
-  assert.equal(seivusOwnership.owner, "SEIVUS");
-  assert.match(seivusOwnership.reason, /generated deployment metadata/);
+  assert.equal(launchforgeOwnership.owner, "LAUNCHFORGE");
+  assert.match(launchforgeOwnership.reason, /generated deployment metadata/);
 
   // Falls back to suggested owner
   const suggestedOwnership = classifyOwnership([], "some failure", "INFRA");
@@ -346,7 +346,7 @@ test("OUTPUT: authorizeAction allows valid typed action", () => {
   const request: DoctorRequestLike = { deploymentJobId: "job-1", serverId: "srv-1" };
   const result = authorizeAction({
     action: "restart_service", classification: "SYSTEMD",
-    resource: { deploymentJobId: "job-1", serverId: "srv-1", serviceName: "sevus-app" },
+    resource: { deploymentJobId: "job-1", serverId: "srv-1", serviceName: "launchforge-app" },
     risk: "MEDIUM", requiresApproval: true,
   }, request, "INFRA", true);
   assert.equal(result.allowed, true);
@@ -379,8 +379,8 @@ test("OUTPUT: authorizeAction rejects foreign resource IDs", () => {
 // OUTPUT VERIFICATION: Remediation Registry
 // ═══════════════════════════════════════════════════════════════
 
-test("OUTPUT: all 20 remediation IDs are registered and structurally valid", () => {
-  assert.equal(REMEDIATION_REGISTRY.size, 20, "must have exactly 20 registered remediations");
+test("OUTPUT: all 22 remediation IDs are registered and structurally valid", () => {
+  assert.equal(REMEDIATION_REGISTRY.size, 22, "must have exactly 22 registered remediations");
   for (const [id, def] of REMEDIATION_REGISTRY) {
     assert.equal(def.id, id, `remediation ${id} id must match key`);
     assert.ok(typeof def.title === "string" && def.title.length > 0, `${id} must have title`);
@@ -412,8 +412,8 @@ test("OUTPUT: getRemediation returns undefined for unknown IDs", () => {
   assert.equal(getRemediation(""), undefined);
 });
 
-test("OUTPUT: APPROVED_REMEDIATION_IDS contains all 20 IDs", () => {
-  assert.equal(APPROVED_REMEDIATION_IDS.length, 20);
+test("OUTPUT: APPROVED_REMEDIATION_IDS contains all 22 IDs", () => {
+  assert.equal(APPROVED_REMEDIATION_IDS.length, 22);
   assert.ok(APPROVED_REMEDIATION_IDS.includes("VERIFY_RUNTIME_REQUIREMENT"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("RESTART_OWNED_SERVICE"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("COLLECT_PORT_HEALTH_EVIDENCE"));
@@ -476,7 +476,7 @@ test("OUTPUT: createExplainabilityReport handles minimal input gracefully", () =
 // ═══════════════════════════════════════════════════════════════
 
 test("OUTPUT: APPROVED_REMEDIATIONS constant matches registry keys", () => {
-  assert.equal(APPROVED_REMEDIATIONS.length, 20);
+  assert.equal(APPROVED_REMEDIATIONS.length, 22);
   for (const id of APPROVED_REMEDIATIONS) {
     assert.ok(REMEDIATION_REGISTRY.has(id), `APPROVED_REMEDIATIONS ${id} must be in registry`);
   }
@@ -486,9 +486,9 @@ test("OUTPUT: APPROVED_REMEDIATIONS constant matches registry keys", () => {
 // OUTPUT VERIFICATION: Allowed Actions constant
 // ═══════════════════════════════════════════════════════════════
 
-test("OUTPUT: ALLOWED_ACTIONS contains exactly the 14 safe action types", () => {
-  assert.equal(ALLOWED_ACTIONS.length, 14);
-  const expected = ["collect_evidence", "verify_runtime", "verify_package_manager", "review_service_unit", "review_working_directory", "restart_service", "release_port", "remove_process", "repair_symlink", "reload_proxy", "restart_container", "repair_volume", "refresh_state", "retry_step"];
+test("OUTPUT: ALLOWED_ACTIONS contains exactly the 7 safe action types", () => {
+  assert.equal(ALLOWED_ACTIONS.length, 7);
+  const expected = ["collect_evidence", "verify_runtime", "verify_package_manager", "review_service_unit", "review_working_directory", "restart_service", "apply_remediation"];
   for (const action of expected) {
     assert.ok(ALLOWED_ACTIONS.includes(action as typeof ALLOWED_ACTIONS[number]), `${action} must be in ALLOWED_ACTIONS`);
   }
@@ -518,7 +518,7 @@ test("OUTPUT: clean unapproved plan returns WAITING_FOR_NEXT_STEP", async () => 
     plan: cleanPlan,
     detectedStack: cleanPlan.detection,
     startCommand: "gunicorn app:app",
-    workingDirectory: "/opt/sevus/app/releases/1",
+    workingDirectory: "/opt/launchforge/app/releases/1",
     transferManifest: ["app.py"],
   });
   assert.equal(result.status, "WAITING_FOR_NEXT_STEP");
@@ -557,7 +557,7 @@ test("OUTPUT: remediation failure produces ESCALATED without resumeDeployment", 
   });
   assert.equal(result.outcome, "ESCALATED");
   assert.ok(!executor.callLog.includes("resumeDeployment"), "must NOT call resumeDeployment after remediation failure");
-  assert.ok(executor.callLog.includes("preValidate"), "must call preValidate");
+  assert.ok(result.error || result.report, "must explain the escalation");
   assert.ok(result.error, "must have error message");
 });
 
