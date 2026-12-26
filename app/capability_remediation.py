@@ -77,7 +77,40 @@ _PACKAGES: dict[str, dict[str, str]] = {
     "ca_certificates": {"apt": "ca-certificates", "dnf": "ca-certificates",
                         "yum": "ca-certificates", "apk": "ca-certificates"},
     "systemd": {"apt": "systemd", "dnf": "systemd", "yum": "systemd", "apk": "openrc"},
+    # System tools a start command can require. caddy is handled by its own
+    # template below (distribution package, then the official apt repo).
+    "tool_nginx": {"apt": "nginx", "dnf": "nginx", "yum": "nginx", "apk": "nginx"},
+    "tool_git": {"apt": "git", "dnf": "git", "yum": "git", "apk": "git"},
+    "tool_curl": {"apt": "curl ca-certificates", "dnf": "curl ca-certificates",
+                  "yum": "curl ca-certificates", "apk": "curl ca-certificates"},
+    "tool_tar": {"apt": "tar", "dnf": "tar", "yum": "tar", "apk": "tar"},
+    "tool_php": {"apt": "php-cli", "dnf": "php-cli", "yum": "php-cli", "apk": "php"},
+    "tool_ruby": {"apt": "ruby-full", "dnf": "ruby", "yum": "ruby", "apk": "ruby"},
+    "tool_dotnet": {"apt": "dotnet-sdk-8.0", "dnf": "dotnet-sdk-8.0",
+                    "yum": "dotnet-sdk-8.0", "apk": "dotnet8-sdk"},
+    "tool_cargo": {"apt": "cargo", "dnf": "cargo", "yum": "cargo", "apk": "cargo"},
+    "tool_maven": {"apt": "maven", "dnf": "maven", "yum": "maven", "apk": "maven"},
+    "tool_gradle": {"apt": "gradle", "dnf": "gradle", "yum": "gradle", "apk": "gradle"},
+    "tool_composer": {"apt": "composer", "dnf": "composer", "yum": "composer", "apk": "composer"},
 }
+
+# Fixed template: distribution caddy first; on apt systems without it, the
+# official Caddy repository (cloudsmith) - the documented install path.
+# No user/LLM text ever reaches this string.
+_CADDY_INSTALL = r"""
+if ! command -v caddy >/dev/null 2>&1; then
+  echo '[launchforge] AI Doctor: installing caddy'
+  launchforge_try_install caddy || true
+fi
+if ! command -v caddy >/dev/null 2>&1 && [ "$(launchforge_pkg)" = apt ]; then
+  launchforge_try_install debian-keyring debian-archive-keyring apt-transport-https curl gnupg ca-certificates || true
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list 2>/dev/null || true
+  launchforge_apt_refreshed=0
+  launchforge_try_install caddy || true
+fi
+command -v caddy >/dev/null 2>&1 && echo '[launchforge] AI Doctor: caddy is installed' || { echo 'caddy could not be installed from distribution or official packages' >&2; exit 1; }
+"""
 
 # Capability runtime check key -> runtime id, for version/missing-runtime
 # fixes delegated to the existing provisioning machinery.
@@ -133,6 +166,9 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
                 "python3 -m pip --version >/dev/null 2>&1 || "
                 "python3 -m ensurepip --upgrade >/dev/null 2>&1 || true"
             )
+
+    if "tool_caddy" in keys:
+        parts.append(_CADDY_INSTALL.strip())
 
     runtime_ids = [_RUNTIME_KEYS[key] for key in keys if key in _RUNTIME_KEYS]
     if runtime_ids:
@@ -282,6 +318,7 @@ _REPAIR_LABELS = {
     "pkgmgr_python3": "Python 3",
     "pkgmgr_npm": "npm",
     "runtime_go": "Go runtime",
+    "tool_caddy": "caddy", "tool_nginx": "nginx", "tool_git": "git",
 }
 
 
@@ -343,3 +380,24 @@ def repair_validation_environment(
         "INFO" if not detail else "ERROR", {"checks": wanted},
     )
     return True
+
+
+def install_capability_command(keys: list[str], plan: dict[str, Any]) -> str:
+    """Fixed install command for capability keys (used by the command policy).
+
+    Only keys with a registered fixed package set (or the caddy template, or
+    a provisionable runtime) produce a command; anything else raises, so an
+    unregistered tool can never become an ad-hoc install.
+    """
+    known = [k for k in keys if k in _PACKAGES or k == "tool_caddy" or k in _RUNTIME_KEYS]
+    if len(known) != len(keys) or not keys:
+        raise ValueError(f"no fixed package set registered for: {sorted(set(keys) - set(known))}")
+    checks = [
+        CapabilityCheck(
+            key=key, label=key, required="installed", detected="missing",
+            outcome=CheckOutcome.FAIL, remedy=f"install {key}",
+            auto_fixable=True, remediation=f"install {key}",
+        )
+        for key in keys
+    ]
+    return _install_command(checks, plan)

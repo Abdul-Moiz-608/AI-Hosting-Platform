@@ -725,7 +725,12 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
   const detail = document.querySelector('#doctor-status-detail');
   if (title) title.textContent = DOCTOR_STATUS_LABELS[doctor.status] || doctor.status;
   if (badge) badge.textContent = doctor.status.replaceAll('_', ' ');
-  if (detail) detail.textContent = doctor.detail || 'The doctor is processing this deployment job.';
+  // Backend detail carries the precise reason (e.g. connection refused at
+  // DOCTOR_URL); only fall back to generic text when it is missing.
+  const fallbackDetail = doctor.status === 'UNAVAILABLE'
+    ? 'AI Doctor is not running. Start LaunchForge with start.ps1 (Windows) or ./start.sh (Linux/macOS) so the Doctor starts with the API, then retry. Deployment continues without the Doctor.'
+    : 'The doctor is processing this deployment job.';
+  if (detail) detail.textContent = doctor.detail || fallbackDetail;
   const report = document.querySelector('#doctor-report');
   if (report && doctor.report) {
     const next = doctor.report.nextAction || 'Review the deployment report.';
@@ -1708,7 +1713,7 @@ function appendDoctorLog(doctor) {
   const marker = `${doctor.updated_at || ''}|${doctor.status}|${doctor.detail || ''}`;
   if (marker === doctorLogMarker) return;
   doctorLogMarker = marker;
-  const terminal = ['FAILED', 'ESCALATED', 'USER_ACTION_REQUIRED'].includes(doctor.status);
+  const terminal = ['FAILED', 'ESCALATED', 'USER_ACTION_REQUIRED', 'UNAVAILABLE'].includes(doctor.status);
   appendLog({
     created_at: doctor.updated_at,
     type: `doctor.${doctor.status.toLowerCase()}`,

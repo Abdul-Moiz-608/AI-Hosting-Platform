@@ -71,6 +71,9 @@ echo "dotnet=$(dotnet --version 2>/dev/null | head -n1)"
 echo "git=$(git --version 2>/dev/null | grep -o '[0-9][0-9.]*' | head -n1)"
 echo "systemd=$( (command -v systemctl >/dev/null 2>&1 && echo present) || echo '')"
 echo "curl=$( (command -v curl >/dev/null 2>&1 && echo present) || echo '')"
+echo "caddy=$( (command -v caddy >/dev/null 2>&1 && echo present) || echo '')"
+echo "nginx=$( (command -v nginx >/dev/null 2>&1 && echo present) || echo '')"
+echo "git_tool=$( (command -v git >/dev/null 2>&1 && echo present) || echo '')"
 echo "tar=$( (command -v tar >/dev/null 2>&1 && echo present) || echo '')"
 echo "gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"
 echo "pkg=$( (command -v apt-get >/dev/null 2>&1 && echo apt) || (command -v dnf >/dev/null 2>&1 && echo dnf) || (command -v yum >/dev/null 2>&1 && echo yum) || (command -v apk >/dev/null 2>&1 && echo apk) || echo '')"
@@ -135,6 +138,9 @@ def _check(
 AUTO_FIXABLE_KEYS = frozenset({
     "pkgmgr_pip3", "pkgmgr_npm", "pkgmgr_python3", "python_venv",
     "tar", "curl", "ca_certificates", "systemd", "release_permissions",
+    "tool_caddy", "tool_nginx", "tool_git", "tool_curl", "tool_tar",
+    "tool_php", "tool_ruby", "tool_dotnet", "tool_cargo", "tool_maven",
+    "tool_gradle", "tool_composer",
 })
 # Runtime checks the provisioning step can bring up to the declared version
 # (or install outright, for bun/deno whose registry entry has no packages).
@@ -229,6 +235,51 @@ def _runtime_check(runtime: ResolvedRuntime, facts: dict[str, str]) -> Capabilit
                 f"{detected}. Install {spec.label} {runtime.major} or newer, then retry.",
             )
     return _check(key, f"{spec.label} runtime", required, detected, True)
+
+
+
+def _required_system_tools(plan: dict[str, Any], detection: dict[str, Any]) -> list[str]:
+    """Executables the approved plan's start command needs on the host.
+
+    A static site's generated start command is `caddy file-server ...`, so
+    caddy is a host requirement even though a static runtime needs no
+    toolchain.  Checking it here - where the Doctor installs it - prevents
+    the INSTALL_SERVICE_UNIT step from discovering it missing at the end.
+    """
+    try:
+        from .command_policy import KNOWN_SYSTEM_TOOLS, VENV_TOOLS
+    except ImportError:
+        from command_policy import KNOWN_SYSTEM_TOOLS, VENV_TOOLS
+    import shlex as _shlex
+    candidates: list[str] = []
+    start = str(detection.get("start_cmd") or "").strip()
+    if start:
+        try:
+            candidates.append(_shlex.split(start)[0])
+        except (ValueError, IndexError):
+            pass
+    runtime = str(detection.get("runtime") or "").strip().lower()
+    if runtime in {"static", "static html", "html", "none"} and not start:
+        candidates.append("caddy")
+    for artifact in plan.get("artifacts") or []:
+        if not isinstance(artifact, dict):
+            continue
+        content = str(artifact.get("content") or "")
+        for line in content.splitlines():
+            if line.startswith("ExecStart="):
+                tokens = line[len("ExecStart="):].split()
+                if tokens:
+                    first = tokens[0].rsplit("/", 1)[-1]
+                    if first in {"env", "sh", "bash"} and len(tokens) > 1:
+                        candidates.append(tokens[1])
+                    else:
+                        candidates.append(tokens[0])
+    tools: list[str] = []
+    for candidate in candidates:
+        tool = candidate.rsplit("/", 1)[-1].strip()
+        if tool in KNOWN_SYSTEM_TOOLS and tool not in VENV_TOOLS and tool not in tools:
+            tools.append(tool)
+    return tools
 
 
 def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[CapabilityCheck]:
@@ -368,6 +419,34 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
             "automatically; if this image cannot run it, use a systemd-based image instead.",
             auto_fixable=_fixable("systemd", facts), remediation="install systemd",
         ))
+
+    # ── System tools the start command needs (e.g. caddy for static) ────
+    if "DOCKER" not in strategy:
+        try:
+            from .command_policy import KNOWN_SYSTEM_TOOLS as _TOOLS
+        except ImportError:
+            from command_policy import KNOWN_SYSTEM_TOOLS as _TOOLS
+        _probe_for = {"caddy": "caddy", "nginx": "nginx", "git": "git_tool",
+                      "curl": "curl", "tar": "tar", "php": "php", "ruby": "ruby",
+                      "bundle": "ruby", "dotnet": "dotnet", "cargo": "cargo",
+                      "mvn": "mvn", "gradle": "gradle", "composer": "composer",
+                      "node": "node", "npm": "npm", "python3": "python3",
+                      "python": "python3", "pip3": "pip3", "pip": "pip3",
+                      "java": "java", "go": "go", "systemctl": "systemd"}
+        for tool in _required_system_tools(plan, detection):
+            key = _TOOLS[tool]
+            if any(c.key == key for c in checks):
+                continue
+            probe_key = _probe_for.get(tool, tool)
+            present = bool(facts.get(probe_key))
+            checks.append(_check(
+                key, f"{tool} executable", "installed",
+                facts.get(probe_key, ""), present,
+                f"The start command needs '{tool}', which is not installed yet. "
+                "LaunchForge installs it automatically from the distribution packages.",
+                auto_fixable=_fixable(key, facts),
+                remediation=f"install {tool}",
+            ))
 
     # ── Ports the plan publishes ──────────────────────────────────────────
     listening = _listening_ports(facts.get("listening", ""))

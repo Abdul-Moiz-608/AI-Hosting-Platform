@@ -163,19 +163,13 @@ def apply_remediation(db, job_id: str, remediation_id: str, server_id: str | Non
     strategy = str((record.plan.get("strategy") or {}).get("strategy") or "NATIVE").upper()
     session = connect(server)
     try:
-        if remediation_id == "RELEASE_STALE_PORT":
-            if not port:
-                return {"succeeded": False, "summary": "No port is declared in the deployment plan.", "remediationId": remediation_id}
-            fuser_cmd = f"(fuser -k {port}/tcp 2>/dev/null || ss -K sport = :{port} 2>/dev/null || true)"
-            result = session.run(fuser_cmd, timeout=15, privileged=True)
-            return {"succeeded": result.ok, "summary": f"Attempted to release port {port}." if result.ok else f"Could not release port {port}.", "remediationId": remediation_id}
-        if remediation_id == "REMOVE_STALE_PROCESS":
-            if not service and not container:
-                return {"succeeded": False, "summary": "No service or container is declared in the plan.", "remediationId": remediation_id}
-            target = container if "DOCKER" in strategy else service
-            kill_cmd = f"pkill -f {shlex.quote(target)} 2>/dev/null || true"
-            result = session.run(kill_cmd, timeout=15, privileged=True)
-            return {"succeeded": result.ok, "summary": f"Attempted to stop stale process for {target}.", "remediationId": remediation_id}
+        if remediation_id in {"RELEASE_STALE_PORT", "REMOVE_STALE_PROCESS"}:
+            # Strict policy: LaunchForge never kills a process it does not own.
+            # A port/process conflict is reported with the exact user action.
+            return {"succeeded": False, "remediationId": remediation_id, "summary": (
+                "Refused by strict policy: LaunchForge never kills unknown processes. "
+                "Stop the process using the assigned port, or re-plan for a different "
+                "port, then retry.")}
         if remediation_id == "RELOAD_REVERSE_PROXY":
             result = session.run("nginx -t 2>/dev/null && nginx -s reload 2>/dev/null || systemctl reload nginx 2>/dev/null || systemctl reload caddy 2>/dev/null || true", timeout=30, privileged=True)
             return {"succeeded": result.ok, "summary": "Attempted to reload the reverse proxy configuration.", "remediationId": remediation_id}

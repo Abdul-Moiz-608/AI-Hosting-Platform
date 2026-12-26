@@ -663,6 +663,20 @@ def _install_service_unit(ctx: StepContext) -> str:
     normalize += " && unit=\"$unit_norm\""
     parts.append(normalize)
 
+    # Last-resort static serving: capability remediation installs caddy, but
+    # if it is still absent (no package source reachable) and python3 exists,
+    # serve the same directory with python's http.server on the same port
+    # instead of failing the deployment. Only the normalized copy changes.
+    if ctx.host_port:
+        parts.append(
+            "if grep -q '^ExecStart=.*caddy' $unit && ! command -v caddy >/dev/null 2>&1 "
+            "&& command -v python3 >/dev/null 2>&1; then "
+            "pybin=$(command -v python3) && "
+            f"sed -i \"s|^ExecStart=.*|ExecStart=$pybin -m http.server {int(ctx.host_port)} --bind 0.0.0.0|\" $unit && "
+            "echo 'AI Doctor: caddy unavailable - serving this static site with python3 http.server "
+            f"on port {int(ctx.host_port)} instead'; fi"
+        )
+
     # ── Validate BEFORE installing ──────────────────────────────────────────
     # All validation runs against the unit file in the release directory.  The
     # unit is only installed after every check passes, so a failure never leaves
@@ -706,8 +720,8 @@ def _install_service_unit(ctx: StepContext) -> str:
         "echo \"  Expected start command: $exec_line\" >&2; "
         "echo \"  Missing executable: $exec_bin\" >&2; "
         "echo \"  Project path: " + str(ctx.release) + "\" >&2; "
-        "echo \"  Remediation: install '$exec_bin' on the server, or add it to the project's virtual "
-        "environment (e.g. pip install $exec_bin in .venv).\" >&2; "
+        "echo \"  Remediation: the AI Doctor installs known system tools automatically; "
+        "an unknown executable must be added to the project.\" >&2; "
         "exit 1; fi && "
         "echo \"ExecStart command verified: $exec_resolved\""
     )
@@ -1001,7 +1015,8 @@ _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     # ── systemd / service-startup hints (before generic "not found") ────────
     (("launchforge_exec_missing",),
      "Service start command validation failed: the executable does not exist or is not executable. "
-     "Install the missing command on the server, or add it to the project's virtual environment."),
+     "Known system tools are installed automatically by the AI Doctor; an unknown executable "
+     "must be added to the project or the start command corrected."),
     (("launchforge_workdir_missing",),
      "The WorkingDirectory specified by the service unit does not exist on the server."),
     (("launchforge_envfile_missing",),
@@ -1233,7 +1248,9 @@ def run_plan(
         })
 
         attempt, outcome = 0, None
-        while attempt < max_attempts:
+        remediation_rounds = 0
+        tried_remediations: set[str] = set()
+        while True:
             attempt += 1
             reporter = InstallProgressReporter() if step_id in _PROGRESS_STEPS else None
 
@@ -1320,6 +1337,71 @@ def run_plan(
                     "exit_code": command_result.exit_code,
                 })
                 continue
+            # AI Doctor: classify the failure; an infrastructure cause with an
+            # approved remediation is fixed from the fixed command library
+            # (strict policy: ID + typed params only, never shell text) and
+            # the step is retried in the same run. Bounded: max 2 rounds,
+            # each distinct remediation once. User-code causes never enter.
+            if not command_result.cancelled and remediation_rounds < 2:
+                try:
+                    from .command_policy import (
+                        PolicyViolation, audit_entry, classify_failure,
+                        render_command, validate_request,
+                    )
+                except ImportError:
+                    from command_policy import (
+                        PolicyViolation, audit_entry, classify_failure,
+                        render_command, validate_request,
+                    )
+                diagnosis = classify_failure(
+                    step_id, f"{command_result.stdout}\n{command_result.stderr}", plan)
+                signature = (
+                    f"{diagnosis.remediation_id}:{sorted(diagnosis.params.items())}"
+                    if diagnosis and diagnosis.remediation_id else ""
+                )
+                if diagnosis and diagnosis.remediation_id and signature not in tried_remediations:
+                    try:
+                        spec, params = validate_request(diagnosis.request())
+                    except PolicyViolation as violation:
+                        notify("doctor.audit", step_id, {
+                            "message": f"AI Doctor remediation refused by strict policy: {violation}",
+                            "classification": diagnosis.classification,
+                        })
+                    else:
+                        tried_remediations.add(signature)
+                        remediation_rounds += 1
+                        notify("step.remediation", step_id, {
+                            "message": (
+                                f"AI Doctor: {diagnosis.classification.lower()} failure in "
+                                f"{title} - applying approved fix {spec.id} "
+                                f"(attempt {remediation_rounds} of 2), then retrying the step."
+                            ),
+                            "remediation_id": spec.id, "params": params,
+                            "classification": diagnosis.classification,
+                        })
+                        fix_result = None
+                        try:
+                            fix_result = session.run(
+                                render_command(spec, params, plan),
+                                timeout=settings.execution_remediation_timeout_seconds,
+                            )
+                            fix_ok = bool(fix_result.ok)
+                            fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-300:]
+                        except Exception as exc:  # transport drop etc.
+                            fix_ok, fix_detail = False, str(exc)
+                        notify("doctor.audit", step_id, {
+                            "message": (
+                                f"AI Doctor fix {spec.id} "
+                                f"{'succeeded' if fix_ok else 'failed: ' + fix_detail}; "
+                                "retrying the step." if fix_ok else
+                                f"AI Doctor fix {spec.id} failed: {fix_detail}"),
+                            **audit_entry(
+                                spec, params, classification=diagnosis.classification,
+                                confidence=diagnosis.confidence,
+                                result="FIXED" if fix_ok else "FAILED"),
+                        })
+                        if fix_ok:
+                            continue
             outcome = StepResult(
                 **base, outcome=StepOutcome.FAILED,
                 note=_failure_note(title, command_result),

@@ -336,3 +336,46 @@ Instruction: the AI must fix every error in the way of deployment.
 - Still unverified: the real deployment continuing on the user's Linode.
   Success on retry = transfer reused, dependencies fast/cached, unit
   installs, service starts, health check passes, app live on host port.
+
+## Caddy executable failure + Doctor unavailable + strict policy (2026-12-26)
+
+- Root cause (caddy): a static site's generated start command is
+  `caddy file-server`, but caddy was not a capability requirement, so it was
+  discovered missing only at INSTALL_SERVICE_UNIT, with a wrong
+  `pip install caddy` suggestion. Now executables named by the start
+  command / generated unit are capability checks (`tool_caddy`, nginx, git,
+  php, ...) marked auto-fixable; the Doctor installs them from distribution
+  packages, caddy falling back to the official Caddy apt repository
+  (cloudsmith). Last resort for a static site: the unit is normalized to
+  python3 http.server on the same port. The pip suggestion is gone.
+- Doctor unavailable: start.ps1/start.sh now build (if needed) and start the
+  TypeScript Doctor alongside the API when Node 18+ exists, health-wait,
+  clean shutdown (bash trap fixed so TERM actually stops both), older .env
+  files repaired with DOCTOR_URL/DOCTOR_SHARED_TOKEN. Without Node the API
+  still runs, deterministic Python remediation continues, and the dashboard
+  shows the precise reason + one-step fix (connection refused / token
+  mismatch / timeout distinguished in ai_doctor_bridge).
+- Strict policy (`app/command_policy.py`): remediation = allowlisted ID +
+  typed parameters only. Payloads containing command/shell fields, unknown
+  IDs, shell metacharacters, user-owned failures, or confidence < 0.80 for
+  mutating fixes are rejected before anything runs. Every execution is
+  audit-logged (ID, params, classification, confidence, result) in the
+  transparency log. doctor_control no longer kills unknown processes
+  (RELEASE_STALE_PORT / REMOVE_STALE_PROCESS refuse by policy).
+- Step-level Doctor loop: any step failure is classified (missing tool,
+  disk full, OOM -> swap, pkg lock / transient network -> wait, permissions,
+  broken pointer, proxy/service restart) and, for infrastructure causes,
+  fixed from the fixed library and retried in the same run (max 2 rounds,
+  each remediation once). User-code causes stop with the exact user action.
+- New tests/test_command_policy_caddy.py (11 tests): caddy capability +
+  auto-install + re-scan, official-repo fallback template, step failure ->
+  install -> retry succeeds with audit event, arbitrary-command / unknown-ID
+  / metacharacter / user-owned / low-confidence rejection, every registry
+  entry renders only from its template, classification taxonomy.
+- Full suite: **250 passed** (239 + 11). Doctor TS: **67 passed**.
+  Live: ./start.sh brought up Doctor (:8010/health ok) + API (:8000 ok),
+  TERM shut both down cleanly. start.ps1 not executed (no PowerShell here).
+- Still unverified: the real deployment continuing on the user's Linode
+  (his PC holds the bootstrap key). Success on retry = Doctor card no
+  longer UNAVAILABLE, caddy auto-installs (or static fallback serves), unit
+  installs, service starts, health passes, app live on host port.

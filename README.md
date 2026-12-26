@@ -102,7 +102,8 @@ are never overwritten.
 
 Before anything is transferred, LaunchForge scans the server against the
 plan's requirements. If a required system tool is missing — pip,
-python3-venv, npm, tar, curl, CA certificates, systemd, or a runtime older
+python3-venv, npm, tar, curl, CA certificates, systemd, caddy/nginx or
+another system tool the start command needs, or a runtime older
 than the project declared — the AI Doctor installs it automatically over
 the existing SSH session (distribution packages, one bounded attempt set,
 then a re-scan) and the deployment continues in the same run. You will see
@@ -118,6 +119,27 @@ check — missing venv, package-index network, permissions — the AI Doctor
 repairs the environment and retries preflight automatically (bounded)
 instead of reporting "your project has errors". Only genuine dependency
 conflicts in your manifests are reported as project errors.
+
+Step failures are handled the same way, under a strict command policy
+(`app/command_policy.py`): the AI Doctor classifies the failure and may only
+select an approved remediation ID with typed parameters — it can never
+supply shell text or run any other command on the server. Known
+infrastructure causes (missing system tool such as caddy, disk full, memory
+pressure, package-manager lock, transient network, permissions, broken
+release pointer) are fixed from the fixed command library and the step is
+retried in the same run (bounded, audited in the transparency log).
+User-code causes (dependency conflicts, syntax errors, unknown executables,
+a port held by an unknown process) stop with the exact action needed;
+LaunchForge never kills unknown processes and never mutates user code.
+Caddy installs from distribution packages, falling back to the official
+Caddy apt repository; if caddy still cannot be installed, a static site is
+served with python3's http.server on the same port instead of failing.
+
+The AI Deployment Doctor service starts automatically with `start.ps1` /
+`./start.sh` when Node.js 18+ is available (built if needed, health-checked,
+stopped cleanly with the API). Without Node, LaunchForge still runs and the
+deterministic Python remediation above continues; the dashboard shows the
+precise reason the Doctor is unavailable and the one-step fix.
 
 Retries reuse the transferred project. When a transfer completes, LaunchForge
 writes a completion marker (`.launchforge-manifest.json`) into the release

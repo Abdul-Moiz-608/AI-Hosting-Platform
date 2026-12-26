@@ -19,6 +19,48 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_START_HINT = (
+    "Start LaunchForge with start.ps1 (Windows) or ./start.sh (Linux/macOS) "
+    "so the Doctor starts with the API"
+)
+
+
+def doctor_unavailable_detail(exc: Exception, doctor_url: str) -> str:
+    """Precise, actionable reason the Doctor could not be reached.
+
+    Shown verbatim in the dashboard (doctor_detail), so it must name the URL
+    that was tried and the one step that fixes it. Never includes the token.
+    """
+    url = (doctor_url or "").rstrip("/") or "http://127.0.0.1:8010"
+    tail = " Deployment continues without the Doctor."
+    if isinstance(exc, HTTPError):
+        if exc.code in {401, 403}:
+            return (
+                f"AI Doctor at {url} rejected the request (HTTP {exc.code}): the "
+                "DOCTOR_SHARED_TOKEN in .env does not match the Doctor's token. "
+                f"Restart via the start script so both use the same .env token.{tail}"
+            )
+        return f"AI Doctor at {url} answered HTTP {exc.code}. Check data/doctor.log, then restart via the start script.{tail}"
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) in {61, 111, 10061} \
+            or "connection refused" in str(reason).lower() or "actively refused" in str(reason).lower():
+        return (
+            f"AI Doctor is not running at {url} (connection refused). {_START_HINT}, "
+            f"or check DOCTOR_URL in .env if the Doctor should run elsewhere.{tail}"
+        )
+    if isinstance(exc, (TimeoutError,)) or isinstance(reason, TimeoutError) \
+            or "timed out" in str(reason).lower():
+        return (
+            f"AI Doctor at {url} did not respond in time. Check data/doctor.log "
+            f"and that nothing else is using that port, then restart via the start script.{tail}"
+        )
+    if isinstance(exc, URLError):
+        return (
+            f"AI Doctor could not be reached at {url} ({reason}). {_START_HINT}, "
+            f"or check DOCTOR_URL in .env.{tail}"
+        )
+    return f"AI Doctor unavailable at {url}: {type(exc).__name__}: {exc}.{tail}"
+
 
 def _post_json(url: str, payload: dict, timeout: float = 8.0, attempts: int = 3) -> dict:
     """Bounded, retryable bridge call; never blocks forever on the optional Doctor."""
@@ -115,7 +157,7 @@ def start_ai_doctor(db, job: DeploymentJob, analysis: RepositoryAnalysis, plan_r
     except Exception as exc:
         db.rollback()
         job.doctor_status = "UNAVAILABLE"
-        job.doctor_detail = "AI Doctor service is unavailable; existing deployment flow continues."
+        job.doctor_detail = doctor_unavailable_detail(exc, settings.doctor_url)
         job.doctor_updated_at = datetime.utcnow()
         try:
             db.commit()
@@ -134,7 +176,8 @@ def continue_ai_doctor(job: DeploymentJob) -> None:
     try:
         _post_json(f"{settings.doctor_url.rstrip('/')}/doctor/jobs/{job.id}/continue", {"approved": True})
     except Exception as exc:
-        logger.warning("Could not continue AI Doctor for deployment job %s: %s", job.id, exc)
+        logger.warning("Could not continue AI Doctor for deployment job %s: %s", job.id,
+                       doctor_unavailable_detail(exc, settings.doctor_url))
 
 
 def start_failure_ai_doctor(db, run, message: str) -> None:
@@ -160,4 +203,5 @@ def start_failure_ai_doctor(db, run, message: str) -> None:
         })
         _post_json(f"{get_settings().doctor_url.rstrip('/')}/doctor/jobs", payload)
     except Exception as exc:
-        logger.warning("Could not start bounded recovery doctor for deployment run %s: %s", getattr(run, "id", "unknown"), exc)
+        logger.warning("Could not start bounded recovery doctor for deployment run %s: %s", getattr(run, "id", "unknown"),
+                       doctor_unavailable_detail(exc, get_settings().doctor_url))
