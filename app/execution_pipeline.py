@@ -156,6 +156,13 @@ def latest_run_for_job(db, job_id: str) -> DeploymentRun | None:
 
 
 def serialize_run(run: DeploymentRun) -> dict:
+    execution = run.execution if isinstance(run.execution, dict) else {}
+    diagnostics = execution.get("diagnostics")
+    if not diagnostics:
+        steps = execution.get("steps") if isinstance(execution.get("steps"), list) else []
+        failed = next((step for step in steps
+                       if isinstance(step, dict) and step.get("outcome") == "FAILED"), None)
+        diagnostics = (failed or {}).get("diagnostics")
     return {
         "run_id": run.id,
         "job_id": run.job_id,
@@ -169,6 +176,9 @@ def serialize_run(run: DeploymentRun) -> dict:
         "environment": run.environment,
         "validation": run.validation,
         "execution": run.execution,
+        # Root-cause contract for the failed step (journal excerpt,
+        # classification, tried fixes, next action); null when not failed.
+        "diagnostics": diagnostics,
         "error": run.error or "",
         "cancel_requested": is_cancelled(run.id),
         "created_at": run.created_at.isoformat() if run.created_at else None,
@@ -306,8 +316,11 @@ def execute_run(run_id: str) -> None:
                      data={"key": check.key, "remedy": check.remedy})
         if not capability.passed:
             attempted = [r for r in capability.remediations if r.outcome != "FIXED"]
+            # required_upgrades also carries one note per failed remediation
+            # attempt; the requirement count is the blocking FAIL checks.
+            unmet = sum(1 for c in capability.checks if c.outcome is CheckOutcome.FAIL)
             message = (
-                f"Capability scan failed: {len(capability.required_upgrades)} requirement(s) are not met. "
+                f"Capability scan failed: {unmet or len(capability.required_upgrades)} requirement(s) are not met. "
                 + ("The AI Doctor tried to fix what it safely could; the remaining items need your "
                    "attention. No application files were written to the server."
                    if attempted else
@@ -531,12 +544,18 @@ def execute_run(run_id: str) -> None:
                     f"{execution.diagnosis.summary} Likely cause: "
                     f"{execution.diagnosis.likely_cause.replace('_', ' ')}."
                 ), phase=RunPhase.EXECUTION.value, level=EventLevel.ERROR,
-                    data=redact(execution.diagnosis.model_dump(mode="json")))
+                    data=redact({
+                        **execution.diagnosis.model_dump(mode="json"),
+                        "diagnostics": (execution.diagnostics.model_dump(mode="json")
+                                        if execution.diagnostics else None),
+                    }))
             if any(step.cancelled for step in execution.steps):
                 _cancel(db, run, RunPhase.EXECUTION)
                 return
             emit(run_id, "error", execution.error, phase=RunPhase.EXECUTION.value, level=EventLevel.ERROR,
-                 data={"failed_step_id": execution.failed_step_id})
+                 data={"failed_step_id": execution.failed_step_id,
+                       "diagnostics": (execution.diagnostics.model_dump(mode="json")
+                                       if execution.diagnostics else None)})
             _fail(db, run, execution.error)
             return
 
@@ -613,7 +632,7 @@ def _step_message(kind: str, step_id: str, data: dict) -> str:
             else f"timeout {data.get('timeout_seconds')}s"
         )
         return f"{data.get('title') or step_id} started ({budget}, risk {data.get('risk')})."
-    if kind in {"step.remediation", "doctor.audit"}:
+    if kind in {"step.remediation", "doctor.audit", "step.diagnostics"}:
         return str(data.get("message") or kind)
     if kind == "step.retry":
         return f"{step_id} attempt {data.get('attempt')} failed on {data.get('reason')}; retrying."

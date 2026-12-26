@@ -164,12 +164,12 @@ test("OUTPUT: auditDeployment detects strategy mismatch with correct finding", (
 
 test("OUTPUT: lookupKnownFailure returns structured KnownIssue for each failure type", () => {
   const testCases = [
-    { input: "node: command not found", expectedCategory: "missing runtime", expectedRemediation: "VERIFY_RUNTIME_REQUIREMENT" },
+    { input: "node: command not found", expectedCategory: "missing system tool", expectedRemediation: "INSTALL_SYSTEM_TOOL" },
     { input: "pip install failed dependency resolution for pandas", expectedCategory: "missing package manager", expectedRemediation: "VERIFY_PACKAGE_MANAGER" },
-    { input: "systemd failed to load unit", expectedCategory: "bad generated service unit", expectedRemediation: "REVIEW_GENERATED_UNIT" },
+    { input: "systemd failed to load unit", expectedCategory: "systemd unit not found", expectedRemediation: "REINSTALL_SERVICE_UNIT" },
     { input: "ExecStart is empty", expectedCategory: "invalid ExecStart", expectedRemediation: "REVIEW_EXEC_START" },
     { input: "working directory /opt/app does not exist", expectedCategory: "wrong working directory", expectedRemediation: "REVIEW_WORKING_DIRECTORY" },
-    { input: "permission denied accessing release", expectedCategory: "permission/startup issue", expectedRemediation: "COLLECT_STARTUP_EVIDENCE" },
+    { input: "permission denied accessing release", expectedCategory: "permission denied", expectedRemediation: "REPAIR_PERMISSIONS" },
     { input: "address already in use port 3000", expectedCategory: "port conflict", expectedRemediation: "COLLECT_PORT_HEALTH_EVIDENCE" },
     { input: "missing required environment variable DATABASE_URL", expectedCategory: "environment configuration issue", expectedRemediation: "REVIEW_ENVIRONMENT_PRESENCE" },
   ];
@@ -379,8 +379,8 @@ test("OUTPUT: authorizeAction rejects foreign resource IDs", () => {
 // OUTPUT VERIFICATION: Remediation Registry
 // ═══════════════════════════════════════════════════════════════
 
-test("OUTPUT: all 22 remediation IDs are registered and structurally valid", () => {
-  assert.equal(REMEDIATION_REGISTRY.size, 22, "must have exactly 22 registered remediations");
+test("OUTPUT: all remediation IDs are registered and structurally valid", () => {
+  assert.equal(REMEDIATION_REGISTRY.size, 41, "must have exactly 41 registered remediations");
   for (const [id, def] of REMEDIATION_REGISTRY) {
     assert.equal(def.id, id, `remediation ${id} id must match key`);
     assert.ok(typeof def.title === "string" && def.title.length > 0, `${id} must have title`);
@@ -412,8 +412,8 @@ test("OUTPUT: getRemediation returns undefined for unknown IDs", () => {
   assert.equal(getRemediation(""), undefined);
 });
 
-test("OUTPUT: APPROVED_REMEDIATION_IDS contains all 22 IDs", () => {
-  assert.equal(APPROVED_REMEDIATION_IDS.length, 22);
+test("OUTPUT: APPROVED_REMEDIATION_IDS contains all IDs", () => {
+  assert.equal(APPROVED_REMEDIATION_IDS.length, 41);
   assert.ok(APPROVED_REMEDIATION_IDS.includes("VERIFY_RUNTIME_REQUIREMENT"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("RESTART_OWNED_SERVICE"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("COLLECT_PORT_HEALTH_EVIDENCE"));
@@ -476,7 +476,7 @@ test("OUTPUT: createExplainabilityReport handles minimal input gracefully", () =
 // ═══════════════════════════════════════════════════════════════
 
 test("OUTPUT: APPROVED_REMEDIATIONS constant matches registry keys", () => {
-  assert.equal(APPROVED_REMEDIATIONS.length, 22);
+  assert.equal(APPROVED_REMEDIATIONS.length, REMEDIATION_REGISTRY.size);
   for (const id of APPROVED_REMEDIATIONS) {
     assert.ok(REMEDIATION_REGISTRY.has(id), `APPROVED_REMEDIATIONS ${id} must be in registry`);
   }

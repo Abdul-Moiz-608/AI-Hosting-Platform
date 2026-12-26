@@ -62,6 +62,43 @@ def doctor_unavailable_detail(exc: Exception, doctor_url: str) -> str:
     return f"AI Doctor unavailable at {url}: {type(exc).__name__}: {exc}.{tail}"
 
 
+
+def doctor_mode(settings=None) -> dict:
+    """Honest Doctor mode: deterministic vs LLM, and which provider.
+
+    No LLM key is ever required. Without GROQ_API_KEY/KIMI_API_KEY (or with
+    DOCTOR_LLM_PROVIDER=deterministic) the Doctor runs fully in
+    deterministic mode - known-signature classification plus approved
+    remediations - and must never escalate solely for a missing LLM.
+    Auto prefers Groq (the configured stack), then Kimi. Never returns a key.
+    """
+    settings = settings or get_settings()
+    provider = str(getattr(settings, "doctor_llm_provider", "auto") or "auto").strip().lower()
+    groq_key = str(getattr(settings, "groq_api_key", "") or "").strip()
+    kimi_key = str(getattr(settings, "kimi_api_key", "") or "").strip()
+    chosen = ""
+    if provider == "groq" and groq_key:
+        chosen = "groq"
+    elif provider == "kimi" and kimi_key:
+        chosen = "kimi"
+    elif provider in {"auto", ""}:
+        chosen = "groq" if groq_key else "kimi" if kimi_key else ""
+    if not chosen:
+        return {"mode": "deterministic", "provider": "none", "model": "",
+                "llm_configured": False}
+    model = (settings.groq_model if chosen == "groq" else settings.kimi_model)
+    return {"mode": "llm", "provider": chosen, "model": model,
+            "llm_configured": True}
+
+
+def doctor_mode_detail() -> str:
+    mode = doctor_mode()
+    if mode["mode"] == "deterministic":
+        return ("AI Doctor started in deterministic mode (no LLM key configured; "
+                "known-signature diagnosis and approved fixes still apply)")
+    return f"AI Doctor started in LLM mode via {mode['provider']} ({mode['model']})"
+
+
 def _post_json(url: str, payload: dict, timeout: float = 8.0, attempts: int = 3) -> dict:
     """Bounded, retryable bridge call; never blocks forever on the optional Doctor."""
     last: Exception | None = None
@@ -141,6 +178,9 @@ def doctor_payload(job: DeploymentJob, analysis: RepositoryAnalysis, plan_record
         "statusCallbackUrl": f"{callback_base}/api/deployment-jobs/{job.id}/doctor-status",
         "resultCallbackUrl": f"{callback_base}/api/deployment-jobs/{job.id}/doctor-result",
         "executorBaseUrl": callback_base,
+        # Deterministic vs LLM mode (provider/model only, never a key), so
+        # status reporting is honest even before the Doctor replies.
+        "doctorMode": doctor_mode(settings),
         "approved": False,
     }
 
@@ -150,7 +190,7 @@ def start_ai_doctor(db, job: DeploymentJob, analysis: RepositoryAnalysis, plan_r
     settings = get_settings()
     try:
         job.doctor_status = "STARTED"
-        job.doctor_detail = "AI Doctor started"
+        job.doctor_detail = doctor_mode_detail()
         job.doctor_updated_at = datetime.utcnow()
         db.commit()
         _post_json(f"{settings.doctor_url.rstrip('/')}/doctor/jobs", doctor_payload(job, analysis, plan_record))

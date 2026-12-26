@@ -188,9 +188,12 @@ class PinggyTunnel:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                check=False,
+                check=False, timeout=10,
             )
-            process.wait(timeout=5)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
             return
         process.terminate()
         try:
@@ -298,7 +301,7 @@ def _terminate_process(process: subprocess.Popen[str] | None) -> None:
             subprocess.run(
                 ["taskkill", "/PID", str(process.pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, check=False,
+                stderr=subprocess.DEVNULL, check=False, timeout=10,
             )
             process.wait(timeout=5)
             return

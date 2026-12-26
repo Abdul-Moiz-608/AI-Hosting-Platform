@@ -53,7 +53,11 @@ function relativeTime(value) {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-function showToast(message, icon = 'check-circle-2', durationMs = 3000) {
+function showToast(message, icon = 'check-circle-2', durationMs) {
+  // Error detail from the backend is useless if it vanishes in 3 seconds.
+  if (durationMs === undefined) {
+    durationMs = ['circle-alert', 'octagon-alert', 'x-circle', 'triangle-alert'].includes(icon) ? 10000 : 3000;
+  }
   const region = document.querySelector('#toast-region');
   const toast  = document.createElement('div');
   toast.className = 'toast';
@@ -69,34 +73,177 @@ function showToast(message, icon = 'check-circle-2', durationMs = 3000) {
 }
 
 function setButtonLoading(button, loadingText, loading) {
+  if (!button) return;
   const label = button.querySelector('span');
-  if (label) label.textContent = loading ? loadingText : button.dataset.defaultText;
+  if (label && !button.dataset.defaultText) button.dataset.defaultText = label.textContent;
+  if (label) label.textContent = loading ? loadingText : (button.dataset.defaultText || label.textContent);
   button.disabled = loading;
   button.classList.toggle('is-loading', loading);
 }
 
 /* Fetch with a hard timeout so no UI action can hang forever (the old
    connect flow waited indefinitely when the tunnel provider was blocked). */
-async function fetchWithTimeout(url, init = {}, timeoutMs = 30000) {
+async function fetchWithTimeout(url, init = {}, timeoutMs = 30000, timeoutHint = '') {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let timedOut = false;
+  const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs) : null;
+  // A caller-supplied signal (e.g. provider detection) must still cancel us.
+  const onCallerAbort = () => { if (controller) controller.abort(); };
+  if (controller && init.signal) {
+    if (init.signal.aborted) controller.abort();
+    else init.signal.addEventListener('abort', onCallerAbort, { once: true });
+  }
   try {
     return await fetch(url, { ...init, signal: controller ? controller.signal : init.signal });
   } catch (error) {
-    if (error && error.name === 'AbortError') {
-      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Check your internet connection and that your firewall/antivirus allows ssh.exe, then retry.`);
+    if (timedOut) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s — LaunchForge did not answer. ` +
+        (timeoutHint || 'Check it is still running in its terminal, then retry.'));
     }
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
+    if (init.signal) init.signal.removeEventListener?.('abort', onCallerAbort);
   }
 }
 
+/* Backend errors arrive as detail: string | {message} | [{msg}] (422) or
+   error/message. Never surface "[object Object]" to the user. */
+function apiErrorMessage(data, fallback) {
+  const pick = value => {
+    if (typeof value === 'string' && value.trim()) return value;
+    if (Array.isArray(value)) {
+      const parts = value.map(item => pick(item?.msg || item?.message || item)).filter(Boolean);
+      if (parts.length) return parts.join('; ');
+    }
+    if (value && typeof value === 'object') {
+      return pick(value.message) || pick(value.detail) || pick(value.reason) || pick(value.error);
+    }
+    return '';
+  };
+  return pick(data?.detail) || pick(data?.error) || pick(data?.message) || fallback;
+}
+
 function errorDetailText(error, fallback) {
-  const detail = error && error.detail;
-  if (typeof detail === 'string' && detail) return detail;
-  if (detail && typeof detail.message === 'string') return detail.message;
-  return fallback;
+  return apiErrorMessage(error, fallback);
+}
+
+/* ═══════════════════════════════════════════════════════════════
+   FAILURE DIAGNOSTICS (defensive rendering)
+   The backend attaches diagnostics to step results, events, the run
+   and the Doctor report: root_cause, classification, journal_excerpt,
+   tried_fixes, next_action, doctor mode/provider (snake_case or
+   camelCase, flat or nested under diagnostics/diagnosis/report).
+   Every field is optional; existing fields (note,
+   actionable_failure_reason, output/stderr, detail, report.nextAction)
+   are the fallback. A bare exit code is never the headline when a
+   root cause is known.
+═══════════════════════════════════════════════════════════════ */
+function diagText(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const nested = diagText(value.message, value.detail, value.reason, value.summary, value.description);
+      if (nested) return nested;
+    }
+  }
+  return '';
+}
+
+function diagList(value) {
+  if (!value) return [];
+  const items = Array.isArray(value) ? value : [value];
+  return items.map(item => {
+    if (typeof item === 'string') return item.trim();
+    if (item && typeof item === 'object') {
+      const main = diagText(item.description, item.action, item.message, item.name, item.fix, item.id);
+      const result = diagText(item.result, item.outcome, item.status);
+      return main && result && !main.includes(result) ? `${main} — ${result}` : main;
+    }
+    return '';
+  }).filter(Boolean);
+}
+
+function extractDiagnostics(...sources) {
+  const merged = {};
+  for (const source of sources) {
+    if (!source || typeof source !== 'object') continue;
+    for (const nested of [source.diagnostics, source.diagnosis, source.failure, source.report]) {
+      if (nested && typeof nested === 'object') Object.assign(merged, nested);
+    }
+    Object.assign(merged, source);
+  }
+  const diag = {
+    rootCause: diagText(merged.root_cause, merged.rootCause, merged.cause,
+      merged.actionable_failure_reason, merged.failure_reason, merged.reason),
+    classification: diagText(merged.classification, merged.failure_classification,
+      merged.category, merged.failure_category),
+    journal: diagText(merged.journal_excerpt, merged.journalExcerpt, merged.journal,
+      merged.log_excerpt, merged.logExcerpt, merged.evidence_excerpt,
+      merged.stderr, merged.output),
+    triedFixes: [
+      ...diagList(merged.tried_fixes), ...diagList(merged.triedFixes),
+      ...diagList(merged.attempted_fixes), ...diagList(merged.fixes_tried),
+      ...diagList(merged.remediation_attempts), ...diagList(merged.doctor_actions),
+      ...diagList(merged.actions_taken),
+    ],
+    nextAction: diagText(merged.next_action, merged.nextAction, merged.recommended_action,
+      merged.action_required, merged.remedy),
+    summary: diagText(merged.summary, merged.report_summary, merged.reportSummary),
+    escalationReason: diagText(merged.escalation_reason, merged.escalationReason),
+    mode: diagText(merged.doctor_mode, merged.doctorMode, merged.diagnosis_mode, merged.mode),
+    provider: diagText(merged.llm_provider, merged.provider_name, merged.provider, merged.model),
+    exitCode: merged.exit_code ?? merged.exitCode ?? merged.returncode ?? null,
+  };
+  diag.hasAny = Boolean(diag.rootCause || diag.classification || diag.journal ||
+    diag.triedFixes.length || diag.nextAction || diag.summary || diag.escalationReason);
+  return diag;
+}
+
+const BARE_EXIT_CODE = /^(?:[^:]{0,40}?:\s*)?(?:(?:failed|exited|exit|returned?|terminated)(?:\s+with)?\s+)?(?:exit(?:\s+(?:code|status))?|return\s*code|code|rc|status)\s*[:=]?\s*-?\d+\.?$/i;
+
+/* Honest Doctor mode. Deterministic diagnosis needs no AI key; an LLM
+   provider is named only when the backend says one was used. */
+function doctorModeLabel(doctor) {
+  const diag = extractDiagnostics(doctor, doctor?.report);
+  const mode = diag.mode.toLowerCase();
+  if (/deterministic|rule|local|offline|known/.test(mode)) {
+    return 'Mode: Deterministic — known-failure fixes, no AI key needed';
+  }
+  if (/llm|ai|kimi|groq|model/.test(mode) || diag.provider) {
+    const name = diag.provider || diag.mode;
+    return `Mode: LLM${name ? ` · ${name}` : ''} (deterministic checks ran first)`;
+  }
+  if (doctor?.status === 'UNAVAILABLE') return 'Mode: Doctor unavailable — deterministic deployment checks still run';
+  return 'Mode: deterministic checks first · AI diagnosis only if a key is configured (optional, never required)';
+}
+
+/* Sections shared by the failure panel, failed steps and Doctor card. */
+function diagnosticsHtml(diag, { journalOpen = false } = {}) {
+  if (!diag?.hasAny) return '';
+  const parts = [];
+  if (diag.classification) {
+    parts.push(`<div class="diag-row"><span class="diag-label">Classification</span>` +
+      `<span class="diag-chip">${escapeHtml(diag.classification.replaceAll('_', ' '))}</span></div>`);
+  }
+  if (diag.summary && diag.summary !== diag.rootCause) {
+    parts.push(`<p class="diag-summary">${escapeHtml(diag.summary)}</p>`);
+  }
+  if (diag.triedFixes.length) {
+    parts.push(`<div class="diag-block"><span class="diag-label">What the Doctor tried</span><ul class="diag-list">` +
+      diag.triedFixes.map(fix => `<li>${escapeHtml(fix)}</li>`).join('') + '</ul></div>');
+  }
+  if (diag.nextAction) {
+    parts.push(`<div class="diag-next"><i data-lucide="arrow-right"></i><div>` +
+      `<span class="diag-label">Exact next action</span><p>${escapeHtml(diag.nextAction)}</p></div></div>`);
+  }
+  if (diag.journal) {
+    parts.push(`<details class="diag-journal"${journalOpen ? ' open' : ''}>` +
+      `<summary><i data-lucide="scroll-text"></i> Journal / log excerpt (as reported by the server)</summary>` +
+      `<pre>${escapeHtml(diag.journal)}</pre></details>`);
+  }
+  return parts.join('');
 }
 
 /* ── Theme ───────────────────────────────────────────────────── */
@@ -260,7 +407,7 @@ navigate(location.hash.replace('#', '') || 'home');
 ═══════════════════════════════════════════════════════════════ */
 async function loadTunnelStatusHome() {
   try {
-    const statusRes = await fetch('/api/tunnel');
+    const statusRes = await fetchWithTimeout('/api/tunnel', {}, 10000);
     if (!statusRes.ok) return;
     const data = await statusRes.json();
     const link    = document.querySelector('#tunnel-status-home');
@@ -276,14 +423,21 @@ async function loadTunnelStatusHome() {
     }
   } catch (err) {
     console.error('Tunnel status error:', err);
+    const offline = document.querySelector('#tunnel-offline-home');
+    if (offline) { offline.classList.remove('d-none'); offline.textContent = 'status unavailable — is LaunchForge still running?'; }
   }
 }
 
 /* ── loadServers (original logic — preserved exactly, UI enhanced) ── */
+let loadServersInFlight = false;
+let loadServersLastErrorAt = 0;
 async function loadServers() {
+  if (loadServersInFlight) return; // 10s interval must not stack requests
+  loadServersInFlight = true;
+  try {
   // Update tunnel link in servers page header
   try {
-    const statusRes = await fetch('/api/tunnel');
+    const statusRes = await fetchWithTimeout('/api/tunnel', {}, 10000);
     if (statusRes.ok) {
       const statusData = await statusRes.json();
       const statusLink  = document.querySelector('#tunnel-status');
@@ -305,8 +459,11 @@ async function loadServers() {
     console.error('Error fetching tunnel status:', err);
   }
 
-  const response = await fetch('/api/servers');
-  const servers  = await response.json();
+  const response = await fetchWithTimeout('/api/servers', {}, 15000);
+  const servers  = await response.json().catch(() => null);
+  if (!response.ok || !Array.isArray(servers)) {
+    throw new Error(apiErrorMessage(servers, 'Could not load your servers.'));
+  }
   serverReady = servers.some(s => (s.connection_status || s.status) === 'READY');
   document.querySelector('#continue-to-repository').disabled = !serverReady;
 
@@ -357,6 +514,24 @@ async function loadServers() {
        </div>`;
 
   refreshIcons();
+  } catch (error) {
+    console.error('Could not load servers:', error);
+    const list = document.querySelector('#server-list');
+    if (list && !list.querySelector('.server-card')) {
+      list.innerHTML = `<div class="empty-state" style="grid-column:1/-1">
+         <i data-lucide="server-off"></i>
+         <strong>Could not load servers</strong>
+         <p>${escapeHtml(error.message)} Retrying automatically every 10 seconds.</p>
+       </div>`;
+      refreshIcons();
+    }
+    if (Date.now() - loadServersLastErrorAt > 60000) {
+      loadServersLastErrorAt = Date.now();
+      showToast(error.message, 'circle-alert');
+    }
+  } finally {
+    loadServersInFlight = false;
+  }
 }
 
 /* ── Server card actions (remove / disconnect / reconnect) ───── */
@@ -396,7 +571,7 @@ document.querySelector('#server-list').addEventListener('click', async event => 
     const response = await fetchWithTimeout(action.path(button.dataset.serverId), { method: action.method }, 75000);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      throw new Error(typeof error.detail === 'string' ? error.detail : 'That server action could not be completed.');
+      throw new Error(apiErrorMessage(error, 'That server action could not be completed.'));
     }
     // Reconnecting reissues a bootstrap token, so show the onboarding panel again.
     if (button.dataset.serverAction === 'reconnect') showOnboarding(await response.json());
@@ -412,7 +587,8 @@ document.querySelector('#server-list').addEventListener('click', async event => 
 async function ensurePublicUrl() {
   // Backend tries Pinggy, then localhost.run, then Cloudflare/localtunnel,
   // each time-bounded; allow enough time for the whole fallback chain.
-  const response = await fetchWithTimeout('/api/tunnel', { method: 'POST' }, 75000);
+  const response = await fetchWithTimeout('/api/tunnel', { method: 'POST' }, 75000,
+    'Check your internet connection and that your firewall/antivirus allows ssh.exe (Windows OpenSSH Client), then retry.');
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(errorDetailText(error,
@@ -474,12 +650,12 @@ async function detectProvider(host, seq) {
   if (detectionAbort) detectionAbort.abort();
   detectionAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
   try {
-    const response = await fetch('/api/servers/detect-provider', {
+    const response = await fetchWithTimeout('/api/servers/detect-provider', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ host }),
       signal: detectionAbort ? detectionAbort.signal : undefined,
-    });
+    }, 12000);
     if (seq !== detectionSeq) return;
     if (!response.ok) { renderGenericDetection(); return; }
     const data = await response.json().catch(() => ({}));
@@ -499,8 +675,9 @@ async function detectProvider(host, seq) {
       [place, network, 'Connects via bootstrap command — no provider selection needed.']
         .filter(Boolean).join(' · '));
   } catch (error) {
-    if (seq !== detectionSeq || error.name === 'AbortError') return;
-    renderGenericDetection(); /* detection failure must never block submit */
+    if (seq !== detectionSeq) return;
+    if (error.name === 'AbortError' && seq !== detectionSeq) return;
+    renderGenericDetection(); /* detection failure/timeout must never block submit or spin forever */
   }
 }
 if (hostInput) {
@@ -551,9 +728,7 @@ form.addEventListener('submit', async event => {
     }, 45000);
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      const detail = error.detail;
-      throw new Error(typeof detail === 'string' ? detail
-        : (detail && detail.message) || 'Could not register server');
+      throw new Error(apiErrorMessage(error, 'Could not register server'));
     }
     const server = await response.json();
 
@@ -576,7 +751,12 @@ form.addEventListener('submit', async event => {
 document.querySelectorAll('.copy').forEach(button => {
   button.addEventListener('click', async () => {
     const target = document.querySelector(`#${button.dataset.copy}`);
-    await navigator.clipboard.writeText(target.textContent);
+    try {
+      await navigator.clipboard.writeText(target.textContent);
+    } catch (_) {
+      showToast('Copy failed — select the text and copy it manually (Ctrl+C).', 'circle-alert');
+      return;
+    }
     showToast('Copied to clipboard', 'copy-check');
     button.classList.add('copy-success');
     // Swap icon
@@ -628,13 +808,13 @@ repositoryForm.addEventListener('submit', async event => {
 
     document.querySelector('#repository-loading').classList.remove('d-none');
 
-    const response = await fetch('/api/repositories/metadata', {
+    const response = await fetchWithTimeout('/api/repositories/metadata', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({ repository_url: value }),
-    });
+    }, 120000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not fetch repository metadata.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not fetch repository metadata.'));
 
     repositoryMetadata = data;
     document.querySelector('#continue-to-repository')?.classList.remove('d-none');
@@ -723,19 +903,51 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
   const title = document.querySelector('#doctor-status-title');
   const badge = document.querySelector('#doctor-status-badge');
   const detail = document.querySelector('#doctor-status-detail');
-  if (title) title.textContent = DOCTOR_STATUS_LABELS[doctor.status] || doctor.status;
+  const modeLine = document.querySelector('#doctor-mode');
+  const diag = extractDiagnostics(doctor, doctor.report);
+  const titles = {
+    ESCALATED: 'Doctor escalated — your action is needed',
+    USER_ACTION_REQUIRED: 'Doctor is waiting for your action',
+    FAILED: 'Doctor stopped',
+    UNAVAILABLE: 'Doctor unavailable',
+  };
+  if (title) title.textContent = titles[doctor.status] || DOCTOR_STATUS_LABELS[doctor.status] || doctor.status;
   if (badge) badge.textContent = doctor.status.replaceAll('_', ' ');
-  // Backend detail carries the precise reason (e.g. connection refused at
-  // DOCTOR_URL); only fall back to generic text when it is missing.
+  if (modeLine) modeLine.textContent = doctorModeLabel(doctor);
+  // Full backend reason, never truncated or replaced by a bare status.
   const fallbackDetail = doctor.status === 'UNAVAILABLE'
-    ? 'AI Doctor is not running. Start LaunchForge with start.ps1 (Windows) or ./start.sh (Linux/macOS) so the Doctor starts with the API, then retry. Deployment continues without the Doctor.'
-    : 'The doctor is processing this deployment job.';
-  if (detail) detail.textContent = doctor.detail || fallbackDetail;
+    ? 'AI Doctor is not running. Start LaunchForge with start.ps1 (Windows) or ./start.sh (Linux/macOS) so the Doctor starts with the API, then retry. Deployment continues without the Doctor, and no AI key is required.'
+    : doctor.status === 'ESCALATED'
+      ? 'The Doctor could not safely fix this automatically and escalated it. The full reason and the exact next action are below.'
+      : 'The doctor is processing this deployment job.';
+  let detailText = diagText(doctor.detail, diag.escalationReason, diag.rootCause) || fallbackDetail;
+  // Older builds escalated over a missing Kimi key. That key is optional:
+  // keep the reported reason visible, but never imply it is required.
+  if (/kimi/i.test(detailText) && /(required|missing|not configured|no\b[^.]*\bkey|api[_ ]?key)/i.test(detailText)) {
+    detailText += ' Note: no Kimi/AI key is required — deterministic diagnosis and known fixes run without one; a key only adds AI diagnosis for unknown failures.';
+  }
+  if (detail) detail.textContent = detailText;
+
   const report = document.querySelector('#doctor-report');
-  if (report && doctor.report) {
-    const next = doctor.report.nextAction || 'Review the deployment report.';
-    report.classList.remove('d-none');
-    report.innerHTML = `<strong>${escapeHtml(doctor.outcome || 'Doctor report')}</strong><br>${escapeHtml(next)}`;
+  if (report) {
+    const outcome = diagText(doctor.outcome, doctor.report?.outcome);
+    const showDiag = diag.hasAny && (diag.rootCause || diag.triedFixes.length ||
+      diag.nextAction || diag.journal || diag.summary || diag.classification);
+    if (doctor.report || showDiag || ['ESCALATED', 'USER_ACTION_REQUIRED'].includes(doctor.status)) {
+      const rootCause = diag.rootCause && diag.rootCause !== detailText
+        ? `<p class="diag-root-cause"><span class="diag-label">Root cause</span>${escapeHtml(diag.rootCause)}</p>` : '';
+      const escalation = diag.escalationReason && diag.escalationReason !== detailText
+        ? `<p class="diag-summary"><span class="diag-label">Why it escalated</span>${escapeHtml(diag.escalationReason)}</p>` : '';
+      report.classList.remove('d-none');
+      report.innerHTML =
+        (outcome ? `<strong>${escapeHtml(outcome.replaceAll('_', ' '))}</strong>` : '') +
+        rootCause + escalation + diagnosticsHtml(diag);
+      if (!report.innerHTML.trim()) report.classList.add('d-none');
+    } else {
+      // No report for this status/job: clear any previous job's report.
+      report.innerHTML = '';
+      report.classList.add('d-none');
+    }
   }
   if (log && !document.querySelector('#execution')?.classList.contains('d-none')) appendDoctorLog(doctor);
   if (!document.querySelector('#execution')?.classList.contains('d-none')) {
@@ -785,12 +997,12 @@ function renderAnalysis(data) {
 async function pollJob(jobId) {
   const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(jobId)}`, {}, 20000);
   const data     = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || 'Could not read deployment status.');
+  if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not read deployment status.'));
 
   renderDeploymentProgress(data.status);
   renderDoctorStatus(data.doctor);
   if (data.analysis) renderAnalysis(data);
-  if (data.run) await syncRunFromJob(data.run);
+  if (data.run) await syncRunFromJob(data.run).catch(err => console.error('Run sync failed:', err));
   // Part D: the worker plans automatically once analysis completes.
   if (data.status === 'PLANNING' && !currentPlan) showPlanPending();
   if (data.plan) renderDeploymentPlan(data.plan);
@@ -862,12 +1074,13 @@ async function startDeployment(strategy, optionButton) {
   });
 
   document.querySelector('#deployment-result').classList.remove('d-none');
+  document.querySelector('#doctor-status-card')?.classList.add('d-none');
   result.classList.remove('d-none');
   progress.classList.remove('d-none');
   renderDeploymentProgress('QUEUED');
 
   try {
-    const response = await fetch('/api/deployment-jobs', {
+    const response = await fetchWithTimeout('/api/deployment-jobs', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({
@@ -875,9 +1088,9 @@ async function startDeployment(strategy, optionButton) {
         repository_metadata: repositoryMetadata,
         strategy:            strategy,
       }),
-    });
+    }, 30000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not queue deployment.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not queue deployment.'));
     rememberDeploymentJob(data.jobId);
 
     let finished = false;
@@ -910,13 +1123,13 @@ async function changeDeploymentStrategy(strategy, optionButton) {
     option.disabled = true;
   });
   try {
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/strategy`, {
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/strategy`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy }),
-    });
+    }, 60000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not update the deployment strategy.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not update the deployment strategy.'));
     selectedStrategy = strategy;
     strategyChangeMode = false;
     renderDeploymentProgress(data.status);
@@ -1299,18 +1512,26 @@ function renderEnvironment(report) {
   refreshIcons();
 }
 
+let environmentLoadInFlight = false;
+let environmentLastLoadAt = 0;
 async function loadEnvironmentSchema() {
-  if (!activeDeploymentJobId) return;
+  if (!activeDeploymentJobId || environmentLoadInFlight) return;
+  // renderDeploymentPlan runs on every poll; do not refetch (or re-toast) each time.
+  if (Date.now() - environmentLastLoadAt < 8000) return;
+  environmentLastLoadAt = Date.now();
+  environmentLoadInFlight = true;
   const expectedJob = activeDeploymentJobId;
   try {
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(expectedJob)}/environment`);
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(expectedJob)}/environment`, {}, 20000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not load environment setup.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not load environment setup.'));
     if (expectedJob === activeDeploymentJobId) renderEnvironment(data.environment);
   } catch (error) {
-    const block = document.querySelector('#environment-setup');
-    if (block) block.classList.add('d-none');
+    // Keep any already-shown form; tell the user instead of silently hiding it.
     console.error('Could not load environment schema:', error);
+    showToast(`${error.message} Refresh the page to retry loading the environment form.`, 'circle-alert');
+  } finally {
+    environmentLoadInFlight = false;
   }
 }
 
@@ -1336,11 +1557,11 @@ document.querySelector('#environment-form')?.addEventListener('submit', async ev
   });
   setButtonLoading(button, 'Saving\u2026', true);
   try {
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/environment`, {
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/environment`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values }),
-    });
+    }, 30000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not save environment values.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not save environment values.'));
     renderEnvironment(data.environment);
     showToast(data.environment.missing?.length ? 'Saved securely; required values are still missing' : 'Environment values saved securely', 'lock-keyhole');
   } catch (error) {
@@ -1416,9 +1637,9 @@ document.querySelector('#plan-change-strategy')?.addEventListener('click', () =>
 async function showProviderAdapter() {
   const serverId = sessionStorage.getItem('launchforge-connected-server-id');
   if (!serverId) return;
-  const response = await fetch(`/api/servers/${encodeURIComponent(serverId)}/provider-adapter`);
+  const response = await fetchWithTimeout(`/api/servers/${encodeURIComponent(serverId)}/provider-adapter`, {}, 20000);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail || 'Could not open the Provider Adapter.');
+  if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not open the Provider Adapter.'));
   const status = String(data.provider_status || 'UNKNOWN').replace('_', ' ');
   document.querySelector('#provider-adapter-summary').innerHTML = [
     `<span><strong>Provider:</strong> ${escapeHtml(data.provider)}</span>`,
@@ -1440,11 +1661,11 @@ document.querySelector('#plan-approve')?.addEventListener('click', async event =
   setButtonLoading(button, 'Approving…', true);
   document.querySelector('#plan-change-strategy').disabled = true;
   try {
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/approve`, {
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/approve`, {
       method: 'POST',
-    });
+    }, 60000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not approve the deployment plan.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not approve the deployment plan.'));
     renderDeploymentProgress(data.status);
     renderJobStatus(data.jobId, data.status);
     renderDoctorStatus(data.doctor);
@@ -1467,15 +1688,23 @@ document.querySelector('#plan-approve')?.addEventListener('click', async event =
 /* ── Copy & download ───────────────────────────────────────── */
 document.querySelector('#plan-copy')?.addEventListener('click', async () => {
   if (!currentPlan) return;
-  await navigator.clipboard.writeText(JSON.stringify(currentPlan, null, 2));
-  showToast('Deployment plan JSON copied', 'copy-check');
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(currentPlan, null, 2));
+    showToast('Deployment plan JSON copied', 'copy-check');
+  } catch (_) {
+    showToast('Copy failed — use Download instead, or copy manually.', 'circle-alert');
+  }
 });
 
 document.querySelector('#plan-preview-copy')?.addEventListener('click', async () => {
   const body = document.querySelector('#plan-preview-body').textContent;
   if (!body) return;
-  await navigator.clipboard.writeText(body);
-  showToast('Artifact copied to clipboard', 'copy-check');
+  try {
+    await navigator.clipboard.writeText(body);
+    showToast('Artifact copied to clipboard', 'copy-check');
+  } catch (_) {
+    showToast('Copy failed — select the text and copy it manually (Ctrl+C).', 'circle-alert');
+  }
 });
 
 document.querySelector('#plan-download')?.addEventListener('click', () => {
@@ -1495,7 +1724,7 @@ document.querySelector('#plan-download')?.addEventListener('click', () => {
 async function restoreDeploymentReview() {
   if (!activeDeploymentJobId) return;
   try {
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`);
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`, {}, 20000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !['READY', 'APPROVED'].includes(data.status) || !data.plan) {
       sessionStorage.removeItem('launchforge-deployment-job-id');
@@ -1586,6 +1815,8 @@ function resetExecutionView({ preserveLog = false } = {}) {
   STAGE_ORDER.forEach(stage => setStage(stage, null, 'Waiting'));
   document.querySelector('#exec-blocked').classList.add('d-none');
   document.querySelector('#exec-blocked-list').innerHTML = '';
+  const diagHost = document.querySelector('#exec-failure-diagnostics');
+  if (diagHost) diagHost.innerHTML = '';
   document.querySelector('#exec-steps').innerHTML = '';
   document.querySelector('#exec-steps-block').classList.add('d-none');
   document.querySelector('#exec-transfer-block').classList.add('d-none');
@@ -1618,12 +1849,25 @@ function setRunStatus(status) {
 }
 
 /* ── Blocked gate: the actionable reason, never just "failed" ── */
-function renderBlocked(title, message, items) {
+function renderBlocked(title, message, items, diagnostics) {
   const host = document.querySelector('#exec-blocked');
+  const diag = diagnostics?.hasAny !== undefined ? diagnostics : extractDiagnostics(diagnostics);
   document.querySelector('#exec-blocked-title').textContent = title;
-  document.querySelector('#exec-blocked-message').textContent = message || '';
-  document.querySelector('#exec-blocked-list').innerHTML = (items || [])
-    .map(item => `<li>${escapeHtml(item)}</li>`).join('');
+  // Root cause first. A bare "exit code 1" / "=== ExecStart ===" style
+  // message is demoted below the diagnostics, never the headline.
+  const headline = diag.rootCause || (message && !BARE_EXIT_CODE.test(message.trim()) ? message : '');
+  const messageEl = document.querySelector('#exec-blocked-message');
+  messageEl.textContent = headline ||
+    'The deployment stopped. The server-reported reason is in the journal excerpt and transparency log below.';
+  const meta = [];
+  if (message && headline && message !== headline) meta.push(message);
+  if (diag.exitCode !== null && diag.exitCode !== undefined && diag.exitCode !== '') {
+    meta.push(`Exit code: ${diag.exitCode}`);
+  }
+  document.querySelector('#exec-blocked-list').innerHTML =
+    [...(items || []), ...meta].map(item => `<li>${escapeHtml(item)}</li>`).join('');
+  const diagHost = document.querySelector('#exec-failure-diagnostics');
+  if (diagHost) diagHost.innerHTML = diagnosticsHtml(diag);
   host.classList.remove('d-none');
   refreshIcons();
 }
@@ -1668,7 +1912,8 @@ const STEP_STYLE = {
   RUNNING:   { cls: 'is-active',  icon: 'loader' },
 };
 
-function upsertStep(stepId, title, outcome, note, extra) {
+function upsertStep(stepId, title, outcome, note, extra, diagnostics) {
+  const diag = diagnostics?.hasAny !== undefined ? diagnostics : extractDiagnostics(diagnostics);
   const host = document.querySelector('#exec-steps');
   document.querySelector('#exec-steps-block').classList.remove('d-none');
   const style = STEP_STYLE[outcome] || STEP_STYLE.RUNNING;
@@ -1681,7 +1926,11 @@ function upsertStep(stepId, title, outcome, note, extra) {
           <span class="exec-step-title">${escapeHtml(title || stepId)}</span>
           ${extra ? `<span class="exec-step-meta">${escapeHtml(extra)}</span>` : ''}
         </div>
-        ${note ? `<p class="exec-step-note">${escapeHtml(note)}</p>` : ''}
+        ${(() => {
+          const text = (outcome === 'FAILED' && (diag.rootCause || note)) || note;
+          return text ? `<p class="exec-step-note${outcome === 'FAILED' ? ' is-root-cause' : ''}">${escapeHtml(text)}</p>` : '';
+        })()}
+        ${outcome === 'FAILED' ? diagnosticsHtml({ ...diag, rootCause: '' }) : ''}
       </div>
     </li>`;
   if (existing) existing.outerHTML = html;
@@ -1697,12 +1946,22 @@ const LOG_LEVEL_CLASS = { ERROR: 'is-error', WARN: 'is-warning', INFO: '' };
 function appendLog(event) {
   if (!event) return;
   const time = event.created_at ? new Date(event.created_at).toLocaleTimeString() : '';
+  const diag = extractDiagnostics(event.data, event);
+  let message = event.message || '';
+  if (diag.rootCause && !message.includes(diag.rootCause)) {
+    message = message ? `${message} — Root cause: ${diag.rootCause}` : `Root cause: ${diag.rootCause}`;
+  }
+  if (diag.nextAction && event.level === 'ERROR' && !message.includes(diag.nextAction)) {
+    message += ` Next: ${diag.nextAction}`;
+  }
   execLog.insertAdjacentHTML('beforeend', `
     <div class="exec-log-line ${LOG_LEVEL_CLASS[event.level] || ''}">
       <span class="exec-log-time">${escapeHtml(time)}</span>
       <span class="exec-log-type">${escapeHtml(event.type || '')}</span>
-      <span class="exec-log-msg">${escapeHtml(event.message || '')}</span>
+      <span class="exec-log-msg">${escapeHtml(message)}</span>
     </div>`);
+  // Cap DOM growth on long deployments; the badge keeps the true total.
+  while (execLog.children.length > 600) execLog.firstElementChild.remove();
   execLogLines += 1;
   document.querySelector('#exec-log-badge').textContent = `${execLogLines} events`;
   if (!execLog.hidden) execLog.scrollTop = execLog.scrollHeight;
@@ -1793,22 +2052,33 @@ function applyEvent(event) {
       upsertStep(event.step_id, event.data?.title, 'RUNNING', '',
         event.data?.detached ? 'detached' : '');
       break;
-    case 'step.end':
+    case 'step.end': {
+      const diag = extractDiagnostics(event.data, event);
       upsertStep(
-        event.step_id, event.data?.title, event.data?.outcome, event.data?.note,
+        event.step_id, event.data?.title, event.data?.outcome,
+        diag.rootCause || event.data?.note,
         event.data?.duration_seconds ? `${event.data.duration_seconds}s` : '',
+        diag,
       );
+      if (event.data?.outcome === 'FAILED') {
+        renderBlocked(`Step failed: ${event.data?.title || event.step_id}`,
+          event.data?.note || event.message || '', [], diag);
+      }
       // The build happens once, here — never during preflight validation.
       if (BUILD_STEP_IDS.includes(event.step_id) && event.data?.outcome === 'SUCCEEDED') {
         setStage('EXECUTION', 'is-active', 'Build completed successfully');
       }
       break;
+    }
     case 'done':
       setStage('EXECUTION', 'is-done', 'All steps complete');
       setCurrentActivity('Deployment complete', 'deployment');
       break;
     case 'doctor.status': {
+      // Pass every field through (mode, provider, report, diagnostics…),
+      // not just status/detail, so the Doctor card stays honest live.
       const doctor = {
+        ...(event.data || {}),
         status: event.data?.status,
         detail: event.data?.detail || event.message,
         updated_at: event.created_at,
@@ -1821,12 +2091,18 @@ function applyEvent(event) {
     case 'doctor.result':
       setCurrentActivity(`AI Doctor · ${event.message || 'Final report ready'}`, 'doctor');
       break;
-    case 'error':
-      setCurrentActivity(`Deployment stopped · ${event.message || 'See the deployment log for details.'}`, 'deployment');
+    case 'error': {
+      const diag = extractDiagnostics(event.data, event);
+      setCurrentActivity(`Deployment stopped · ${diag.rootCause || event.message || 'See the failure panel below.'}`, 'deployment');
+      renderBlocked('Deployment failed', event.message || '', [], diag);
       break;
-    case 'blocked':
-      setCurrentActivity(`Deployment blocked · ${event.message || 'A deployment gate is closed.'}`, 'deployment');
+    }
+    case 'blocked': {
+      const diag = extractDiagnostics(event.data, event);
+      setCurrentActivity(`Deployment blocked · ${diag.rootCause || event.message || 'A deployment gate is closed.'}`, 'deployment');
+      if (diag.hasAny) renderBlocked('Deployment blocked', event.message || '', [], diag);
       break;
+    }
     default:
       break;
   }
@@ -1843,6 +2119,7 @@ function renderRun(run) {
   (run.execution?.steps || []).forEach(step => upsertStep(
     step.step_id, step.title, step.outcome, step.note,
     step.duration_seconds ? `${step.duration_seconds}s` : '',
+    extractDiagnostics(step),
   ));
 
   if (run.status === 'BLOCKED') {
@@ -1857,6 +2134,7 @@ function renderRun(run) {
         : 'The transferred project has errors',
       run.error || '',
       blockedOnCapability ? (capability.required_upgrades || []) : (validation?.failures || []),
+      extractDiagnostics(run, capability, validation),
     );
     setStage(blockedOnCapability ? 'CAPABILITY' : 'VALIDATION', 'is-failed', 'Blocked');
   } else if (run.status === 'NEEDS_ENVIRONMENT') {
@@ -1864,21 +2142,51 @@ function renderRun(run) {
     setCurrentActivity('Waiting for required environment values', 'deployment');
     loadEnvironmentSchema();
   } else if (run.status === 'FAILED') {
-    renderBlocked('Deployment failed', run.error || '', run.execution?.failed_step_id
-      ? [`Failed step: ${run.execution.failed_step_id}`] : []);
-    setCurrentActivity(`Deployment failed · ${run.error || 'See the deployment log for details.'}`, 'deployment');
-  } else if (run.status === 'BLOCKED') {
-    setCurrentActivity(`Deployment blocked · ${run.error || 'A deployment gate is closed.'}`, 'deployment');
+    const failedStep = (run.execution?.steps || []).find(step =>
+      step.step_id === run.execution?.failed_step_id || step.outcome === 'FAILED');
+    const diag = extractDiagnostics(run, run.execution, failedStep);
+    renderBlocked(
+      failedStep ? `Deployment failed at: ${failedStep.title || failedStep.step_id}` : 'Deployment failed',
+      run.error || failedStep?.note || '',
+      failedStep ? [`Failed step: ${failedStep.title || failedStep.step_id} (${failedStep.step_id})`] : [],
+      diag,
+    );
+    setStage('EXECUTION', 'is-failed', diag.rootCause || 'Failed — see the failure panel');
+    setCurrentActivity(`Deployment failed · ${diag.rootCause || run.error || 'See the failure panel below.'}`, 'deployment');
   }
   return finished;
 }
 
 /* ── SSE subscription ── */
+let execFallbackTimer = null;
+function stopExecFallback() {
+  if (execFallbackTimer) { clearInterval(execFallbackTimer); execFallbackTimer = null; }
+}
+function startExecFallback(runId) {
+  if (execFallbackTimer) return;
+  // The stream dropped: reconcile by polling, bounded (~30 min), instead
+  // of leaving spinners running forever. Stops on terminal status or
+  // when SSE delivers again.
+  let attempts = 0;
+  execFallbackTimer = setInterval(async () => {
+    attempts += 1;
+    const status = await refreshRun(runId);
+    if (attempts >= 360 || ['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(status)) {
+      stopExecFallback();
+      if (attempts >= 360 && !status) {
+        setCurrentActivity('Lost contact with LaunchForge — check it is still running in its terminal, then refresh this page.', 'deployment');
+        showToast('Lost contact with the deployment. Refresh the page to reconnect.', 'circle-alert');
+      }
+    }
+  }, 5000);
+}
 function subscribeRun(runId) {
+  stopExecFallback();
   if (execStream) { execStream.close(); execStream = null; }
   execStream = new EventSource(`/api/deployment-runs/${encodeURIComponent(runId)}/events?after=${execLastSeq}`);
 
   const handle = message => {
+    stopExecFallback(); // SSE is alive again
     let event = null;
     try { event = JSON.parse(message.data); } catch (_) { return; }
     applyEvent(event);
@@ -1899,27 +2207,37 @@ function subscribeRun(runId) {
   ].forEach(name => execStream.addEventListener(name, handle));
   execStream.onmessage = handle;
   execStream.onerror = () => {
-    // The browser retries automatically; a closed run is reconciled by polling.
+    // Browser auto-retries SSE, but if the API is gone that retries
+    // forever behind a spinner. Poll for the real state meanwhile.
     if (execStream && execStream.readyState === EventSource.CLOSED) {
       execStream = null;
       refreshRun(runId);
+    } else {
+      startExecFallback(runId);
     }
   };
 }
 
+let lastTerminalToast = '';
 async function refreshRun(runId) {
   try {
     const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=${execLastSeq}`, {}, 20000);
-    if (!response.ok) return;
+    if (!response.ok) return null;
     const run = await response.json();
     (run.events || []).forEach(applyEvent);
     renderRun(run);
-    if (run.status === 'SUCCEEDED') showToast('Deployment complete', 'rocket');
-    if (run.status === 'FAILED')    showToast('Deployment failed — see the reason below', 'circle-alert');
-    if (run.status === 'BLOCKED')   showToast('Deployment stopped before any change', 'octagon-alert');
-    if (run.status === 'NEEDS_ENVIRONMENT') showToast('Required environment values are missing — enter them below to resume', 'key-round');
+    const toastKey = `${runId}:${run.status}`;
+    if (toastKey !== lastTerminalToast) {
+      if (run.status === 'SUCCEEDED') showToast('Deployment complete', 'rocket');
+      if (run.status === 'FAILED')    showToast('Deployment failed — root cause and next action are in the panel below', 'circle-alert');
+      if (run.status === 'BLOCKED')   showToast('Deployment stopped before any change — see the reason below', 'octagon-alert');
+      if (run.status === 'NEEDS_ENVIRONMENT') showToast('Required environment values are missing — enter them below to resume', 'key-round');
+      if (['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(run.status)) lastTerminalToast = toastKey;
+    }
+    return run.status;
   } catch (error) {
     console.error('Could not refresh deployment run:', error);
+    return null;
   }
 }
 
@@ -1929,9 +2247,15 @@ async function attachRun(runId) {
     await refreshRun(runId);
     return;
   }
-  const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=0`, {}, 20000);
-  if (!response.ok) return;
-  const run = await response.json();
+  let run;
+  try {
+    const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=0`, {}, 20000);
+    if (!response.ok) return;
+    run = await response.json();
+  } catch (error) {
+    console.error('Could not attach to deployment run:', error);
+    return;
+  }
   resetExecutionView({ preserveLog: execLogLines > 0 });
   execHydratedRunId = runId;
   activeRunId = runId;
@@ -1951,18 +2275,31 @@ async function watchApprovedJob(jobId) {
   if (!jobId) return;
   const token = `${jobId}:${Date.now()}`;
   watchApprovedJob.token = token;
-  for (let attempt = 0; attempt < 360 && watchApprovedJob.token === token; attempt += 1) {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  let consecutiveErrors = 0;
+  for (let attempt = 0; attempt < 1800 && watchApprovedJob.token === token; attempt += 1) {
+    if (Date.now() > deadline) {
+      setCurrentActivity('Still following the deployment in the background — refresh this page for the latest state.', 'doctor');
+      break;
+    }
     try {
       const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(jobId)}`, {}, 20000);
       if (!response.ok) break;
+      consecutiveErrors = 0;
       const data = await response.json();
       renderDoctorStatus(data.doctor);
-      if (data.run) await syncRunFromJob(data.run);
+      if (data.run) await syncRunFromJob(data.run).catch(err => console.error('Run sync failed:', err));
       const doctorDone = ['WAITING_FOR_NEXT_STEP', 'UNAVAILABLE', 'FAILED', 'USER_ACTION_REQUIRED', 'ESCALATED', 'VERIFIED', 'ROLLED_BACK', 'COMPLETED'].includes(data.doctor?.status);
       const runDone = !data.run || ['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(data.run.status);
       if (doctorDone && runDone) break;
     } catch (error) {
+      consecutiveErrors += 1;
       console.error('Could not follow AI Doctor progress:', error);
+      if (consecutiveErrors >= 8) {
+        setCurrentActivity('Lost contact with LaunchForge while following the Doctor — check it is still running, then refresh this page.', 'doctor');
+        showToast('Lost contact with LaunchForge. Refresh the page to reconnect.', 'circle-alert');
+        break;
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
@@ -1973,11 +2310,11 @@ async function startExecution(url, button, loadingText) {
   button.dataset.defaultText = button.dataset.defaultText || button.querySelector('span').textContent;
   setButtonLoading(button, loadingText, true);
   try {
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
-    });
+    }, 60000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = data.detail;
@@ -1989,7 +2326,7 @@ async function startExecution(url, button, loadingText) {
         subscribeRun(detail.run_id);
         return;
       }
-      throw new Error(typeof detail === 'string' ? detail : 'The deployment could not be started.');
+      throw new Error(apiErrorMessage(data, 'The deployment could not be started.'));
     }
     resetExecutionView();
     sessionStorage.setItem('launchforge-run-id', data.run_id);
@@ -2059,13 +2396,15 @@ execPreflightBtn?.addEventListener('click', async () => {
   if (!activeDeploymentJobId) return;
   setButtonLoading(execPreflightBtn, 'Checking…', true);
   try {
-    const response = await fetch(
+    // SSH connect + capability scan can legitimately take minutes.
+    const response = await fetchWithTimeout(
       `/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/preflight`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
       },
+      240000,
     );
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -2079,7 +2418,7 @@ execPreflightBtn?.addEventListener('click', async () => {
         ]);
         return;
       }
-      throw new Error(typeof detail === 'string' ? detail : 'The preflight check could not be completed.');
+      throw new Error(apiErrorMessage(data, 'The preflight check could not be completed.'));
     }
     resetExecutionView();
     renderPreflight(data);
@@ -2099,9 +2438,9 @@ execCancelBtn?.addEventListener('click', async () => {
   if (!activeRunId) return;
   setButtonLoading(execCancelBtn, 'Cancelling…', true);
   try {
-    const response = await fetch(`/api/deployment-runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' });
+    const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' }, 30000);
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.detail || 'Could not cancel the deployment.');
+    if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not cancel the deployment.'));
     showToast('Cancellation requested; the active server process will be stopped safely.', 'ban');
   } catch (error) {
     showToast(error.message, 'circle-alert');
@@ -2115,14 +2454,14 @@ async function restoreExecution() {
   if (!activeDeploymentJobId) return;
   try {
     // Gate 2 only opens once Gate 1 has closed, so check the job first.
-    const jobResponse = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`);
+    const jobResponse = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}`, {}, 20000);
     if (!jobResponse.ok) return;
     const job = await jobResponse.json();
     if (job.status !== 'APPROVED') return;
     showExecution();
     setRunStatus('NONE');
 
-    const response = await fetch(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/run`);
+    const response = await fetchWithTimeout(`/api/deployment-jobs/${encodeURIComponent(activeDeploymentJobId)}/run`, {}, 20000);
     if (!response.ok) return;  // Approved, but never executed yet.
     const run = await response.json();
     resetExecutionView();

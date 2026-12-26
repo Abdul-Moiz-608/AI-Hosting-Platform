@@ -8,8 +8,8 @@ real VPS available in this environment (see "Not verified" below).
 | Area | Command / method | Result |
 | --- | --- | --- |
 | Python backend (38 modules in `app/`, `docker/worker.py`) | `python -m compileall app tests docker` | ✅ all compile |
-| Python test suite (19 test files) | `python -m pytest -q` | ✅ **186 passed**, 0 failed |
-| AI Deployment Doctor (19 TypeScript files) | `npm test` (tsc build + node test runner) | ✅ **67 passed**, 0 failed |
+| Python test suite | `python -m pytest tests -q` | ✅ **308 passed**, 0 failed (2026-12-26 final) |
+| AI Deployment Doctor (TypeScript) | `npm test` (tsc build + node test runner) | ✅ **76 passed**, 0 failed (2026-12-26 final) |
 | Frontend JS (`app/static/app.js`, `app/static/fx.js`) | `node --check` | ✅ syntax valid |
 | Frontend HTML/JS wiring | ID cross-check script (113 HTML IDs vs 108 JS `#id` selectors) | ✅ no missing IDs |
 | Start script (Linux/macOS) | `bash -n start.sh` | ✅ syntax valid |
@@ -17,7 +17,7 @@ real VPS available in this environment (see "Not verified" below).
 | Live API smoke | uvicorn + curl (below) | ✅ |
 | Live provider detection | Real lookup of `8.222.236.12` | ✅ Alibaba Cloud, Singapore, AS45102 |
 | Docker Compose / Dockerfiles | Static review only | ⚠️ Docker not installed here |
-| Real VPS one-click deployment | — | ⚠️ needs a test server IP (not yet available) |
+| Real native E2E deployment | Real sshd/systemd/Caddy target, API-driven (final section) | ✅ static + Python + Node live, redeploy + rollback curl-verified |
 
 ## Python modules covered
 
@@ -397,3 +397,122 @@ Instruction: the AI must fix every error in the way of deployment.
   DOCTOR_URL/DOCTOR_SHARED_TOKEN in one append and exports them.
   Full suite: **250 passed**. No PowerShell in this VM, so start.ps1
   execution remains unverified here (meticulous PS 5.1-compatible review).
+
+## Real end-to-end native deployments (2026-12-26)
+
+The full pipeline was exercised against a **real local target**: a real
+`sshd` (key auth, port 2222), real systemd, real Caddy, a fresh LaunchForge
+instance (fresh SQLite DB, generated secrets, deterministic Doctor, no LLM
+key), server added through the real API (provider auto-detected
+`byo_vps`), the real bootstrap command run as root, server `READY`,
+heartbeat verified. Every deployment below went through analysis → plan →
+approval → capability scan/remediation → transfer → validation → systemd
+unit → health check → Caddy proxy → activation, and was curl-verified.
+
+Disclosed shims (everything downstream of these was real):
+
+1. Bootstrap installs `docker.io` when Docker is absent; a PATH-only
+   `docker --version` shim was present only while running bootstrap so the
+   native E2E would not install a Docker engine. Docker backend untouched.
+2. The pipeline accepts GitHub repository URLs; three tiny local sample
+   repos were mapped onto `https://github.com/launchforge-e2e/...` URLs via
+   git `url.<file://...>.insteadOf` rewrites. Pipeline code unchanged;
+   repository metadata was supplied inline, the browser's normal API path.
+3. Bootstrap callback used `http://127.0.0.1:18000` via the new test-only
+   `ALLOW_LOCAL_BOOTSTRAP_BASE_URL=true` gate (loopback HTTP only, default
+   off; non-loopback HTTP still rejected, external HTTPS unchanged).
+4. Proxy hostnames are `*.apps.local` with Caddy's internal CA, verified
+   with `--resolve ...:443:127.0.0.1`. Public DNS/ACME not exercised.
+
+Results (all HTTP 200 with the expected body, direct port and via Caddy
+HTTPS proxy):
+
+| App | Direct | Proxy | Notes |
+| --- | --- | --- | --- |
+| Static site (caddy file-server) | `:30173` ✅ | ✅ | caddy auto-installed by capability remediation |
+| Python FastAPI/uvicorn (venv) | `:30118` ✅ v1 → v2 | ✅ | redeploy + rollback below |
+| Node HTTP app (npm) | `:30415` ✅ | ✅ | npm repaired without downgrading Node 24 |
+
+- Transfer reuse proven on retries (static 4 files, Python 7 files, Node
+  6 files already delivered; no re-transfer).
+- Redeploy: Python v2 deployed over running v1 (new release, service
+  restart, curl `... OK v2`); activation recorded v1 as previous
+  known-good. Rollback via `POST /api/deployment-jobs/{id}/doctor/rollback`
+  restored v1 (curl `... OK v1`, health-checked before pointer swap) and
+  a second rollback rolled forward to v2 — rollback is reversible. With no
+  recorded previous release it refuses honestly.
+- Test counts at the end: Python **308 passed**, Doctor **76 passed**.
+
+### Failures found by E2E and fixed at root cause (each with regression tests)
+
+1. Bootstrap handshake 422: multiline `systemctl is-active` output broke
+   facts JSON → single-line sanitization + numeric validation + curl
+   timeouts (`tests/test_bootstrap_facts.py`).
+2. Unbounded `apt-get update` hung for minutes → install from existing
+   lists first, one bounded update retry, Acquire timeouts, whole update
+   wrapped in `timeout 240`; curl timeouts in provisioning paths.
+3. Capability failure count included remediation notes → counts blocking
+   FAIL checks only.
+4. systemd 200/CHDIR: deployment-tree ancestors were `750 root:root`
+   (umask 027) → provisioning and Doctor repair chmod 755 every ancestor
+   (`tests/test_traversal_permissions.py`).
+5. Embedded `$PORT` not expanded by systemd → generated commands use
+   `${PORT}`; unit installer normalizes `$PORT` → `${PORT}`, pins the
+   resolved executable (venv tools) over `/usr/bin/env <bin>`, appends
+   host/port/bind where missing (`tests/test_execstart_normalization.py`).
+   Doctor classifies the unexpanded-port signature correctly.
+6. Proxy never attached: native artifacts lacked the Caddyfile and the
+   distro Caddyfile did not import `conf.d/*.caddy` → Caddyfile is a
+   required native artifact; attach/repair creates `conf.d` + log dir,
+   adds the import once, validates the whole config before reload.
+7. Detached installer launcher held the SSH pipe (`a && b &` backgrounds
+   the whole list) → brace-group backgrounding; launcher timeout probes
+   the sentinel instead of orphaning work (`tests/test_detached_launch.py`).
+8. Node provisioning would downgrade Node 24 → 18 to restore npm, and
+   `package.json` without a lockfile hid the npm requirement → npm
+   defaults from `package.json`, capability remediation routes npm to
+   Node provisioning, provisioning repairs npm at the current major from
+   already-configured repositories first (NodeSource only if still
+   missing).
+9. Redeploy of a healthy app was blocked by its own service holding the
+   assigned port → capability probe checks the plan's service state; own
+   running service passes, foreign listener still blocks
+   (`tests/test_capability_port_own_service.py`).
+10. Fresh venv was `750 root:root` (deps install as root after
+    provisioning chown) → 203/EXEC for the service user → dependency
+    step hands `.venv`/`node_modules`/`vendor`/`.bundle` to the service
+    user; `REPAIR_LAUNCHER` also fixes venv traversal.
+11. Heartbeat cron installed but cron daemon stopped → server flipped
+    DISCONNECTED and deployments were refused → bootstrap best-effort
+    `systemctl enable --now cron|crond` and sends one heartbeat
+    immediately.
+12. Rollback was unimplemented (honest refusal) → implemented as above
+    (`tests/test_rollback.py`, shell-level with stubbed systemctl/curl).
+13. Test suite depended on the workspace `.env` `VAULT_MASTER_KEY`
+    validity (4 Fernet failures) → `tests/conftest.py` forces a hermetic
+    environment (generated Fernet key, temp DB, cleared tokens) before
+    app imports.
+
+### Audit remainder (all 41 `app/*.py` skimmed)
+
+Fixed: Windows `taskkill` subprocesses in `tunnels.py` now have timeouts
+(and the post-taskkill wait cannot raise); `project_transfer` git timeouts
+surface as a clear `TransferError` instead of a raw `TimeoutExpired`.
+Accepted with rationale: all `urlopen` calls already carry timeouts; the
+`while True` loops are queue workers or deadline/stall/cancel-bounded
+pollers; the 55 `except Exception` sites log, roll back, redact, or
+degrade intentionally (diagnostics/evidence paths) rather than swallowing
+deployment failures; `datetime.utcnow()` deprecation warnings remain
+(cosmetic, tracked separately). Doctor "evidence budget exhausted"
+messaging and weak `StandardError=journal` summary extraction were
+observed during failures; root-cause lines were present in diagnostics
+JSON, so these are presentation improvements, not correctness gaps.
+
+### Honest limits
+
+Same-machine target (loopback SSH), local git transport shim, docker
+version shim during bootstrap only, internal-CA `.apps.local` proxy
+hostnames, VM apt mirror slowness (one mirror repeatedly ignored; bounded
+timeouts now cap the damage). Not yet proven: a public VPS with real
+domain/DNS/ACME, Docker strategy (intentionally Coming Soon), and
+multi-user production hosting.

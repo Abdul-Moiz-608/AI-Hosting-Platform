@@ -6,8 +6,21 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-  Write-Host "Python 3.11+ is required. Install it from https://www.python.org/downloads/ and run this again." -ForegroundColor Red
+# Find a real Python 3.11+. The Microsoft Store "python" stub and old
+# installs otherwise fail later with cryptic venv/pip errors.
+function Test-Python311([string]$Exe, [string[]]$Prefix) {
+  if (-not (Get-Command $Exe -ErrorAction SilentlyContinue)) { return $false }
+  try {
+    & $Exe @Prefix -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+    return ($LASTEXITCODE -eq 0)
+  } catch { return $false }
+}
+$pythonExe = $null; $pythonPrefix = @()
+if (Test-Python311 "python" @()) { $pythonExe = "python" }
+elseif (Test-Python311 "py" @("-3")) { $pythonExe = "py"; $pythonPrefix = @("-3") }
+if (-not $pythonExe) {
+  Write-Host "Python 3.11+ is required (not found, or the Microsoft Store stub answered instead)." -ForegroundColor Red
+  Write-Host "Fix (one step): install Python 3.11+ from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'), then rerun .\start.ps1." -ForegroundColor Red
   exit 1
 }
 # If the API port is already taken, an old LaunchForge is almost certainly
@@ -23,16 +36,35 @@ function Test-PortInUse([int]$Port) {
   } catch { return $false } finally { $client.Close() }
 }
 if (Test-PortInUse 8000) {
-  Write-Host "LaunchForge is already running (port 8000 is in use)." -ForegroundColor Yellow
-  Write-Host "Stop the old instance first: go to its terminal and press Ctrl+C, then rerun .\start.ps1." -ForegroundColor Yellow
+  Write-Host "Port 8000 is already in use - an old LaunchForge is probably still running." -ForegroundColor Yellow
+  Write-Host "Stop it first: go to its terminal and press Ctrl+C, then rerun .\start.ps1." -ForegroundColor Yellow
   Write-Host "Or just open http://127.0.0.1:8000 if that instance is the one you want." -ForegroundColor Yellow
+  Write-Host "If something else owns port 8000, close that app first. Nothing was killed automatically." -ForegroundColor Yellow
   exit 1
 }
 
-if (-not (Test-Path ".venv")) { python -m venv .venv }
+# A .venv without its python.exe is a broken/generated leftover: recreate it
+# instead of failing on every pip call. Only the generated venv is touched.
+if ((Test-Path ".venv") -and -not (Test-Path ".venv\Scripts\python.exe")) {
+  Write-Host "Existing .venv is incomplete (no Scripts\python.exe) - recreating it..." -ForegroundColor Yellow
+  Remove-Item ".venv" -Recurse -Force
+}
+if (-not (Test-Path ".venv")) {
+  & $pythonExe @pythonPrefix -m venv .venv
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path ".venv\Scripts\python.exe")) {
+    Write-Host "Creating the Python virtual environment failed (see output above)." -ForegroundColor Red
+    Write-Host "Fix: reinstall Python 3.11+ from https://www.python.org/downloads/ with pip included, then rerun .\start.ps1." -ForegroundColor Red
+    exit 1
+  }
+}
 Write-Host "Installing Python dependencies..." -ForegroundColor Cyan
-& .\.venv\Scripts\python.exe -m pip install -q --upgrade pip
-& .\.venv\Scripts\python.exe -m pip install -q -r requirements.txt
+# pip self-upgrade is best-effort: offline/cached setups must not die here
+# when the requirements themselves are already satisfied.
+& .\.venv\Scripts\python.exe -m pip install -q --disable-pip-version-check --upgrade pip
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Note: pip self-upgrade failed (offline?) - continuing with the bundled pip." -ForegroundColor Yellow
+}
+& .\.venv\Scripts\python.exe -m pip install -q --disable-pip-version-check -r requirements.txt
 if ($LASTEXITCODE -ne 0) {
   Write-Host "Installing Python dependencies failed (see output above). Check your network, then rerun .\start.ps1." -ForegroundColor Red
   exit 1
@@ -42,7 +74,7 @@ if (-not (Test-Path ".env")) {
   $vault = & .\.venv\Scripts\python.exe -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
   $admin = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
   $doctor = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
-  @"
+  $envText = @"
 APP_NAME=LaunchForge
 ENVIRONMENT=development
 API_HOST=127.0.0.1
@@ -57,7 +89,9 @@ REDIS_URL=
 CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
 GROQ_API_KEY=
 DOCTOR_URL=http://127.0.0.1:8010
-"@ | Set-Content -Encoding utf8 .env
+"@
+  [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot ".env"), $envText,
+    (New-Object System.Text.UTF8Encoding($false)))
   Write-Host "Created .env with generated secrets." -ForegroundColor Green
   Write-Host "Your dashboard admin token is in .env as ADMIN_TOKEN - the dashboard will ask for it once." -ForegroundColor Yellow
 }
@@ -214,7 +248,7 @@ function Start-Doctor {
     Push-Location "ai-deployment-doctor"
     try {
       if (-not (Test-Path "node_modules")) {
-        & npm install
+        & npm install --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
       }
       & npm run build

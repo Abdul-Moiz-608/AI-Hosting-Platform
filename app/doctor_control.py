@@ -6,6 +6,7 @@ SSH session, never model-produced shell text.
 """
 from __future__ import annotations
 
+import json
 import time
 import shlex
 from urllib.parse import urlparse
@@ -16,14 +17,28 @@ try:
     from .execution_transport import connect
     from .models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, Server
     from .transparency import redact
-    from .doctor_tools import run_diagnostic_tools
+    from .command_policy import (
+        REMEDIATIONS, PolicyViolation, classify_failure, render_command, validate_request,
+    )
+    from .config import get_settings
+    from .doctor_tools import (
+        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        run_diagnostic_tools,
+    )
     from .doctor_evidence import failure_context, validate_plan_artifacts
 except ImportError:
     from execution_pipeline import active_run_for_job, create_run, latest_run_for_job, preflight, start_in_background
     from execution_transport import connect
     from models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, Server
     from transparency import redact
-    from doctor_tools import run_diagnostic_tools
+    from command_policy import (
+        REMEDIATIONS, PolicyViolation, classify_failure, render_command, validate_request,
+    )
+    from config import get_settings
+    from doctor_tools import (
+        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        run_diagnostic_tools,
+    )
     from doctor_evidence import failure_context, validate_plan_artifacts
 
 
@@ -91,11 +106,16 @@ def collect_evidence(db, job_id: str, server_id: str | None = None, run_id: str 
     session = connect(server)
     try:
         tool_results = run_diagnostic_tools(session, record.plan)
+        sections = collect_service_diagnostics(session, record.plan)
     finally:
         session.close()
+    diagnostics = build_step_diagnostics(
+        record.plan, str(failure.get("failedStepId") or "START_SERVICE"),
+        f"{failure.get('stdout') or ''}\n{failure.get('stderr') or ''}\n{failure.get('note') or ''}",
+        sections)
     strategy = str((record.plan.get("strategy") or {}).get("strategy") or "NATIVE").upper()
-    service_status = tool_results.get("process_service", "service not declared")
-    journal = tool_results.get("systemd_unit", "service not declared")
+    service_status = diagnostics.get("service_status") or tool_results.get("process_service", "service not declared")
+    journal = diagnostics.get("journal_excerpt") or tool_results.get("systemd_unit", "service not declared")
     process = tool_results.get("process_service", "")
     port_status = tool_results.get("application_health") or tool_results.get("network_snapshot", "port not declared")
     runtime = tool_results.get("executable_runtime", "") + "\n" + tool_results.get("python_runtime", "") + "\n" + tool_results.get("node_runtime", "")
@@ -108,6 +128,9 @@ def collect_evidence(db, job_id: str, server_id: str | None = None, run_id: str 
         "failedCommand": failure.get("failedCommand"), "stdout": failure.get("stdout"), "stderr": failure.get("stderr"),
         "stdoutTail": failure.get("stdout")[-2000:] if failure.get("stdout") else "", "stderrTail": failure.get("stderr")[-2000:] if failure.get("stderr") else "",
         "failureContext": failure,
+        # Structured root-cause contract: classification, journal excerpt,
+        # root-cause lines, tried fixes and the exact next action.
+        "diagnostics": diagnostics,
         "serviceStatus": service_status, "journalTail": journal, "processStatus": process, "portStatus": port_status,
         "runtimeVersion": runtime, "workingDirectory": release, "relevantFiles": [release] if release else [],
         "permissions": permissions, "environmentPresence": {"valuesIncluded": False, "declared": list((record.plan.get("environment") or {}).keys())[:100]},
@@ -115,6 +138,71 @@ def collect_evidence(db, job_id: str, server_id: str | None = None, run_id: str 
         "generatedArtifacts": artifact_validation.get("artifacts", []), "artifactValidation": artifact_validation,
         "bounded": True, "strategy": strategy,
         "diagnosticTools": {key: value[-1200:] for key, value in tool_results.items()},
+    })
+
+
+
+def _apply_approved_remediation(db, job_id: str, remediation_id: str,
+                                server_id: str | None = None,
+                                run_id: str | None = None) -> dict:
+    """Execute one command-policy remediation selected by ID only.
+
+    Parameters are never accepted from the Doctor/LLM: they are re-derived
+    here by classifying the stored failure (plus fresh read-only journal
+    diagnostics when needed) against the approved plan. If the current
+    evidence does not classify to the requested ID, nothing runs.
+    """
+    job, record = _plan(db, job_id)
+    server = _server(db, server_id)
+    run = db.get(DeploymentRun, run_id) if run_id else latest_run_for_job(db, job_id)
+    failure = failure_context(run, getattr(run, "error", "") or "") if run else {}
+    step_id = str(failure.get("failedStepId") or "START_SERVICE")
+    failure_text = json.dumps(failure, default=str)
+    diagnosis = classify_failure(step_id, failure_text, record.plan)
+    sections: dict = {}
+    if diagnosis is None or diagnosis.remediation_id != remediation_id:
+        session = connect(server)
+        try:
+            sections = collect_service_diagnostics(session, record.plan)
+        finally:
+            session.close()
+        diagnosis = classify_failure(
+            step_id, diagnostics_text(failure_text, sections), record.plan)
+    if diagnosis is None or diagnosis.remediation_id != remediation_id:
+        diagnostics = build_step_diagnostics(
+            record.plan, step_id, failure_text, sections)
+        return redact({
+            "succeeded": False, "remediationId": remediation_id,
+            "summary": (
+                f"Refused: current evidence classifies as "
+                f"{diagnosis.classification if diagnosis else 'UNKNOWN'}"
+                f" ({diagnosis.signature if diagnosis else 'unknown'}), not "
+                f"{remediation_id}; no command was run. "
+                f"Next action: {diagnostics['next_action']}"),
+            "diagnostics": diagnostics,
+        })
+    try:
+        spec, params = validate_request(diagnosis.request())
+    except PolicyViolation as violation:
+        return {"succeeded": False, "remediationId": remediation_id,
+                "summary": f"Refused by strict policy: {violation}"}
+    timeout = (get_settings().execution_remediation_timeout_seconds
+               if remediation_id in {"INSTALL_SYSTEM_TOOL", "REINSTALL_VENV_TOOL",
+                                     "REINSTALL_PYTHON_DEPENDENCIES",
+                                     "REINSTALL_NODE_DEPENDENCIES", "ADD_SWAP"}
+               else 180)
+    session = connect(server)
+    try:
+        result = session.run(render_command(spec, params, record.plan),
+                             timeout=timeout, privileged=True)
+    finally:
+        session.close()
+    detail = (result.stderr or result.stdout or "").strip()[-500:]
+    return redact({
+        "succeeded": bool(result.ok), "remediationId": remediation_id,
+        "classification": diagnosis.classification,
+        "rootCause": diagnosis.root_cause,
+        "summary": detail or f"Approved fix {remediation_id} applied.",
     })
 
 
@@ -132,7 +220,8 @@ def apply_remediation(db, job_id: str, remediation_id: str, server_id: str | Non
         "RESTART_OWNED_SERVICE", "RELEASE_STALE_PORT", "REMOVE_STALE_PROCESS",
         "REPAIR_RELEASE_SYMLINK", "RELOAD_REVERSE_PROXY", "RESTART_OWNED_CONTAINER",
         "REPAIR_VOLUME_MOUNT", "REFRESH_DEPLOYMENT_STATE", "RETRY_FAILED_STEP",
-    }
+        "RETRY_TRANSIENT_NETWORK", "REBUILD_DEPLOYMENT_ARTIFACTS",
+    } | set(REMEDIATIONS)
     allowed = evidence_only | mutating
     if remediation_id not in allowed:
         return {"succeeded": False, "summary": "The remediation ID is not registered."}
@@ -146,8 +235,17 @@ def apply_remediation(db, job_id: str, remediation_id: str, server_id: str | Non
         return restart(db, job_id, server_id)
     if remediation_id == "RESTART_OWNED_CONTAINER":
         return restart(db, job_id, server_id)
-    if remediation_id == "RETRY_FAILED_STEP":
+    if remediation_id in REMEDIATIONS:
+        return _apply_approved_remediation(db, job_id, remediation_id, server_id, run_id)
+    if remediation_id == "RETRY_FAILED_STEP" or remediation_id == "RETRY_TRANSIENT_NETWORK":
         return resume(db, job_id, server_id, None)
+    if remediation_id == "REBUILD_DEPLOYMENT_ARTIFACTS":
+        # Artifacts are regenerated by the transfer stage of a resumed run;
+        # claiming a rebuild here without running it would be a fake fix.
+        return {"succeeded": False, "remediationId": remediation_id, "summary": (
+            "Deployment artifacts are regenerated during project transfer; "
+            "resume the deployment (RETRY_FAILED_STEP) to rebuild them. No "
+            "server state was changed by this call.")}
     if remediation_id == "REFRESH_DEPLOYMENT_STATE":
         run = db.get(DeploymentRun, run_id) if run_id else latest_run_for_job(db, job_id)
         if run and run.status in {"FAILED", "BLOCKED"}:
@@ -171,16 +269,29 @@ def apply_remediation(db, job_id: str, remediation_id: str, server_id: str | Non
                 "Stop the process using the assigned port, or re-plan for a different "
                 "port, then retry.")}
         if remediation_id == "RELOAD_REVERSE_PROXY":
-            result = session.run("nginx -t 2>/dev/null && nginx -s reload 2>/dev/null || systemctl reload nginx 2>/dev/null || systemctl reload caddy 2>/dev/null || true", timeout=30, privileged=True)
-            return {"succeeded": result.ok, "summary": "Attempted to reload the reverse proxy configuration.", "remediationId": remediation_id}
+            spec, params = validate_request(
+                {"remediationId": "RELOAD_PROXY", "params": {}, "confidence": 1.0})
+            result = session.run(render_command(spec, params, record.plan),
+                                 timeout=60, privileged=True)
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            return {"succeeded": result.ok,
+                    "summary": detail or "Managed reverse proxy reloaded.",
+                    "remediationId": remediation_id}
         if remediation_id == "REPAIR_RELEASE_SYMLINK":
-            if not release:
-                return {"succeeded": False, "summary": "No release directory is declared in the plan.", "remediationId": remediation_id}
-            check_cmd = f"test -d {shlex.quote(release)} && echo ok || echo missing"
-            result = session.run(check_cmd, timeout=15, privileged=True)
-            if "ok" in (result.stdout or ""):
-                return {"succeeded": True, "summary": f"Release directory {release} exists and is valid.", "remediationId": remediation_id}
-            return {"succeeded": False, "summary": f"Release directory {release} does not exist; manual intervention required.", "remediationId": remediation_id}
+            current = str(resources.get("current_symlink") or "")
+            if not release or not current:
+                return {"succeeded": False, "summary": "No release directory/current pointer is declared in the plan.", "remediationId": remediation_id}
+            # Actually repair the pointer (the old handler only checked that
+            # the release existed and reported success without changing it).
+            spec, params = validate_request({
+                "remediationId": "REPAIR_RELEASE_POINTER",
+                "params": {"release": release, "current": current}, "confidence": 1.0})
+            result = session.run(render_command(spec, params, record.plan),
+                                 timeout=60, privileged=True)
+            detail = (result.stderr or result.stdout or "").strip()[-300:]
+            return {"succeeded": result.ok,
+                    "summary": detail or f"Current pointer repaired to {release}.",
+                    "remediationId": remediation_id}
         if remediation_id == "REPAIR_VOLUME_MOUNT":
             if "DOCKER" not in strategy:
                 return {"succeeded": False, "summary": "Volume repair is only applicable to Docker deployments.", "remediationId": remediation_id}
@@ -209,7 +320,7 @@ def resume(db, job_id: str, server_id: str | None = None, failed_step_id: str | 
     return {"succeeded": True, "summary": "The existing Python deployment pipeline was resumed.", "run_id": run.id}
 
 
-def wait_for_run(db, run_id: str | None, timeout_seconds: int = 180) -> dict:
+def wait_for_run(db, run_id: str | None, timeout_seconds: int = 600) -> dict:
     if not run_id:
         return {"succeeded": False, "summary": "No deployment run was returned."}
     deadline = time.monotonic() + timeout_seconds
@@ -288,6 +399,53 @@ def promote(db, job_id: str, server_id: str | None = None, run_id: str | None = 
 
 
 def rollback(db, job_id: str, server_id: str | None = None, run_id: str | None = None) -> dict:
-    # The current plan does not persist a previous-release pointer before
-    # activation. Refuse rather than guessing from directory ordering.
-    return {"succeeded": False, "summary": "Rollback is unavailable: no persisted previous known-good release exists for this job."}
+    """Roll back to the previous known-good release recorded at activation.
+
+    ACTIVATE_RELEASE records the outgoing health-verified release in
+    shared/previous-release; the approved ROLLBACK_TO_PREVIOUS_RELEASE
+    remediation reads that marker on the server (never a caller-supplied
+    path), reinstalls its unit, restarts, health-checks, and only then
+    swaps the current pointer. No marker = honest refusal, no guessing
+    from directory ordering.
+    """
+    _, record = _plan(db, job_id)
+    server = _server(db, server_id)
+    resources = record.plan.get("resources") or {}
+    strategy = str((record.plan.get("strategy") or {}).get("strategy") or "NATIVE").upper()
+    if "DOCKER" in strategy:
+        return {"succeeded": False, "summary": (
+            "Rollback is implemented for native deployments; this plan uses "
+            f"{strategy}, so no server state was changed.")}
+    try:
+        from .deployment_resources import system_identity
+    except ImportError:
+        from deployment_resources import system_identity
+    service = str(resources.get("service_name") or "")
+    user = str(resources.get("service_user") or "") or system_identity(service)
+    try:
+        spec, params = validate_request({
+            "remediationId": "ROLLBACK_TO_PREVIOUS_RELEASE", "confidence": 1.0,
+            "params": {
+                "path": str(resources.get("deployment_path") or ""),
+                "release": str(resources.get("release_directory") or ""),
+                "current": str(resources.get("current_symlink") or ""),
+                "service": service,
+                "slug": str(resources.get("app_slug") or ""),
+                "user": user,
+                "port": int(resources.get("host_port") or 0),
+            }})
+    except PolicyViolation as violation:
+        return {"succeeded": False,
+                "summary": f"Rollback refused by strict policy: {violation}"}
+    session = connect(server)
+    try:
+        result = session.run(render_command(spec, params, record.plan),
+                             timeout=300, privileged=True)
+    finally:
+        session.close()
+    detail = (result.stdout or result.stderr or "").strip()[-600:]
+    return redact({
+        "succeeded": bool(result.ok),
+        "summary": detail or ("Rolled back to the previous known-good release."
+                              if result.ok else "Rollback failed."),
+    })

@@ -18,7 +18,7 @@ def test_flask_source_is_not_misclassified_as_static(tmp_path: Path) -> None:
 
     assert detection.framework == "Flask"
     assert detection.runtime == "Python"
-    assert detection.start_cmd == "python -m flask --app app run --host 0.0.0.0 --port $PORT"
+    assert detection.start_cmd == "python -m flask --app app run --host 0.0.0.0 --port ${PORT}"
 
 
 def test_fastapi_source_is_detected_without_dependency_manifest(tmp_path: Path) -> None:

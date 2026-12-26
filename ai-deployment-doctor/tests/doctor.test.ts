@@ -46,7 +46,7 @@ test("audit blocks a requested and planned strategy mismatch", () => {
 });
 
 test("knowledge base recognizes known and unknown signatures", () => {
-  assert.equal(lookupKnownFailure("systemd failed to load unit")?.remediationId, "REVIEW_GENERATED_UNIT");
+  assert.equal(lookupKnownFailure("systemd failed to load unit")?.remediationId, "REINSTALL_SERVICE_UNIT");
   assert.equal(lookupKnownFailure("quantum widget returned an opaque failure"), undefined);
 });
 
@@ -124,7 +124,7 @@ test("user-owned failure produces actionable user escalation", async () => {
     deploymentJobId: "job-user", approved: true, plan: cleanPlan, currentFailure: "missing required environment variable DATABASE_URL",
   });
   assert.equal(result.outcome, "USER_ACTION_REQUIRED");
-  assert.match(result.report?.nextAction ?? "", /configuration|dependency/i);
+  assert.match(result.report?.nextAction ?? "", /Set the named variable|Environment/i);
 });
 
 test("typed action authorization rejects arbitrary commands and foreign resources", () => {
@@ -167,16 +167,22 @@ test("recovery collects concrete evidence before diagnosing an opaque exit code"
     deploymentJobId: "job-opaque-provision", approved: true, plan: cleanPlan, currentFailure: failure,
   });
   assert.equal(result.outcome, "ESCALATED");
-  assert.equal(result.diagnosis, undefined);
+  // Deterministic mode: an unknown signature gets a deterministic UNKNOWN
+  // diagnosis with the evidence report - never "verify the Kimi key".
+  assert.equal(result.diagnosis?.classification, "UNKNOWN");
+  assert.equal(result.mode?.mode, "deterministic");
   assert.ok(result.evidence!.length >= 1, "must collect at least initial evidence");
   assert.ok(executor.calls.includes("evidence"), "executor must collect evidence");
-  assert.match(result.error ?? "", /exhausted|No reliable diagnosis|not configured/i);
+  assert.doesNotMatch(result.error ?? "", /Kimi/i);
+  assert.doesNotMatch(result.report?.nextAction ?? "", /Kimi API endpoint and key/i);
+  assert.match(result.report?.nextAction ?? "", /root-cause lines|journal/i);
   assert.equal(lookupKnownFailure(failure), undefined);
   assert.equal(failureSignature(failure), failureSignature({ ...failure, failureContext: { ...failure.failureContext, executionError: "Step exited with code 6. Documented rollback: Remove the created network." } }));
 });
 
 test("broader server failures select bounded runbooks without selecting commands", () => {
-  assert.equal(lookupKnownFailure("permission denied writing the release")?.classification, "APPLICATION_STARTUP_FAILURE");
+  assert.equal(lookupKnownFailure("permission denied writing the release")?.classification, "PERMISSION");
+  assert.equal(lookupKnownFailure("permission denied writing the release")?.remediationId, "REPAIR_PERMISSIONS");
   assert.equal(lookupKnownFailure("temporary failure in name resolution")?.classification, "DNS");
   assert.equal(lookupKnownFailure("docker container unhealthy")?.classification, "DOCKER");
   assert.equal(lookupRunbook("nginx upstream connection refused")?.classification, "REVERSE_PROXY_FAILURE");
@@ -190,24 +196,28 @@ test("static LaunchForge artifact findings outrank an infrastructure suggestion"
   assert.equal(result.owner, "LAUNCHFORGE");
 });
 
-test("read-only port evidence does not masquerade as a successful remediation", async () => {
+test("port conflict is a user action and never kills the unknown process", async () => {
   const executor = new FakeExecutor();
   const result = await new DoctorService(undefined, undefined, undefined, executor).run({
     deploymentJobId: "job-port-evidence", approved: true, plan: cleanPlan, currentFailure: "address already in use",
   });
-  assert.equal(result.outcome, "ESCALATED");
+  assert.equal(result.outcome, "USER_ACTION_REQUIRED");
   assert.equal(result.remediationId, "COLLECT_PORT_HEALTH_EVIDENCE");
   assert.equal(executor.calls.includes("resume"), false);
-  assert.match(result.error ?? "", /read-only evidence/i);
+  assert.match(result.report?.nextAction ?? "", /Stop the process|re-plan/i);
 });
 
-test("service startup failure uses only the plan-owned restart action", async () => {
+test("service startup failure is fixed deterministically without any LLM key", async () => {
   const executor = new FakeExecutor();
   const plan = { ...cleanPlan, resources: { ...cleanPlan.resources, service_name: "launchforge-app" } };
   const result = await new DoctorService(undefined, undefined, undefined, executor).run({
     deploymentJobId: "job-owned-restart", approved: true, plan, currentFailure: "systemd failed to start service",
   });
-  assert.equal(result.outcome, "ESCALATED");
-  assert.ok(result.remediationId, "must select a remediation");
-  assert.equal(executor.calls.includes("resume"), false, "must not resume before remediation completes");
+  // No Kimi/Groq key in the test env: deterministic mode must still fix a
+  // known signature and complete, never escalate for the missing LLM.
+  assert.equal(result.mode?.mode, "deterministic");
+  assert.equal(result.outcome, "SUCCESS");
+  assert.equal(result.remediationId, "RESTART_OWNED_SERVICE");
+  assert.ok(executor.calls.includes("restart"), "must restart only the plan-owned service");
+  assert.ok(executor.calls.includes("resume"), "must resume after the fix verifies");
 });

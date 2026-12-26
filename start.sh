@@ -6,7 +6,14 @@
 # dashboard shows exactly why the Doctor is unavailable.
 set -euo pipefail
 cd "$(dirname "$0")"
-command -v python3 >/dev/null || { echo "Python 3.11+ is required."; exit 1; }
+command -v python3 >/dev/null || {
+  echo "Python 3.11+ is required. Install it (https://www.python.org/downloads/ or your package manager), then rerun ./start.sh."
+  exit 1
+}
+python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>/dev/null || {
+  echo "Python 3.11+ is required; found: $(python3 --version 2>&1). Install a newer Python, then rerun ./start.sh."
+  exit 1
+}
 # If the API port is already taken, an old LaunchForge is almost certainly
 # still running in another terminal. Say so plainly; kill nothing.
 if python3 -c "
@@ -15,15 +22,31 @@ s = socket.socket()
 s.settimeout(0.4)
 sys.exit(0 if s.connect_ex(('127.0.0.1', 8000)) == 0 else 1)
 " 2>/dev/null; then
-  echo "LaunchForge is already running (port 8000 is in use)."
-  echo "Stop the old instance first: go to its terminal and press Ctrl+C, then rerun ./start.sh."
+  echo "Port 8000 is already in use - an old LaunchForge is probably still running."
+  echo "Stop it first: go to its terminal and press Ctrl+C, then rerun ./start.sh."
   echo "Or just open http://127.0.0.1:8000 if that instance is the one you want."
+  echo "If something else owns port 8000, close that app first. Nothing was killed automatically."
   exit 1
 fi
-[ -d .venv ] || python3 -m venv .venv
+# A .venv without its python is a broken/generated leftover: recreate it
+# instead of failing on every pip call. Only the generated venv is touched.
+if [ -d .venv ] && [ ! -x .venv/bin/python ]; then
+  echo "Existing .venv is incomplete (no bin/python) - recreating it..."
+  rm -rf .venv
+fi
+if [ ! -d .venv ]; then
+  python3 -m venv .venv || {
+    echo "Creating the Python virtual environment failed (see output above)."
+    echo "On Debian/Ubuntu the usual fix is: sudo apt install python3-venv, then rerun ./start.sh."
+    exit 1
+  }
+fi
 echo "Installing Python dependencies..."
-./.venv/bin/python -m pip install -q --upgrade pip
-./.venv/bin/python -m pip install -q -r requirements.txt || {
+# pip self-upgrade is best-effort: offline/cached setups must not die here
+# when the requirements themselves are already satisfied.
+./.venv/bin/python -m pip install -q --disable-pip-version-check --upgrade pip || \
+  echo "Note: pip self-upgrade failed (offline?) - continuing with the bundled pip."
+./.venv/bin/python -m pip install -q --disable-pip-version-check -r requirements.txt || {
   echo "Installing Python dependencies failed (see output above). Check your network, then rerun ./start.sh."
   exit 1
 }
@@ -47,6 +70,7 @@ CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
 GROQ_API_KEY=
 DOCTOR_URL=http://127.0.0.1:8010
 ENV
+  chmod 600 .env 2>/dev/null || true # .env holds generated secrets
   echo "Created .env with generated secrets. Dashboard admin token: ADMIN_TOKEN in .env"
 fi
 mkdir -p data
@@ -160,7 +184,7 @@ start_doctor() {
   if [ ! -f "$dist" ] || [ -n "$(find ai-deployment-doctor/src ai-deployment-doctor/package.json ai-deployment-doctor/tsconfig.json -newer "$dist" -print -quit 2>/dev/null)" ]; then
     echo "Building AI Doctor (first run or sources changed)..."
     if [ ! -d ai-deployment-doctor/node_modules ]; then
-      (cd ai-deployment-doctor && npm install) || {
+      (cd ai-deployment-doctor && npm install --no-audit --no-fund) || {
         echo "AI Doctor unavailable: 'npm install' failed in ai-deployment-doctor/ (see output above)."
         echo "  Fix: check your network, then rerun ./start.sh. LaunchForge will start without the Doctor."
         return 0

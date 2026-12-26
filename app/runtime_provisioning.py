@@ -69,8 +69,34 @@ launchforge_pkg() {
 launchforge_apt_refreshed=0
 launchforge_apt_update() {
   [ "$launchforge_apt_refreshed" = 1 ] && return 0
-  DEBIAN_FRONTEND=noninteractive apt-get update -qq || return 1
+  # Bounded acquire: a dead/slow mirror must fail in seconds, not hang the
+  # deployment until the outer remediation timeout (observed in E2E: an
+  # unbounded `apt-get update` stalled a static-site deploy for minutes).
+  # Acquire timeouts alone do not bound a proxy that accepts the
+  # connection then stalls; cap the whole update when coreutils allows.
+  if command -v timeout >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive timeout 240 apt-get update -qq \
+      -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+      -o Acquire::Retries=2 || return 1
+  else
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+      -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \
+      -o Acquire::Retries=2 || return 1
+  fi
   launchforge_apt_refreshed=1
+}
+
+launchforge_apt_install() {
+  # Fast path first: most VPS images ship usable package lists, so try the
+  # install directly and only pay for `apt-get update` when that fails
+  # (stale lists, missing candidate, superseded .deb). One bounded retry.
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+    -o Acquire::Retries=2 "$@" && return 0
+  launchforge_apt_update || return 1
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+    -o Acquire::Retries=2 "$@"
 }
 
 launchforge_try_install() {
@@ -81,7 +107,7 @@ launchforge_try_install() {
   manager=$(launchforge_pkg)
   [ -n "$manager" ] || { echo 'no supported package manager (apt, dnf, yum, apk) was found' >&2; return 1; }
   case "$manager" in
-    apt) launchforge_apt_update && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" ;;
+    apt) launchforge_apt_install "$@" ;;
     dnf) dnf install -y -q "$@" ;;
     yum) yum install -y -q "$@" ;;
     apk) apk add --no-cache "$@" ;;
@@ -208,14 +234,30 @@ def _node_install(version: str) -> str:
     distro = 'launchforge_try_install nodejs npm || true'
     if not version or not settings.runtime_provision_vendor_sources:
         return distro
+    # The declared version is a floor. When the server already runs a
+    # newer major but npm is missing (stripped image), provisioning must
+    # restore npm at the *current* major - running setup_<floor>.x would
+    # downgrade Node 24 to 18 just to repair npm (real E2E finding).
     return (
+        'launchforge_node_have=$(node --version 2>/dev/null | tr -d v | cut -d. -f1); '
+        'case "$launchforge_node_have" in \'\'|*[!0-9]*) launchforge_node_have=0 ;; esac; '
+        f'launchforge_node_want={version}; '
+        'if [ "$launchforge_node_have" -gt "$launchforge_node_want" ]; then '
+        'launchforge_node_want=$launchforge_node_have; '
+        'echo "Node.js $launchforge_node_have already satisfies the declared floor; '
+        'repairing npm at the current major instead of downgrading"; fi; '
         'launchforge_node_manager=$(launchforge_pkg); '
         'case "$launchforge_node_manager" in '
-        f'  apt) launchforge_apt_update || true; launchforge_try_install ca-certificates curl gnupg || true; '
-        f'       curl -fsSL https://deb.nodesource.com/setup_{version}.x | bash - && '
-        f'       launchforge_apt_refreshed=0 && launchforge_try_install nodejs || {distro} ;; '
+        # Existing repos first: a NodeSource-configured host restores the
+        # bundled npm by (re)installing nodejs, with no setup script and
+        # no apt-get update. Only if npm is still missing, run NodeSource.
+        f'  apt) launchforge_try_install ca-certificates curl gnupg || true; '
+        f'       if ! command -v npm >/dev/null 2>&1; then launchforge_try_install nodejs || true; fi; '
+        f'       if ! command -v npm >/dev/null 2>&1; then '
+        f'       curl -fsSL --connect-timeout 15 -m 120 "https://deb.nodesource.com/setup_${{launchforge_node_want}}.x" | bash - && '
+        f'       launchforge_apt_refreshed=0 && launchforge_try_install nodejs || {distro}; fi ;; '
         f'  dnf|yum) launchforge_try_install ca-certificates curl || true; '
-        f'       curl -fsSL https://rpm.nodesource.com/setup_{version}.x | bash - && '
+        f'       curl -fsSL --connect-timeout 15 -m 120 "https://rpm.nodesource.com/setup_${{launchforge_node_want}}.x" | bash - && '
         f'       launchforge_try_install nodejs || {distro} ;; '
         f'  *) {distro} ;; '
         'esac'
@@ -261,7 +303,7 @@ def _go_install(version: str) -> str:
         '    launchforge_try_install curl ca-certificates tar || true; '
         f'    launchforge_go_url="https://go.dev/dl/go{version}.0.linux-${{launchforge_go_arch}}.tar.gz"; '
         '    echo "installing Go from $launchforge_go_url"; '
-        '    if curl -fsSL --retry 3 -o /tmp/launchforge-go.tar.gz "$launchforge_go_url"; then '
+        '    if curl -fsSL --connect-timeout 15 -m 600 --retry 3 -o /tmp/launchforge-go.tar.gz "$launchforge_go_url"; then '
         # Replacing /usr/local/go wholesale is what the vendor documents, and it
         # is what makes a re-run idempotent instead of merging two toolchains.
         '      rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/launchforge-go.tar.gz && '
@@ -278,7 +320,7 @@ def _bun_install(version: str) -> str:
     """Install Bun using the official install script."""
     return (
         'if ! command -v bun >/dev/null 2>&1; then '
-        '  curl -fsSL https://bun.sh/install | bash && '
+        '  curl -fsSL --connect-timeout 15 -m 120 https://bun.sh/install | bash && '
         '  echo "export PATH=$HOME/.bun/bin:$PATH" >> ~/.bashrc && '
         '  export PATH=$HOME/.bun/bin:$PATH; '
         'fi'
@@ -289,7 +331,7 @@ def _deno_install(version: str) -> str:
     """Install Deno using the official install script."""
     return (
         'if ! command -v deno >/dev/null 2>&1; then '
-        '  curl -fsSL https://deno.land/install.sh | sh && '
+        '  curl -fsSL --connect-timeout 15 -m 120 https://deno.land/install.sh | sh && '
         '  echo "export PATH=$HOME/.deno/bin:$PATH" >> ~/.bashrc && '
         '  export PATH=$HOME/.deno/bin:$PATH; '
         'fi'
@@ -326,10 +368,15 @@ def package_manager_install(packages: dict[str, str]) -> str:
     dnf = packages.get("dnf", "")
     yum = packages.get("yum", "")
     apk = packages.get("apk", "")
+    # apt: install from existing lists first; update (bounded) only on
+    # failure, then one retry. See launchforge_apt_install.
+    apt_opts = ("-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "
+                "-o Acquire::Retries=2")
     return (
         f"if command -v apt-get >/dev/null 2>&1; then "
-        f"DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
-        f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {apt}; "
+        f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {apt_opts} {apt} || "
+        f"{{ DEBIAN_FRONTEND=noninteractive apt-get update -qq {apt_opts} && "
+        f"DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends {apt_opts} {apt}; }}; "
         f"elif command -v dnf >/dev/null 2>&1; then dnf install -y -q {dnf}; "
         f"elif command -v yum >/dev/null 2>&1; then yum install -y -q {yum}; "
         f"elif command -v apk >/dev/null 2>&1; then apk add --no-cache {apk}; "

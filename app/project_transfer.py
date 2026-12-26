@@ -145,6 +145,17 @@ def checkout_approved_commit(repository_url: str, commit_sha: str | None, destin
     a by-SHA fetch, a shallow clone is accepted only if it *is* that commit.
     """
     destination.mkdir(parents=True, exist_ok=True)
+    try:
+        return _checkout_approved_commit(repository_url, commit_sha, destination, timeout)
+    except subprocess.TimeoutExpired as expired:
+        raise TransferError(
+            f"Fetching the approved commit timed out after {expired.timeout}s. "
+            "Check the repository is reachable and not oversized, then retry; "
+            "nothing was transferred."
+        ) from expired
+
+
+def _checkout_approved_commit(repository_url: str, commit_sha: str | None, destination: Path, timeout: int) -> str:
     if commit_sha and re.fullmatch(r"[0-9a-f]{40}", commit_sha):
         init = _git(["init", "--quiet"], 60, destination)
         if init.returncode == 0:

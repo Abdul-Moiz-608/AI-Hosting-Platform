@@ -55,6 +55,9 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}"), REDACTED),
     (re.compile(r"\bAKIA[0-9A-Z]{12,}"), REDACTED),
     (re.compile(r"\bsk-[A-Za-z0-9]{16,}"), REDACTED),
+    (re.compile(r"\bgsk_[A-Za-z0-9]{16,}"), REDACTED),
+    (re.compile(r"\bAIza[A-Za-z0-9_-]{16,}"), REDACTED),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{16,}"), REDACTED),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{8,}"), REDACTED),
     # URL userinfo: https://user:pass@host -> https://user:[REDACTED]@host
     (re.compile(r"(://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1" + REDACTED + r"\3"),
@@ -81,8 +84,12 @@ def redact(value: Any) -> Any:
         for pattern, replacement in _REDACTIONS:
             text = pattern.sub(replacement, text)
         if len(text) > MAX_EVENT_MESSAGE_CHARS:
+            # Keep head and tail: for a failing step the root cause is at
+            # the end of the journal/output, and head-only truncation hid it.
             dropped = len(text) - MAX_EVENT_MESSAGE_CHARS
-            text = f"{text[:MAX_EVENT_MESSAGE_CHARS]}\n… {dropped} more characters truncated"
+            half = MAX_EVENT_MESSAGE_CHARS // 2
+            text = (f"{text[:half]}\n… {dropped} characters truncated from the middle …\n"
+                    f"{text[-half:]}")
         return text
     if isinstance(value, dict):
         return {

@@ -85,6 +85,18 @@ returns a 502 listing each attempt and why.
   start script adds missing Doctor settings. Startup continues for that
   session with the same defaults; close whatever holds `.env` and rerun
   the start script once so the settings are saved permanently.
+- **"running scripts is disabled on this system"** (PowerShell execution
+  policy) — run once with
+  `powershell -ExecutionPolicy Bypass -File .\start.ps1`.
+- **"AI Doctor unavailable: Node.js/npm not found"** — install Node.js
+  18+ LTS from <https://nodejs.org>, then rerun the start script.
+  LaunchForge itself runs without the Doctor; deployments still work.
+- **Doctor port 8010 already in use** — the start script prints the last
+  Doctor log lines. Free port 8010 (stop the other process) or change
+  `DOCTOR_URL` in `.env`, then rerun the start script.
+- **Python errors at startup** — Python 3.11+ is required; the start
+  script checks this and recreates a broken `.venv` automatically. On
+  Debian/Ubuntu, `sudo apt install python3-venv` fixes venv creation.
 
 ### Troubleshooting: stuck on "Connecting…" / tunnel 502
 
@@ -97,6 +109,23 @@ returns a 502 listing each attempt and why.
   resets with a clear error instead of spinning forever.
 - Hard-refresh the dashboard (Ctrl+F5) after updating, so the browser does
   not run a cached old `app.js`.
+
+### Troubleshooting: a deployment step failed / Doctor escalated
+
+The failure panel shows, in order: the **root cause** (never just an exit
+code), the failure **classification**, **what the Doctor tried**, the
+**exact next action**, and a collapsible **journal/log excerpt** exactly
+as the server reported it. The failed step in the steps list carries the
+same information. If the panel only shows a generic message, expand the
+transparency log — and hard-refresh (Ctrl+F5) after updating LaunchForge
+so the browser is not running a cached old `app.js`.
+
+The Doctor card states its mode honestly: **Deterministic** (known-failure
+classification and safe fixes) runs with **no AI key at all** — a Kimi or
+Groq key is optional and only adds AI diagnosis for unknown failures. The
+Doctor never escalates merely because a key is missing; an escalation
+shows the full reason, what was tried, and the next action. If you see an
+older message implying a Kimi key is required, update and hard-refresh.
 
 ## Deploy an application
 
@@ -211,6 +240,7 @@ Copy `.env.example` to `.env` for manual setup. Key variables:
 | `GROQ_API_KEY` | Optional AI repository analysis |
 | `KIMI_API_KEY` | Optional AI Doctor diagnosis |
 | `DOCTOR_URL` | AI Deployment Doctor service URL |
+| `ALLOW_LOCAL_BOOTSTRAP_BASE_URL` | Test-only: allow a loopback `http://127.0.0.1` bootstrap callback. Never enable for a real VPS (default `false`) |
 
 Never commit `.env`, private keys, or tokens.
 
@@ -232,7 +262,14 @@ npm test
 
 - Native deployment path is the supported release path.
 - Docker deployment backend is retained but disabled in the UI (Coming Soon).
-- Final end-to-end verification requires a real VPS IP and, for HTTPS, a
-  domain pointing at that server.
+- The full native pipeline (bootstrap → capability scan/remediation →
+  transfer → systemd → health check → Caddy HTTPS proxy → redeploy →
+  rollback) is verified end to end against a real local target (real
+  sshd/systemd/Caddy, curl-verified); see `TEST_REPORT.md`. A public VPS
+  with a real domain is still the final check for public DNS/ACME.
+- Rollback: activation records the previous health-verified release;
+  `POST /api/deployment-jobs/{id}/doctor/rollback` restores it (unit
+  reinstall, restart, health check, then pointer swap) and is reversible.
+  With no previous release recorded it refuses instead of guessing.
 - For multi-user production hosting, add user accounts/organisations and run
   PostgreSQL + Redis; the current admin token is single-operator protection.

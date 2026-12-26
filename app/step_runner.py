@@ -31,8 +31,14 @@ from typing import Any, Callable
 try:
     from .config import get_settings
     from .deployment_resources import system_identity
+    from .command_policy import (
+        PolicyViolation, audit_entry, classify_failure, render_command, validate_request,
+    )
+    from .doctor_tools import (
+        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+    )
     from .execution_models import (
-        CheckOutcome, ExecutionReport, StepOutcome, StepResult,
+        CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
     from .execution_transport import (
         CommandResult, CommandTimeout, Session, quote, truncate_output,
@@ -48,8 +54,14 @@ try:
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
     from deployment_resources import system_identity
+    from command_policy import (
+        PolicyViolation, audit_entry, classify_failure, render_command, validate_request,
+    )
+    from doctor_tools import (
+        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+    )
     from execution_models import (
-        CheckOutcome, ExecutionReport, StepOutcome, StepResult,
+        CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
     from execution_transport import (
         CommandResult, CommandTimeout, Session, quote, truncate_output,
@@ -216,6 +228,19 @@ def _provision_resources(ctx: StepContext) -> str:
         identity = quote(ctx.service_user)
         release = quote(ctx.release)
         data = quote(f"{ctx.deployment_path}/data")
+        # Traversal: directories created by root under a restrictive umask
+        # (027 is common on hardened images) land as 750 root:root, and the
+        # per-app service user then cannot even chdir into its release -
+        # systemd 200/CHDIR, found by real E2E. The deployment tree
+        # ancestors must be world-traversable (755); contents stay owned
+        # by the service identity and the env file stays 600.
+        traversal = " ".join(quote(p) for p in dict.fromkeys(
+            p for p in (posixpath.dirname(ctx.deployment_path), ctx.deployment_path,
+                        posixpath.dirname(ctx.release), ctx.release) if p and p != "/"))
+        parts.append(
+            f"chmod 755 {traversal} || "
+            f"{{ echo 'could not make the deployment directories traversable for {ctx.service_user}' >&2; exit 1; }}"
+        )
         parts.extend([
             f"getent group {identity} >/dev/null 2>&1 || groupadd --system {identity} 2>/dev/null || true",
             f"getent group {identity} >/dev/null 2>&1 || "
@@ -502,7 +527,19 @@ def _install_dependencies(ctx: StepContext) -> str:
         )
     prelude = runtime_env_prelude(runtimes)
     head = f"cd {release}" + (f" && {{ {prelude}; }}" if prelude else "")
-    return f"{head} && " + " && ".join(f"{{ {part}; }}" for part in parts)
+    # Dependencies are installed as the SSH user (root) after provisioning
+    # chowned the release, so a restrictive umask (027) leaves .venv /
+    # node_modules at 750 root:root and the per-app service user gets
+    # 203/EXEC on its own venv binary. Hand generated dependency trees to
+    # the service user (falling back to world read/traverse).
+    normalize = (
+        "for d in .venv venv node_modules vendor .bundle; do "
+        "if [ -d \"$d\" ]; then "
+        f"chown -R {quote(ctx.service_user)}:{quote(ctx.service_user)} \"$d\" 2>/dev/null "
+        "|| chmod -R a+rX \"$d\"; fi; done; "
+        "echo 'dependency tree ownership normalized for the service user'"
+    )
+    return f"{head} && " + " && ".join(f"{{ {part}; }}" for part in parts) + f" && {{ {normalize}; }}"
 
 
 def _build_application(ctx: StepContext) -> str:
@@ -704,6 +741,11 @@ def _install_service_unit(ctx: StepContext) -> str:
         # If not in a venv, check global PATH.
         "if [ -z \"$exec_resolved\" ] && command -v \"$exec_bin\" >/dev/null 2>&1; then "
         "exec_resolved=$(command -v \"$exec_bin\"); fi && "
+        # Many images ship only python3; a start command naming `python`
+        # (outside a venv, which provides it) resolves to python3.
+        "if [ -z \"$exec_resolved\" ] && [ \"$exec_bin\" = python ] "
+        "&& command -v python3 >/dev/null 2>&1; then "
+        "exec_resolved=$(command -v python3); fi && "
         # If not in PATH, check if it is an absolute path that is executable.
         "if [ -z \"$exec_resolved\" ] && [ -n \"$exec_bin\" ] && "
         "case \"$exec_bin\" in /*) [ -x \"$exec_bin\" ] && exec_resolved=\"$exec_bin\" ;; esac; then "
@@ -724,6 +766,36 @@ def _install_service_unit(ctx: StepContext) -> str:
         "an unknown executable must be added to the project.\" >&2; "
         "exit 1; fi && "
         "echo \"ExecStart command verified: $exec_resolved\""
+    )
+
+    # 1b. Normalize ExecStart on the copy being installed (never the
+    # user's file). Three real-host failures this prevents, all found by
+    # E2E: (a) systemd only substitutes $PORT as a whole word - embedded
+    # forms like `:$PORT` / `0.0.0.0:$PORT` reach the app literally and
+    # caddy/php reject them, so rewrite to ${PORT}; (b) `/usr/bin/env
+    # uvicorn` cannot find the release venv (systemd PATH has no .venv),
+    # so pin the resolved absolute executable; (c) a detected uvicorn/
+    # flask/gunicorn command without a port binds its framework default
+    # (8000/5000) while health checks probe the assigned host port, so
+    # append the assigned port/host when none was specified.
+    port = int(ctx.host_port or 0)
+    parts.append(
+        "sed -i '/^ExecStart=/s/\\$PORT/${PORT}/g' $unit && "
+        "case \"$exec_bin\" in */*) ;; *) "
+        "case \"$exec_resolved\" in /*) "
+        "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin |ExecStart=$exec_resolved |\" $unit && "
+        "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin\\$|ExecStart=$exec_resolved|\" $unit ;; "
+        "esac ;; esac && "
+        + (f"exec_line=$(grep -m1 '^ExecStart=' $unit | sed 's/^ExecStart=//') && "
+           f"case \"$exec_line\" in *--port*|*'${{PORT}}'*|*--bind*|*' -b '*) ;; "
+           f"*uvicorn*|*flask*\\ run*) "
+           f"sed -i 's|^ExecStart=.*|& --host 0.0.0.0 --port {port}|' $unit; "
+           f"echo 'AI Doctor: start command had no port - pinned to assigned port {port}' ;; "
+           f"*gunicorn*) "
+           f"sed -i 's|^ExecStart=.*|& --bind 0.0.0.0:{port}|' $unit; "
+           f"echo 'AI Doctor: start command had no bind address - pinned to assigned port {port}' ;; "
+           f"esac && " if port else "")
+        + "grep -m1 '^ExecStart=' $unit"
     )
 
     # 2. Verify WorkingDirectory exists.
@@ -771,26 +843,43 @@ def _start_service(ctx: StepContext) -> str:
         raise Skip("The plan assigned no service name.")
     svc = quote(ctx.service)
     unit_file = quote(f"/etc/systemd/system/{ctx.service}.service")
+    port = ctx.host_port or ctx.app_port
     return (
         # Enable, then restart: on a retry/redeploy the service may already
         # be running the previous release, and `enable --now` would leave
         # that old code serving. Restart converges to the new unit/release.
         f"systemctl enable {svc} 2>&1 || true; "
         f"systemctl restart {svc} 2>&1 || true; "
-        f"sleep 2; "
-        # Confirm the service is actually running.
+        # Poll briefly: a service that is still activating is not a failure,
+        # and one that entered the failed state will not recover by waiting.
+        f"for attempt in $(seq 1 10); do "
         f"if systemctl is-active {svc} >/dev/null 2>&1; then "
-        f"  echo '{ctx.service} is active'; exit 0; fi; "
-        # ── Diagnostics: collect useful information before failing ──────────
-        f"echo '' >&2; "
-        f"echo '=== SERVICE STATUS ===' >&2; "
-        f"systemctl status {svc} --no-pager -l 2>&1; "
-        f"echo '=== JOURNAL (last 100 lines) ===' >&2; "
-        f"journalctl -u {svc} -n 100 --no-pager 2>&1; "
-        f"echo '=== UNIT FILE ===' >&2; "
-        f"cat {unit_file} 2>&1; "
-        f"echo '=== ExecStart ===' >&2; "
-        f"grep -m1 '^ExecStart=' {unit_file} 2>&1; "
+        f"echo '{ctx.service} is active'; exit 0; fi; "
+        f"if systemctl is-failed {svc} >/dev/null 2>&1; then break; fi; "
+        f"sleep 1; done; "
+        # ── Diagnostics before failing ─────────────────────────────────────
+        # Everything goes to stdout, journal last: the old version sent the
+        # section headers to stderr while the journal went to stdout, so the
+        # UI's "last error line" was literally "=== ExecStart ===" and the
+        # root cause was hidden. The runner additionally collects structured
+        # diagnostics over SSH (app.doctor_tools) and classifies them.
+        f"echo '=== SERVICE STATUS ==='; "
+        f"systemctl status {svc} --no-pager -l 2>&1 || true; "
+        f"echo '=== SERVICE PROPERTIES ==='; "
+        f"systemctl show {svc} --no-pager --property=LoadState,ActiveState,SubState,Result,"
+        f"ExecMainCode,ExecMainStatus,ExecStart,WorkingDirectory,User,Group 2>&1 || true; "
+        f"echo '=== UNIT FILE ==='; "
+        f"cat {unit_file} 2>&1 || true; "
+        f"grep -m1 '^ExecStart=' {unit_file} 2>&1 || true; "
+        + (f"echo '=== PORT {port} ==='; "
+           f"(ss -ltnp 2>/dev/null || ss -ltn 2>/dev/null) | grep -E '[:.]{port}\\b' "
+           f"|| echo 'nothing is listening on port {port}'; " if port else "")
+        + (f"echo '=== WORKING DIRECTORY ==='; ls -la {quote(ctx.release)} 2>&1 | head -n 60; "
+           if ctx.release else "")
+        + f"echo '=== JOURNAL (last 100 lines) ==='; "
+        f"journalctl -u {svc} -n 100 --no-pager 2>&1 || true; "
+        f"echo 'LAUNCHFORGE_SERVICE_START_FAILED: {ctx.service} did not become active; "
+        f"the journal lines above are the root-cause evidence.' >&2; "
         f"exit 1"
     )
 
@@ -799,10 +888,24 @@ def _verify_health(ctx: StepContext) -> str:
     if not ctx.host_port:
         raise Skip("The plan published no host port, so there is no endpoint to probe.")
     url = f"http://127.0.0.1:{ctx.host_port}{ctx.health_path}"
+    svc = quote(ctx.service) if ctx.service else ""
     return (
         f"for attempt in $(seq 1 30); do "
         f"if curl -fsS -m 5 -o /dev/null {quote(url)}; then echo 'healthy after '$attempt' attempt(s)'; exit 0; fi; "
-        f"sleep 2; done; echo 'no healthy response from {url}' >&2; exit 1"
+        f"sleep 2; done; "
+        # Name what the endpoint actually did (connection refused vs HTTP
+        # 404/500) and attach the service evidence, instead of a bare
+        # "no healthy response". Journal last, everything on stdout.
+        f"echo 'no healthy response from {url} after 30 attempts'; "
+        f"echo '=== HEALTH PROBE ==='; "
+        f"curl -sS -m 5 -i {quote(url)} 2>&1 | head -n 20; "
+        f"echo '=== PORT {ctx.host_port} ==='; "
+        f"(ss -ltnp 2>/dev/null || ss -ltn 2>/dev/null) | grep -E '[:.]{ctx.host_port}\\b' "
+        f"|| echo 'nothing is listening on port {ctx.host_port}'; "
+        + (f"echo '=== SERVICE STATUS ==='; systemctl status {svc} --no-pager -l 2>&1 || true; "
+           f"echo '=== JOURNAL (last 100 lines) ==='; "
+           f"journalctl -u {svc} -n 100 --no-pager 2>&1 || true; " if svc else "")
+        + f"exit 1"
     )
 
 
@@ -815,11 +918,30 @@ def _attach_proxy(ctx: StepContext) -> str:
     return (
         f"staged=''; "
         f"if [ -f {quote(caddy)} ] && command -v caddy >/dev/null 2>&1; then "
-        f"install -d -m 755 /etc/caddy/conf.d && install -m 644 {quote(caddy)} "
-        f"/etc/caddy/conf.d/{quote(ctx.slug)}.caddy && staged=caddy; "
+        f"caddy validate --config {quote(caddy)} --adapter caddyfile || "
+        f"{{ echo 'caddy config validation failed; see the error above' >&2; exit 1; }}; "
+        f"install -d -m 755 /etc/caddy/conf.d /var/log/caddy && "
+        f"chown caddy:caddy /var/log/caddy 2>/dev/null || true; "
+        f"install -m 644 {quote(caddy)} /etc/caddy/conf.d/{quote(ctx.slug)}.caddy || "
+        f"{{ echo 'could not install the caddy site config' >&2; exit 1; }}; "
+        # The distribution Caddyfile does not import conf.d, so a staged
+        # site config alone is never loaded (E2E finding). Append the
+        # import once - additive only, existing sites untouched - then
+        # validate the whole config before reloading anything.
+        f"if [ ! -f /etc/caddy/Caddyfile ]; then "
+        f"printf 'import conf.d/*.caddy\\n' > /etc/caddy/Caddyfile; "
+        f"elif ! grep -q 'conf.d/\\*\\.caddy' /etc/caddy/Caddyfile; then "
+        f"printf '\\n# LaunchForge site configs\\nimport conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile; fi; "
+        f"caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || "
+        f"{{ echo 'the main caddy config (/etc/caddy/Caddyfile) failed validation; "
+        f"the staged site config was left in /etc/caddy/conf.d but caddy was not reloaded' >&2; exit 1; }}; "
+        f"staged=caddy; "
         f"elif [ -f {quote(nginx)} ] && command -v nginx >/dev/null 2>&1; then "
         f"install -d -m 755 /etc/nginx/conf.d && install -m 644 {quote(nginx)} "
-        f"/etc/nginx/conf.d/{quote(ctx.slug)}.conf && nginx -t && staged=nginx; fi; "
+        f"/etc/nginx/conf.d/{quote(ctx.slug)}.conf || "
+        f"{{ echo 'could not install the nginx site config' >&2; exit 1; }}; "
+        f"nginx -t || {{ echo 'nginx config test failed; see the emerg line above' >&2; exit 1; }}; "
+        f"staged=nginx; fi; "
         f"if [ \"$staged\" = caddy ]; then systemctl reload caddy || systemctl restart caddy; "
         f"elif [ \"$staged\" = nginx ]; then systemctl reload nginx || systemctl restart nginx; "
         f"else echo 'NO_MANAGED_PROXY'; fi"
@@ -829,10 +951,20 @@ def _attach_proxy(ctx: StepContext) -> str:
 def _activate_release(ctx: StepContext) -> str:
     if not ctx.current or not ctx.release:
         raise Skip("The plan assigned no current symlink.")
+    # Record the outgoing release as the rollback target before swapping:
+    # it was health-verified when it was activated, so it is the previous
+    # known-good release. Only a different, existing release qualifies.
+    previous_marker = posixpath.join(ctx.deployment_path, "shared", "previous-release")
     # Atomic swap: create the new link beside the old one, then rename over it.
     # A pre-existing real directory at the pointer path (not a symlink) would
     # make the rename fail; move it aside once instead of failing activation.
     return (
+        f"previous_release=$(readlink -f {quote(ctx.current)} 2>/dev/null || true); "
+        f"if [ -n \"$previous_release\" ] && [ \"$previous_release\" != {quote(ctx.release)} ] "
+        f"&& [ -d \"$previous_release\" ]; then "
+        f"mkdir -p {quote(posixpath.dirname(previous_marker))} && "
+        f"printf '%s\\n' \"$previous_release\" > {quote(previous_marker)} && "
+        f"echo \"previous known-good release recorded for rollback: $previous_release\"; fi; "
         f"if [ -d {quote(ctx.current)} ] && [ ! -L {quote(ctx.current)} ] && "
         f"[ ! -e {quote(ctx.current + '.pre-launchforge')} ]; then "
         f"mv {quote(ctx.current)} {quote(ctx.current + '.pre-launchforge')} && "
@@ -898,6 +1030,11 @@ _OBSOLETE_STEPS: frozenset[str] = frozenset()
 # Steps that start or supervise the application service. A container strategy
 # must never reach systemd through one of these.
 _SERVICE_STARTUP_STEPS = frozenset({"START_SERVICE", "INSTALL_SERVICE_UNIT"})
+
+# Steps whose failure automatically collects approved read-only diagnostics
+# (journal, systemctl status/show, unit file, port sockets, working
+# directory, app logs) so classification and the UI see the root cause.
+_SERVICE_DIAGNOSTIC_STEPS = frozenset({"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT"})
 
 # Steps that hold a shell open long enough that a dropped SSH session would
 # otherwise kill the work.
@@ -1021,22 +1158,61 @@ _FAILURE_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
      "The WorkingDirectory specified by the service unit does not exist on the server."),
     (("launchforge_envfile_missing",),
      "The EnvironmentFile specified by the service unit does not exist on the server."),
-    (("failed with result 'exit-code'", "failed to start", "unit .* entered failed state"),
-     "The systemd service failed to start. Check the diagnostics below for the journal "
-     "output and unit configuration."),
+    (("203/exec",),
+     "systemd could not execute the start command (203/EXEC): the executable is missing or "
+     "not executable. The diagnostics name the exact path; known tools are installed "
+     "automatically, anything else must be added to the project."),
+    (("200/chdir", "failed to change to directory"),
+     "systemd could not change into the unit WorkingDirectory (200/CHDIR). The release "
+     "directory is missing or the service user cannot traverse it."),
+    (("217/user", "failed to determine user credentials"),
+     "systemd could not set up the service user (217/USER). The per-application system "
+     "user/group is missing; LaunchForge recreates it automatically on retry."),
+    (("226/namespace", "failed to set up mount namespacing"),
+     "systemd could not set up the mount namespace (226/NAMESPACE). A service directory is "
+     "missing or not owned by the service user."),
+    (("could not be found", "unit not found", "not loaded"),
+     "The systemd unit failed to start because it is not installed/loaded on the server. "
+     "LaunchForge reinstalls the generated unit automatically; see the journal diagnostics."),
+    (("start request repeated too quickly", "start-limit-hit"),
+     "systemd refused to restart the service after repeated crashes (start-limit-hit). "
+     "Fix the crash in the journal excerpt, then retry."),
+    (("no module named",),
+     "The application crashed with ModuleNotFoundError. Declared dependencies are "
+     "reinstalled automatically; if the module is still missing, add its package to "
+     "requirements.txt and commit it."),
+    (("cannot find module",),
+     "The application crashed with 'Cannot find module'. Declared dependencies are "
+     "reinstalled automatically; a missing relative file must be committed to the repository."),
+    (("exec format error",),
+     "Exec format error: the launcher has CRLF line endings or the binary was built for a "
+     "different CPU architecture."),
+    (("failed with result 'exit-code'", "entered failed state"),
+     "The systemd service failed to start. The root cause is in the journal excerpt in "
+     "the diagnostics, not the exit code."),
     (("main process exited, code=", "process exited with status"),
-     "The application process started by systemd exited. Check the journal output for the "
-     "exact exit code and any error messages."),
-    (("command not found", "not found", "127"),
-     "A command the build needs is not installed on the server. Declare the runtime in the "
-     "repository so LaunchForge provisions it, or add the tool to the server."),
+     "The application process started by systemd exited. The journal excerpt in the "
+     "diagnostics contains its exact error output."),
+    (("command not found",),
+     "A command the build/start needs is not installed on the server. Known system tools "
+     "are installed automatically; declare the runtime in the repository or add the tool."),
 )
 
 
+_HEADER_OR_CONFIG = re.compile(
+    r"^(=+\s.*\s=+|(ExecStart|WorkingDirectory|Environment|User|Group|Restart|"
+    r"Description|After|Wants|Type|EnvironmentFile)=)")
+
+
 def _last_output_line(result: CommandResult) -> str:
-    """The most specific line the failing command printed, for the UI."""
+    """The most specific line the failing command printed, for the UI.
+
+    Section headers (``=== JOURNAL ===``) and unit-file config lines are
+    never the reason a step failed; returning one hid the root cause.
+    """
     for text in (result.stderr, result.stdout):
-        lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+        lines = [line.strip() for line in (text or "").splitlines()
+                 if line.strip() and not _HEADER_OR_CONFIG.match(line.strip())]
         if lines:
             return lines[-1][:300]
     return ""
@@ -1136,10 +1312,17 @@ def run_plan(
         report.outcome = CheckOutcome.FAIL
         report.failed_step_id = result.step_id
         report.detected_runtime_version = dict(versions)
+        report.diagnostics = result.diagnostics
         rollback = str(step.get("rollback") or "").strip()
+        marker = ""
+        if result.diagnostics and any(
+                "LAUNCHFORGE_RELEASE_MISSING" in str(fix.get("detail") or "")
+                for fix in result.diagnostics.tried_fixes):
+            marker = "LAUNCHFORGE_RELEASE_MISSING"
         report.error = " ".join(part for part in (
             f"Step '{result.title}' failed: {result.note}",
             result.actionable_failure_reason,
+            marker,
             f"Documented rollback: {rollback}" if rollback else "",
         ) if part).strip()
         return report
@@ -1250,6 +1433,7 @@ def run_plan(
         attempt, outcome = 0, None
         remediation_rounds = 0
         tried_remediations: set[str] = set()
+        tried_fixes: list[dict] = []
         while True:
             attempt += 1
             reporter = InstallProgressReporter() if step_id in _PROGRESS_STEPS else None
@@ -1281,15 +1465,34 @@ def run_plan(
                 else:
                     command_result = session.run(command, timeout=max(1, timeout))
             except CommandTimeout as exc:
+                sections = (collect_service_diagnostics(session, plan)
+                            if step_id in _SERVICE_DIAGNOSTIC_STEPS else {})
+                diagnostics = build_step_diagnostics(
+                    plan, step_id, f"{exc}\nstep timed out after {timeout}s",
+                    sections, tried_fixes)
+                if diagnostics["classification"] == "UNKNOWN":
+                    diagnostics["classification"] = "TIMEOUT"
+                    diagnostics["signature"] = "step-timeout"
+                    diagnostics["root_cause"] = (
+                        f"The step was stopped after {timeout}s without finishing.")
+                    diagnostics["next_action"] = (
+                        "Check the journal excerpt for where it hung; raise the step "
+                        "timeout only if the work was genuinely progressing, then retry.")
+                notify("step.diagnostics", step_id, {
+                    "message": f"{title} diagnostics: {diagnostics['root_cause']} "
+                               f"Next: {diagnostics['next_action']}",
+                    "diagnostics": diagnostics,
+                    "root_cause": diagnostics["root_cause"],
+                    "classification": diagnostics["classification"],
+                    "next_action": diagnostics["next_action"],
+                })
                 outcome = StepResult(
                     step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk,
-                    command=command, attempts=attempt, detached=detached, note=str(exc),
+                    command=command, attempts=attempt, detached=detached,
+                    note=f"{title} failed: {diagnostics['root_cause']}",
                     output=truncate_output(str(exc)),
-                    actionable_failure_reason=(
-                        f"The step was stopped after {timeout}s. Raise "
-                        "DEPLOYMENT_INSTALL_TIMEOUT_SECONDS, or leave it at 0 for no deadline, then "
-                        "retry."
-                    ),
+                    actionable_failure_reason=diagnostics["next_action"],
+                    diagnostics=StepDiagnostics(**diagnostics),
                 )
                 break
 
@@ -1337,76 +1540,117 @@ def run_plan(
                     "exit_code": command_result.exit_code,
                 })
                 continue
-            # AI Doctor: classify the failure; an infrastructure cause with an
-            # approved remediation is fixed from the fixed command library
-            # (strict policy: ID + typed params only, never shell text) and
-            # the step is retried in the same run. Bounded: max 2 rounds,
-            # each distinct remediation once. User-code causes never enter.
-            if not command_result.cancelled and remediation_rounds < 2:
-                try:
-                    from .command_policy import (
-                        PolicyViolation, audit_entry, classify_failure,
-                        render_command, validate_request,
+            # ── Diagnostics + AI Doctor remediation ────────────────────────
+            # On a service start/health failure, automatically collect the
+            # approved read-only diagnostics (journal -n 100, systemctl
+            # status/show, unit file, port sockets, working directory, app
+            # logs) and classify from that evidence: the journal root cause
+            # drives the approved fix, and the structured diagnostics are
+            # surfaced in the step result/events for the dashboard. Bounded:
+            # max 2 remediation rounds, each distinct fix once. User-code
+            # causes get their exact next action and are never mutated;
+            # unknown processes are never killed.
+            sections: dict = {}
+            diagnostics: dict | None = None
+            if not command_result.cancelled:
+                if step_id in _SERVICE_DIAGNOSTIC_STEPS:
+                    sections = collect_service_diagnostics(session, plan)
+                step_output = f"{command_result.stdout}\n{command_result.stderr}"
+                diagnostics = build_step_diagnostics(
+                    plan, step_id, step_output, sections, tried_fixes)
+                notify("step.diagnostics", step_id, {
+                    "message": (
+                        f"{title} diagnostics: {diagnostics['root_cause']} "
+                        f"Next: {diagnostics['next_action']}"),
+                    "diagnostics": diagnostics,
+                    "root_cause": diagnostics["root_cause"],
+                    "classification": diagnostics["classification"],
+                    "signature": diagnostics["signature"],
+                    "next_action": diagnostics["next_action"],
+                    "exit_code": command_result.exit_code,
+                })
+                if remediation_rounds < 2:
+                    diagnosis = classify_failure(
+                        step_id, diagnostics_text(step_output, sections), plan)
+                    signature = (
+                        f"{diagnosis.remediation_id}:{sorted(diagnosis.params.items())}"
+                        if diagnosis and diagnosis.remediation_id else ""
                     )
-                except ImportError:
-                    from command_policy import (
-                        PolicyViolation, audit_entry, classify_failure,
-                        render_command, validate_request,
-                    )
-                diagnosis = classify_failure(
-                    step_id, f"{command_result.stdout}\n{command_result.stderr}", plan)
-                signature = (
-                    f"{diagnosis.remediation_id}:{sorted(diagnosis.params.items())}"
-                    if diagnosis and diagnosis.remediation_id else ""
-                )
-                if diagnosis and diagnosis.remediation_id and signature not in tried_remediations:
-                    try:
-                        spec, params = validate_request(diagnosis.request())
-                    except PolicyViolation as violation:
-                        notify("doctor.audit", step_id, {
-                            "message": f"AI Doctor remediation refused by strict policy: {violation}",
-                            "classification": diagnosis.classification,
-                        })
-                    else:
-                        tried_remediations.add(signature)
-                        remediation_rounds += 1
-                        notify("step.remediation", step_id, {
-                            "message": (
-                                f"AI Doctor: {diagnosis.classification.lower()} failure in "
-                                f"{title} - applying approved fix {spec.id} "
-                                f"(attempt {remediation_rounds} of 2), then retrying the step."
-                            ),
-                            "remediation_id": spec.id, "params": params,
-                            "classification": diagnosis.classification,
-                        })
-                        fix_result = None
+                    if diagnosis and diagnosis.remediation_id and signature not in tried_remediations:
                         try:
-                            fix_result = session.run(
-                                render_command(spec, params, plan),
-                                timeout=settings.execution_remediation_timeout_seconds,
-                            )
-                            fix_ok = bool(fix_result.ok)
-                            fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-300:]
-                        except Exception as exc:  # transport drop etc.
-                            fix_ok, fix_detail = False, str(exc)
-                        notify("doctor.audit", step_id, {
-                            "message": (
-                                f"AI Doctor fix {spec.id} "
-                                f"{'succeeded' if fix_ok else 'failed: ' + fix_detail}; "
-                                "retrying the step." if fix_ok else
-                                f"AI Doctor fix {spec.id} failed: {fix_detail}"),
-                            **audit_entry(
-                                spec, params, classification=diagnosis.classification,
-                                confidence=diagnosis.confidence,
-                                result="FIXED" if fix_ok else "FAILED"),
-                        })
-                        if fix_ok:
-                            continue
-            outcome = StepResult(
-                **base, outcome=StepOutcome.FAILED,
-                note=_failure_note(title, command_result),
-                actionable_failure_reason=_actionable_reason(step_id, command_result),
-            )
+                            spec, params = validate_request(diagnosis.request())
+                        except PolicyViolation as violation:
+                            tried_fixes.append({
+                                "remediation_id": diagnosis.remediation_id,
+                                "classification": diagnosis.classification,
+                                "result": "REFUSED", "detail": str(violation)[:500],
+                            })
+                            notify("doctor.audit", step_id, {
+                                "message": f"AI Doctor remediation refused by strict policy: {violation}",
+                                "classification": diagnosis.classification,
+                            })
+                        else:
+                            tried_remediations.add(signature)
+                            remediation_rounds += 1
+                            notify("step.remediation", step_id, {
+                                "message": (
+                                    f"AI Doctor: {diagnosis.root_cause or diagnosis.classification} "
+                                    f"Applying approved fix {spec.id} "
+                                    f"(attempt {remediation_rounds} of 2), then retrying the step."
+                                ),
+                                "remediation_id": spec.id, "params": params,
+                                "classification": diagnosis.classification,
+                                "root_cause": diagnosis.root_cause,
+                            })
+                            try:
+                                fix_result = session.run(
+                                    render_command(spec, params, plan),
+                                    timeout=settings.execution_remediation_timeout_seconds,
+                                )
+                                fix_ok = bool(fix_result.ok)
+                                fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-500:]
+                            except Exception as exc:  # transport drop etc.
+                                fix_ok, fix_detail = False, str(exc)
+                            tried_fixes.append({
+                                "remediation_id": spec.id,
+                                "classification": diagnosis.classification,
+                                "result": "FIXED" if fix_ok else "FAILED",
+                                "detail": fix_detail,
+                            })
+                            notify("doctor.audit", step_id, {
+                                "message": (
+                                    f"AI Doctor fix {spec.id} "
+                                    f"{'succeeded; retrying the step.' if fix_ok else 'failed: ' + fix_detail}"),
+                                **audit_entry(
+                                    spec, params, classification=diagnosis.classification,
+                                    confidence=diagnosis.confidence,
+                                    result="FIXED" if fix_ok else "FAILED"),
+                            })
+                            if fix_ok:
+                                continue
+                # Rebuild with the fixes actually tried, so next_action is
+                # the exact manual action once approved fixes are exhausted.
+                diagnostics = build_step_diagnostics(
+                    plan, step_id, step_output, sections, tried_fixes)
+            if diagnostics is not None:
+                exact = (diagnostics["root_cause_lines"][-1]
+                         if diagnostics["root_cause_lines"] else "")
+                note = (f"{title} failed (exit code {command_result.exit_code}): "
+                        f"{diagnostics['root_cause']}")
+                if exact and exact not in note:
+                    note = f"{note} Exact error: {exact[:300]}"
+                outcome = StepResult(
+                    **base, outcome=StepOutcome.FAILED,
+                    note=note,
+                    actionable_failure_reason=diagnostics["next_action"],
+                    diagnostics=StepDiagnostics(**diagnostics),
+                )
+            else:
+                outcome = StepResult(
+                    **base, outcome=StepOutcome.FAILED,
+                    note=_failure_note(title, command_result),
+                    actionable_failure_reason=_actionable_reason(step_id, command_result),
+                )
             break
 
         assert outcome is not None

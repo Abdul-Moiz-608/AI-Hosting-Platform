@@ -1,8 +1,37 @@
-"""Shared pytest fixtures for tests that also support direct script execution."""
+"""Shared pytest fixtures and hermetic test environment.
 
+conftest is imported before any test module (and therefore before any
+``app.*`` import), so forcing settings here isolates the whole suite from
+the developer's workspace ``.env``. Environment variables take precedence
+over the env file in pydantic-settings. In particular a workspace
+``VAULT_MASTER_KEY`` that is not a valid Fernet key (placeholder, rotated,
+truncated) must never break ``LocalVault`` tests, and tests must never
+read or write the developer's real database or use real API keys.
+"""
+
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
+
+_TEST_DB_DIR = Path(tempfile.mkdtemp(prefix="launchforge-tests-"))
+
+# Force (not setdefault): the workspace .env / shell environment must not
+# leak into tests. The Fernet key is generated per test run and is only
+# ever used to encrypt throwaway values inside the temporary database.
+os.environ["VAULT_MASTER_KEY"] = Fernet.generate_key().decode()
+os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_DIR / 'test.db'}"
+os.environ["ADMIN_TOKEN"] = ""
+os.environ["DOCTOR_SHARED_TOKEN"] = "test-doctor-token"
+os.environ["PUBLIC_API_BASE_URL"] = ""
+os.environ["ALLOW_LOCAL_BOOTSTRAP_BASE_URL"] = "false"
+os.environ["TUNNEL_AUTO_START"] = "false"
+os.environ["REDIS_URL"] = ""
+os.environ["GROQ_API_KEY"] = ""
+os.environ["KIMI_API_KEY"] = ""
+os.environ["GITHUB_TOKEN"] = ""
 
 
 @pytest.fixture

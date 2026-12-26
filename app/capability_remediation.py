@@ -104,8 +104,8 @@ if ! command -v caddy >/dev/null 2>&1; then
 fi
 if ! command -v caddy >/dev/null 2>&1 && [ "$(launchforge_pkg)" = apt ]; then
   launchforge_try_install debian-keyring debian-archive-keyring apt-transport-https curl gnupg ca-certificates || true
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list 2>/dev/null || true
+  curl -1sLf --connect-timeout 15 -m 30 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
+  curl -1sLf --connect-timeout 15 -m 30 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list 2>/dev/null || true
   launchforge_apt_refreshed=0
   launchforge_try_install caddy || true
 fi
@@ -117,6 +117,10 @@ command -v caddy >/dev/null 2>&1 && echo '[launchforge] AI Doctor: caddy is inst
 _RUNTIME_KEYS = {
     "runtime_python3": "python",
     "runtime_node": "node.js",
+    # npm is restored by Node provisioning (NodeSource bundles it), not by
+    # the distribution `npm` package, whose deps conflict with a
+    # NodeSource Node (real E2E: apt npm unresolvable beside Node 24).
+    "pkgmgr_npm": "node.js",
     "runtime_java": "java",
     "runtime_go": "go",
     "runtime_bun": "bun",
@@ -136,7 +140,13 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
     parts: list[str] = [SHELL_HELPERS.strip()]
     keys = [c.key for c in checks]
 
-    package_keys = [key for key in keys if key in _PACKAGES]
+    # When Node provisioning will run, it owns npm repair; the distro
+    # `npm` package must not also be attempted (broken beside NodeSource).
+    runtime_ids = [_RUNTIME_KEYS[key] for key in keys if key in _RUNTIME_KEYS]
+    runtime_set = normalize_runtimes(plan.get("detection") or {})
+    wanted = [r for r in runtime_set.runtimes if r.id in runtime_ids]
+    package_keys = [key for key in keys if key in _PACKAGES
+                    and not (key == "pkgmgr_npm" and wanted)]
     if package_keys:
         by_manager: dict[str, list[str]] = {}
         for manager in ("apt", "dnf", "yum", "apk"):
@@ -170,10 +180,7 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
     if "tool_caddy" in keys:
         parts.append(_CADDY_INSTALL.strip())
 
-    runtime_ids = [_RUNTIME_KEYS[key] for key in keys if key in _RUNTIME_KEYS]
     if runtime_ids:
-        runtime_set = normalize_runtimes(plan.get("detection") or {})
-        wanted = [r for r in runtime_set.runtimes if r.id in runtime_ids]
         command = provision_command(type(runtime_set)(runtimes=wanted)) if wanted else ""
         if command:
             parts.append(command)

@@ -78,6 +78,7 @@ echo "tar=$( (command -v tar >/dev/null 2>&1 && echo present) || echo '')"
 echo "gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1)"
 echo "pkg=$( (command -v apt-get >/dev/null 2>&1 && echo apt) || (command -v dnf >/dev/null 2>&1 && echo dnf) || (command -v yum >/dev/null 2>&1 && echo yum) || (command -v apk >/dev/null 2>&1 && echo apk) || echo '')"
 # Listening TCP ports: take the local-address column and keep the port only.
+echo "service_active=$(systemctl is-active __SERVICE__ 2>/dev/null)"
 echo "listening=$( (ss -H -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | awk '{print $4}' | sed 's/.*[:.]//' | grep -E '^[0-9]+$' | sort -un | tr '\n' ',' )"
 echo "selinux=$(getenforce 2>/dev/null)"
 """
@@ -453,9 +454,15 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
     host_port = resources.get("host_port")
     if isinstance(host_port, int):
         occupied = host_port in listening
+        # A redeploy of this same application legitimately finds its own
+        # running service on the assigned port; the start step restarts
+        # that service. Only a foreign listener blocks deployment.
+        own_service = occupied and facts.get("service_active") == "active"
         checks.append(_check(
-            "port_app", f"Published port {host_port}", "free", "in use" if occupied else "free",
-            not occupied,
+            "port_app", f"Published port {host_port}", "free",
+            "in use by this application's running service" if own_service
+            else "in use" if occupied else "free",
+            not occupied or own_service,
             f"Port {host_port} is already bound on this server. Stop the process using it, or re-plan "
             "so a different port is assigned.",
         ))
@@ -515,7 +522,11 @@ def scan(session: Session, plan: dict[str, Any], server_id: str) -> CapabilityRe
     """Probe the server read-only and evaluate the approved plan's requirements."""
     resources = plan.get("resources") or {}
     target = str(resources.get("deployment_path") or "/")
-    script = _PROBE.replace("__TARGET__", quote(target))
+    service_name = str(resources.get("service_name") or "")
+    if not re.fullmatch(r"[A-Za-z0-9@_.-]+", service_name):
+        service_name = "launchforge-no-such-service"
+    script = (_PROBE.replace("__TARGET__", quote(target))
+              .replace("__SERVICE__", quote(service_name)))
     strategy = str(((plan.get("strategy") or {}).get("strategy")) or "NATIVE").upper()
 
     result = session.run(script, timeout=get_settings().execution_capability_timeout_seconds)

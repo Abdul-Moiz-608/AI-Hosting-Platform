@@ -3,6 +3,7 @@
 // @ts-ignore -- runtime dependency is Node.js, but its declarations are optional.
 import { createServer, type IncomingMessage, type ServerResponse } from "http";
 import { DoctorService, type DoctorRequest } from "../doctor/service.js";
+import { DoctorLlmClient } from "../diagnosis/kimi-client.js";
 import type { DoctorExecutor } from "../types.js";
 
 const jobs = new Map<string, Promise<unknown>>();
@@ -18,24 +19,24 @@ export function createDoctorServer(doctor?: DoctorService, executor?: DoctorExec
     let correlatedRunId = request.deploymentRunId;
     const job = service.run(request, async (status, detail, deploymentRunId) => {
       if (deploymentRunId) correlatedRunId = deploymentRunId;
-      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status, detail, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status, detail, deploymentRunId: correlatedRunId }) }).catch(() => {});
     });
     jobs.set(request.deploymentJobId, job);
     void job.then(async (result) => {
       results.set(request.deploymentJobId, result);
-      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result as object, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result as object, deploymentRunId: correlatedRunId }) }).catch(() => {});
     }).catch(async (error) => {
       const result = { deploymentJobId: request.deploymentJobId, status: "FAILED", outcome: "FAILED", error: String(error) };
       results.set(request.deploymentJobId, result);
-      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status: "FAILED", detail: "AI Doctor failed; existing deployment flow remains available.", deploymentRunId: correlatedRunId }) }).catch(() => {});
-      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result, deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.statusCallbackUrl) await fetch(request.statusCallbackUrl, { method: "POST", signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ status: "FAILED", detail: "AI Doctor failed; existing deployment flow remains available.", deploymentRunId: correlatedRunId }) }).catch(() => {});
+      if (request.resultCallbackUrl) await fetch(request.resultCallbackUrl, { method: "POST", signal: AbortSignal.timeout(10_000), headers: { "Content-Type": "application/json", ...(process.env.DOCTOR_SHARED_TOKEN ? { "X-Doctor-Token": process.env.DOCTOR_SHARED_TOKEN } : {}) }, body: JSON.stringify({ ...result, deploymentRunId: correlatedRunId }) }).catch(() => {});
     });
     return job;
   };
   return createServer(async (req, res) => {
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname;
-      if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok" });
+      if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok", mode: new DoctorLlmClient().mode() });
       if (process.env.DOCTOR_SHARED_TOKEN && req.headers["x-doctor-token"] !== process.env.DOCTOR_SHARED_TOKEN) return json(res, 401, { error: "doctor token required" });
       if (req.method === "POST" && path === "/doctor/jobs") {
         const request = await body(req) as DoctorRequest;

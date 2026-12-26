@@ -2,16 +2,16 @@ import { buildDeploymentContext, failureSignature, type DeploymentContextInput }
 import { BudgetGuard } from "../budget/guard.js";
 import { auditDeployment } from "../audit/pre-deployment.js";
 import { AuditTrail } from "../audit/trail.js";
-import { lookupKnownFailure } from "../knowledge-base/index.js";
+import { lookupKnownFailure, rootCauseLines } from "../knowledge-base/index.js";
 import { KnowledgeBase } from "../knowledge-base/learning.js";
 import { classifyOwnership } from "../ownership/classifier.js";
 import { APPROVED_REMEDIATIONS, evaluatePolicy } from "../policy/gate.js";
-import { KimiClient } from "../diagnosis/kimi-client.js";
+import { DoctorLlmClient } from "../diagnosis/kimi-client.js";
 import { HttpDoctorExecutor, UnavailableDoctorExecutor } from "../integration/executor.js";
 import { executeRegisteredRemediation } from "../remediation/registry.js";
 import { getRemediation } from "../remediation/registry.js";
 import { createExplainabilityReport } from "./report.js";
-import type { DiagnosisResult, DoctorExecutor, DoctorOutcome, DoctorResult, DoctorStatus, EvidenceBundle, ValidationResult } from "../types.js";
+import type { DiagnosisResult, DoctorExecutor, DoctorMode, DoctorOutcome, DoctorResult, DoctorStatus, EvidenceBundle, ValidationResult } from "../types.js";
 
 export interface DoctorRequest extends DeploymentContextInput {
   state?: string;
@@ -20,13 +20,15 @@ export interface DoctorRequest extends DeploymentContextInput {
   publicUrl?: string | null;
   executorBaseUrl?: string;
   resultCallbackUrl?: string;
+  statusCallbackUrl?: string;
+  doctorMode?: DoctorMode;
   failedStepId?: string | null;
 }
 export type StatusSink = (status: DoctorStatus, detail?: string, deploymentRunId?: string) => Promise<void> | void;
 
 export class DoctorService {
   constructor(
-    private readonly kimi = new KimiClient(),
+    private readonly llm = new DoctorLlmClient(),
     private readonly budget = new BudgetGuard(),
     private readonly knowledgeBase = new KnowledgeBase(),
     private readonly defaultExecutor?: DoctorExecutor,
@@ -41,8 +43,15 @@ export class DoctorService {
     // Preserve whether a manifest was supplied; the bounded context normalizes
     // absent lists to [], which must not become a false LaunchForge artifact finding.
     const audit = auditDeployment({ ...context, transferManifest: request.transferManifest, plan: (request.plan ?? undefined) as Record<string, unknown> | undefined });
-    trail.record("doctor.started", "STARTED");
-    await notify("STARTED");
+    // Deterministic mode (no LLM key) is fully capable for known
+    // signatures; the mode is reported honestly and never escalates alone.
+    const mode = this.llm.mode();
+    let fallbackReason: string | undefined;
+    const currentMode = (): DoctorMode => ({ ...mode, ...(fallbackReason ? { fallbackReason } : {}) });
+    trail.record("doctor.started", "STARTED", { result: mode.mode, data: { provider: mode.provider, model: mode.model } });
+    await notify("STARTED", mode.mode === "deterministic"
+      ? "AI Doctor started in deterministic mode (no LLM key configured; known-signature diagnosis and approved fixes still apply)."
+      : `AI Doctor started in LLM mode via ${mode.provider} (${mode.model}).`);
     trail.record("context.built", "CONTEXT_BUILT");
     await notify("CONTEXT_BUILT");
     trail.record("audit.started", "AUDITING");
@@ -64,7 +73,8 @@ export class DoctorService {
       result.outcome = outcome;
       result.evidence = evidence;
       result.auditTrail = trail.events;
-      result.report = createExplainabilityReport({ outcome, diagnosis: result.diagnosis, owner: result.ownership?.owner, evidence, verification: result.verification, changed: result.remediationId ? [result.remediationId] : [], nextAction, failure: result.error });
+      result.mode = currentMode();
+      result.report = createExplainabilityReport({ outcome, diagnosis: result.diagnosis, owner: result.ownership?.owner, evidence, verification: result.verification, changed: result.remediationId ? [result.remediationId] : [], nextAction, failure: result.error, mode: result.mode });
       return result;
     };
 
@@ -73,11 +83,13 @@ export class DoctorService {
       const policy = { decision: "CONTINUE_EXISTING_DEPLOYMENT" as const, allowed: true, reason: "Pre-deployment audit found no issues." };
       trail.record("policy.decision", "POLICY_DECISION", { decision: policy.decision, result: "allowed" });
       await notify("WAITING_FOR_NEXT_STEP", policy.decision);
-      return { deploymentJobId: request.deploymentJobId, status: "WAITING_FOR_NEXT_STEP", context, audit, policy, auditTrail: trail.events };
+      return { deploymentJobId: request.deploymentJobId, status: "WAITING_FOR_NEXT_STEP", context, audit, policy, auditTrail: trail.events, mode: currentMode() };
     }
 
     const executor = this.defaultExecutor ?? (request.executorBaseUrl ? new HttpDoctorExecutor(request.executorBaseUrl) : new UnavailableDoctorExecutor());
-    const controlRequest = { ...request, ...context, deploymentRunId: request.deploymentRunId };
+    const planResources = ((request.plan as { resources?: { service_name?: unknown } } | undefined)?.resources) ?? {};
+    const controlRequest = { ...request, ...context, deploymentRunId: request.deploymentRunId,
+      serviceName: typeof planResources.service_name === "string" ? planResources.service_name : undefined };
     const failure = request.currentFailure ?? audit.findings;
     // Recovery starts with the generated-artifact/evidence contract. The old
     // flow classified run.error before asking Python for the failed step, so a
@@ -100,34 +112,76 @@ export class DoctorService {
       ? { reportedFailure: failure, failureContext: failure, collectedEvidence: evidence[0] }
       : failure;
     let diagnosis: DiagnosisResult | undefined;
-    const known = lookupKnownFailure(diagnosisFailure);
-    if (known) {
-      await notify("KNOWN_ISSUE", known.category);
-      trail.record("kb.match", "KNOWN_ISSUE", { failureSignature: known.signature, remediationId: known.remediationId, result: known.category });
-      diagnosis = { rootCause: known.category, classification: known.classification, owner: known.owner, confidence: 0.86, failureSignature: known.signature, action: known.safe ? "AUTO_REMEDIATE" : "STOP", remediationId: known.remediationId, reason: known.reason, evidence: audit.findings.flatMap((f) => f.evidence).slice(0, 10) };
-    } else if (!audit.clean || request.currentFailure) {
-      if (!this.budget.canCallAi(1_000)) {
-        const policy = { decision: "STOP_ESCALATE" as const, allowed: false, reason: "AI call budget is unavailable." };
-        trail.record("policy.decision", "POLICY_DECISION", { decision: policy.decision, result: "AI budget exhausted" });
-        return finish({ deploymentJobId: request.deploymentJobId, status: "WAITING_FOR_NEXT_STEP", context, audit, failureSignature: failureSignature(diagnosisFailure), policy }, "ESCALATED", policy.reason);
+    // Deterministic-first diagnosis: known signatures are classified and
+    // fixed without any LLM. The LLM (Groq/Kimi, when configured) is only
+    // consulted for unknown failures, and an absent/invalid/unreachable
+    // LLM falls back to a deterministic unknown diagnosis with the full
+    // evidence report - it never escalates by itself.
+    const diagnose = async (failureForDiagnosis: unknown): Promise<DiagnosisResult> => {
+      const known = lookupKnownFailure(failureForDiagnosis);
+      if (known) {
+        await notify("KNOWN_ISSUE", known.category);
+        trail.record("kb.match", "KNOWN_ISSUE", { failureSignature: known.signature, remediationId: known.remediationId, result: known.category });
+        const lines = rootCauseLines(failureForDiagnosis);
+        return {
+          rootCause: known.rootCause ?? known.category,
+          classification: known.classification, owner: known.owner,
+          confidence: known.confidence ?? 0.86, failureSignature: known.signature,
+          action: known.safe ? "AUTO_REMEDIATE" : "STOP",
+          remediationId: known.remediationId, reason: known.reason,
+          evidence: lines.length ? lines : audit.findings.flatMap((f) => f.evidence).slice(0, 10),
+          nextAction: known.nextAction,
+        };
       }
-      await notify("DIAGNOSING");
-      // Verify Kimi API reachability before sending diagnosis (spec requirement #3).
-      const reachability = await this.kimi.verifyReachability();
-      if (!reachability.reachable) {
-        const reason = `Kimi API is not reachable: ${reachability.error}`;
-        trail.record("diagnosis.api_unreachable", "DIAGNOSING", { result: reason });
-        return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, failureSignature: failureSignature(diagnosisFailure), error: reason }, "ESCALATED", "Verify the Kimi API endpoint and key, then retry.");
+      if (this.llm.configured && this.budget.canCallAi(1_000)) {
+        await notify("DIAGNOSING", `Unknown failure; asking ${mode.provider} (${mode.model}) for a diagnosis.`);
+        const reachability = await this.llm.verifyReachability();
+        if (!reachability.reachable) {
+          fallbackReason = reachability.error ?? `${mode.provider} API is not reachable`;
+          trail.record("diagnosis.llm_unavailable", "DIAGNOSING", { result: fallbackReason });
+        } else {
+          try {
+            const llmDiagnosis = await this.llm.diagnose({
+              ...context, currentFailure: failureForDiagnosis, collectedEvidence: evidence,
+              approvedRemediations: APPROVED_REMEDIATIONS,
+              failureSignature: failureSignature(failureForDiagnosis),
+            });
+            this.budget.recordAiCall(1_000);
+            trail.record("diagnosis.completed", "DIAGNOSING", {
+              failureSignature: llmDiagnosis.failureSignature, owner: llmDiagnosis.owner,
+              confidence: llmDiagnosis.confidence, remediationId: llmDiagnosis.remediationId,
+            });
+            return llmDiagnosis;
+          } catch (error) {
+            fallbackReason = `${mode.provider} diagnosis failed: ${String(error)}`;
+            trail.record("diagnosis.llm_unavailable", "DIAGNOSING", { result: fallbackReason });
+          }
+        }
+      } else if (this.llm.configured) {
+        fallbackReason = "AI call budget exhausted; deterministic diagnosis used";
+        trail.record("diagnosis.llm_unavailable", "DIAGNOSING", { result: fallbackReason });
       }
-      try {
-        diagnosis = await this.kimi.diagnose({ ...context, currentFailure: diagnosisFailure, collectedEvidence: evidence, approvedRemediations: APPROVED_REMEDIATIONS, failureSignature: failureSignature(diagnosisFailure) });
-      } catch (error) {
-        const reason = `AI diagnosis was unavailable after bounded evidence collection: ${String(error)}`;
-        trail.record("diagnosis.failed", "DIAGNOSING", { result: reason });
-        return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, failureSignature: failureSignature(diagnosisFailure), error: reason }, "ESCALATED", "Review the captured command, stdout/stderr, artifact validation, and server diagnostics before retrying.");
-      }
-      this.budget.recordAiCall(1_000);
-      trail.record("diagnosis.completed", "DIAGNOSING", { failureSignature: diagnosis.failureSignature, owner: diagnosis.owner, confidence: diagnosis.confidence, remediationId: diagnosis.remediationId });
+      // Deterministic unknown: no approved fix matches this signature yet.
+      // Escalation (if any) happens only after this full report, with the
+      // exact evidence lines - never merely for a missing LLM key.
+      const lines = rootCauseLines(failureForDiagnosis);
+      const llmNote = mode.mode === "deterministic"
+        ? "No LLM key is configured, so only known signatures can be auto-fixed; " +
+          "setting GROQ_API_KEY (or KIMI_API_KEY) optionally enables LLM diagnosis for unknown failures."
+        : `LLM diagnosis was unavailable (${fallbackReason}); deterministic diagnosis was used.`;
+      return {
+        rootCause: lines[lines.length - 1] ??
+          "No known failure signature matched the collected evidence.",
+        classification: "UNKNOWN", owner: "INFRA", confidence: 0.3,
+        failureSignature: failureSignature(failureForDiagnosis),
+        action: "COLLECT_EVIDENCE", remediationId: "COLLECT_STARTUP_EVIDENCE",
+        reason: `Deterministic diagnosis: no approved remediation matches this signature. ${llmNote}`,
+        evidence: lines,
+        nextAction: "Read the root-cause lines/journal excerpt in the evidence, fix that exact error, then retry.",
+      };
+    };
+    if (!audit.clean || request.currentFailure) {
+      diagnosis = await diagnose(diagnosisFailure);
     }
 
     const ownership = diagnosis ? classifyOwnership(audit.findings, failure, diagnosis.owner) : undefined;
@@ -139,11 +193,19 @@ export class DoctorService {
     await notify("POLICY_DECISION", policy.decision);
     if (!request.approved) {
       await notify("WAITING_FOR_NEXT_STEP", policy.decision);
-      return { deploymentJobId: request.deploymentJobId, status: "WAITING_FOR_NEXT_STEP", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId, auditTrail: trail.events };
+      return { deploymentJobId: request.deploymentJobId, status: "WAITING_FOR_NEXT_STEP", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId, auditTrail: trail.events, mode: currentMode() };
     }
     if (!policy.allowed) {
       const userOwned = ownership?.owner === "USER";
-      return finish({ deploymentJobId: request.deploymentJobId, status: userOwned ? "USER_ACTION_REQUIRED" : "ESCALATED", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId, error: policy.reason }, userOwned ? "USER_ACTION_REQUIRED" : "ESCALATED", userOwned ? "Update the application configuration or dependency and retry the deployment." : policy.reason);
+      const nextAction = diagnosis?.nextAction ??
+        (userOwned ? "Update the application configuration or dependency and retry the deployment." : policy.reason);
+      return finish({
+        deploymentJobId: request.deploymentJobId,
+        status: userOwned ? "USER_ACTION_REQUIRED" : "ESCALATED",
+        context, audit, diagnosis, ownership, policy,
+        failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId,
+        error: diagnosis ? `${diagnosis.rootCause} ${policy.reason}` : policy.reason,
+      }, userOwned ? "USER_ACTION_REQUIRED" : "ESCALATED", nextAction);
     }
 
     await notify("PRE_VALIDATING");
@@ -180,8 +242,8 @@ export class DoctorService {
 
         await notify("POST_VALIDATING");
         trail.record("verification.completed", "POST_VALIDATING", { result: "PASS", cycle: verificationCycle });
-        if (!getRemediation(diagnosis.remediationId)?.mutates) {
-          return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis.failureSignature, remediationId: diagnosis.remediationId, error: "Read-only evidence was collected; no server mutation was authorized." }, "ESCALATED", "Review the expanded evidence and apply a specific approved fix before retrying.");
+        if (getRemediation(diagnosis.remediationId)?.kind === "evidence") {
+          return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis.failureSignature, remediationId: diagnosis.remediationId, error: `Read-only evidence was collected; no approved mutating fix applies. Root cause: ${diagnosis.rootCause}` }, "ESCALATED", diagnosis.nextAction ?? "Review the expanded evidence and apply a specific approved fix before retrying.");
         }
 
         // Verify the specific blocker is resolved after remediation.
@@ -197,13 +259,14 @@ export class DoctorService {
             evidence.length = 0;
             evidence.push(await executor.collectEvidence(controlRequest));
             trail.record("evidence.collected", "COLLECTING_EVIDENCE", { result: `VERIFICATION_CYCLE_${verificationCycle}` });
-            // Re-diagnose with fresh evidence.
-            try {
-              diagnosis = await this.kimi.diagnose({ ...context, currentFailure: diagnosisFailure, collectedEvidence: evidence, approvedRemediations: APPROVED_REMEDIATIONS, failureSignature: failureSignature(diagnosisFailure) });
-              this.budget.recordAiCall(1_000);
-              trail.record("diagnosis.completed", "DIAGNOSING", { failureSignature: diagnosis.failureSignature, owner: diagnosis.owner, confidence: diagnosis.confidence, cycle: verificationCycle });
-            } catch {
-              // If re-diagnosis fails, stop the loop and escalate.
+            // Re-diagnose with fresh evidence (deterministic-first; no LLM
+            // is required for a known signature to be fixed next cycle).
+            const previousRemediation = diagnosis.remediationId;
+            diagnosis = await diagnose({ reportedFailure: failure, collectedEvidence: evidence[0] });
+            trail.record("diagnosis.completed", "DIAGNOSING", { failureSignature: diagnosis.failureSignature, owner: diagnosis.owner, confidence: diagnosis.confidence, cycle: verificationCycle });
+            if (diagnosis.action !== "AUTO_REMEDIATE" || diagnosis.owner === "USER" ||
+                diagnosis.remediationId === previousRemediation) {
+              // No new approved fix to try: stop and report with evidence.
               break;
             }
           } else {
@@ -213,7 +276,7 @@ export class DoctorService {
       }
 
       if (!allBlockersResolved) {
-        return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId, error: `Health verification failed after ${verificationCycle} cycle(s). Blockers may remain.` }, "ESCALATED", `Remediation was applied but health verification did not pass after ${verificationCycle} attempt(s). Manual inspection required.`);
+        return finish({ deploymentJobId: request.deploymentJobId, status: "ESCALATED", context, audit, diagnosis, ownership, policy, failureSignature: diagnosis?.failureSignature, remediationId: diagnosis?.remediationId, error: `Health verification failed after ${verificationCycle} cycle(s). Root cause: ${diagnosis?.rootCause ?? "unknown"}` }, "ESCALATED", diagnosis?.nextAction ?? `Remediation was applied but health verification did not pass after ${verificationCycle} attempt(s). Manual inspection required.`);
       }
     }
 

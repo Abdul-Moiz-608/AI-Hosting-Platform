@@ -103,17 +103,17 @@ class TemplateContext:
     def _fallback_start(self) -> str:
         defaults = {
             "node.js": "node server.js",
-            "python": "python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT",
+            "python": "python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT}",
             "go": "./app",
             "java": "java -jar app.jar",
-            "php": "php -S 0.0.0.0:$PORT -t public",
-            "ruby": "bundle exec rackup --host 0.0.0.0 --port $PORT",
+            "php": "php -S 0.0.0.0:${PORT} -t public",
+            "ruby": "bundle exec rackup --host 0.0.0.0 --port ${PORT}",
             ".net": "dotnet app.dll",
             "rust": "./app",
-            "static": "caddy file-server --listen :$PORT",
+            "static": "caddy file-server --listen :${PORT}",
         }
         if self.framework.lower() == "flask":
-            return "python -m flask --app app run --host 0.0.0.0 --port $PORT"
+            return "python -m flask --app app run --host 0.0.0.0 --port ${PORT}"
         return defaults.get(self.runtime, "./start")
 
 

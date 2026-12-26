@@ -15,6 +15,13 @@ class Settings(BaseSettings):
     api_port: int = 8000
     # External URL used by VPS bootstrap jobs. There is intentionally no localhost fallback.
     public_api_base_url: str = ""
+    # Test/local-only escape hatch (default OFF): when true, a loopback
+    # http://127.0.0.1:<port> PUBLIC_API_BASE_URL is accepted so a server
+    # running on the same machine (local E2E proof, development) can run
+    # the real bootstrap flow. Production validation is unchanged: without
+    # this flag only an external HTTPS URL (or the tunnel) is accepted,
+    # and even with it, non-loopback HTTP is still rejected.
+    allow_local_bootstrap_base_url: bool = False
     pinggy_ssh_host: str = "free.pinggy.io"
     pinggy_ssh_port: int = 443
     pinggy_token: str = ""
@@ -41,6 +48,19 @@ class Settings(BaseSettings):
     redis_url: str = "redis://127.0.0.1:6379/0"
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-120b"
+    groq_fallback_model: str = "llama-3.3-70b-versatile"
+    groq_base_url: str = "https://api.groq.com/openai"
+    # Optional Kimi-compatible endpoint for the Doctor. Neither key is
+    # required: without one the Doctor runs fully in deterministic mode
+    # (known-signature classification + approved remediations).
+    kimi_api_key: str = ""
+    kimi_base_url: str = "https://api.hcnsec.cn/"
+    kimi_model: str = "kimi-k3"
+    kimi_fallback_model: str = ""
+    # auto | groq | kimi | deterministic. Auto prefers Groq, then Kimi,
+    # then deterministic mode. The Doctor never escalates solely because
+    # no LLM key is configured.
+    doctor_llm_provider: str = "auto"
     # Optional TypeScript AI Deployment Doctor service.
     doctor_url: str = "http://127.0.0.1:8010"
     doctor_callback_base_url: str = ""

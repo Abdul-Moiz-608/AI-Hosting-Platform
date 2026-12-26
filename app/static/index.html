@@ -430,6 +430,7 @@
               <span id="doctor-status-badge" class="badge-modern">Waiting</span>
             </div>
             <div id="doctor-status-detail" class="analysis-ready">The doctor checks the generated deployment plan before the next step.</div>
+            <div id="doctor-mode" class="doctor-mode">Mode: deterministic checks first · AI diagnosis only if a key is configured (optional, never required)</div>
             <div id="doctor-report" class="doctor-report d-none" aria-live="polite"></div>
           </div>
 
@@ -611,6 +612,7 @@
                 <strong id="exec-blocked-title">Deployment stopped</strong>
               </div>
               <p id="exec-blocked-message" class="exec-blocked-message"></p>
+              <div id="exec-failure-diagnostics" class="exec-failure-diagnostics"></div>
               <ul id="exec-blocked-list" class="exec-blocked-list"></ul>
             </div>
 

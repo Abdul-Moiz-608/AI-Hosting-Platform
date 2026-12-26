@@ -317,13 +317,13 @@ class TestDoctorControlOutput(unittest.TestCase):
             self.assertTrue(result["succeeded"])
             self.assertIn("evidence", result)
 
-    def test_rollback_returns_unavailable(self):
+    def test_rollback_refuses_without_valid_plan(self):
         from app.doctor_control import rollback
 
         mock_db = MagicMock()
         result = rollback(mock_db, "job-1")
         self.assertFalse(result["succeeded"])
-        self.assertIn("unavailable", result["summary"].lower())
+        self.assertIn("refused", result["summary"].lower())
 
 
 if __name__ == "__main__":

@@ -19,12 +19,25 @@ export interface DiagnosisResult {
   rootCause: string; classification: FailureClassification; owner: Owner; confidence: number;
   failureSignature: string; action: "AUTO_REMEDIATE" | "COLLECT_EVIDENCE" | "STOP";
   remediationId: string; reason: string; evidence: string[];
+  /** Exact next action when no approved fix applies/fixes are exhausted. */
+  nextAction?: string;
 }
 export interface PolicyDecision {
   decision: "CONTINUE_EXISTING_DEPLOYMENT" | "AUTO_REMEDIATE_CANDIDATE" | "COLLECT_MORE_EVIDENCE" | "STOP_ESCALATE";
   reason: string; allowed: boolean;
 }
 export type DoctorOutcome = "SUCCESS" | "USER_ACTION_REQUIRED" | "ESCALATED" | "FAILED" | "ROLLED_BACK";
+/** Honest Doctor mode: deterministic (no LLM key needed, fully capable for
+ * known signatures) vs LLM-assisted for unknown failures. Never carries a key. */
+export interface DoctorMode {
+  mode: "deterministic" | "llm";
+  provider: "groq" | "kimi" | "none";
+  model: string;
+  llmConfigured: boolean;
+  /** Set when an LLM was configured but unreachable/invalid and the Doctor
+   * fell back to deterministic diagnosis instead of escalating. */
+  fallbackReason?: string;
+}
 export interface ValidationResult {
   passed: boolean; summary: string; owner?: Owner;
   checks?: Array<{ name: string; passed: boolean; detail?: string }>;
@@ -36,6 +49,10 @@ export interface EvidenceBundle {
   stdoutTail?: string; stderrTail?: string; failureContext?: Record<string, unknown>; serviceStatus?: string;
   journalTail?: string; processStatus?: string; portStatus?: string; runtimeVersion?: string; workingDirectory?: string;
   relevantFiles?: string[]; generatedArtifacts?: unknown[]; artifactValidation?: Record<string, unknown>;
+  /** Structured start-service diagnostics from Python: rootCause,
+   * classification, signature, journalExcerpt/root-cause lines, triedFixes,
+   * nextAction (snake_case fields as produced by the step runner). */
+  diagnostics?: Record<string, unknown>;
   permissions?: string; environmentPresence?: Record<string, unknown>; lastKnownGoodDeploymentEvent?: string;
   rollbackAvailable?: boolean; deploymentState?: string; bounded?: boolean;
 }
@@ -65,10 +82,12 @@ export interface DoctorAuditEvent {
 export interface ExplainabilityReport {
   outcome: DoctorOutcome; whatHappened: string; rootCause: string; owner: string; evidence: string[];
   changed: string[]; whyChanged: string; verificationResult: string; nextAction: string;
+  mode?: DoctorMode;
 }
 export interface DoctorResult {
   deploymentJobId: string; status: DoctorStatus; context: Record<string, unknown>; audit: AuditResult;
   diagnosis?: DiagnosisResult; ownership?: OwnershipResult; policy?: PolicyDecision; failureSignature?: string;
+  mode?: DoctorMode;
   remediationId?: string; error?: string; outcome?: DoctorOutcome; evidence?: EvidenceBundle[];
   verification?: ValidationResult; report?: ExplainabilityReport; auditTrail?: DoctorAuditEvent[]; limitation?: string;
 }

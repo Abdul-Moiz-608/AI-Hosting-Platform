@@ -44,8 +44,17 @@ The service exposes `POST /doctor/jobs`,
 The callback endpoint in the Python API is
 `POST /api/deployment-jobs/:job_id/doctor-status`.
 
-The doctor now uses strict primary failure classifications and compact machine-readable
-runbooks before invoking Kimi. Python exposes a bounded read-only diagnostic tool
+The doctor uses strict primary failure classifications and compact machine-readable
+runbooks deterministically first: known log signatures (systemd 203/EXEC,
+200/CHDIR, 217/USER, 226/NAMESPACE, missing modules, port conflicts, OOM,
+disk full, DNS/TLS, missing env vars, ...) are classified and fixed with
+approved remediation IDs with **no LLM key at all**. An LLM is optional and
+only consulted for unknown failures: set `GROQ_API_KEY` (preferred) or
+`KIMI_API_KEY`, or force a provider with `DOCTOR_LLM_PROVIDER=groq|kimi|deterministic`.
+The Doctor reports its mode (`deterministic` vs `llm`, provider, model) in
+job results, reports and `GET /health`, falls back to deterministic
+diagnosis when a configured LLM is invalid/unreachable, and never escalates
+solely because a key is missing. Python exposes a bounded read-only diagnostic tool
 registry for OS, resources, network, processes, runtimes, web/TLS, Docker,
 filesystem, logs, data services, DNS, Git, security, and LaunchForge deployment state.
 

@@ -33,7 +33,7 @@ try:
     from .environment_stage import validate_environment
     from .env_store import EnvironmentStoreError, set_values, summary as environment_summary
     from .transparency import emit, events_for_run, redact, stream_run
-    from .ai_doctor_bridge import continue_ai_doctor
+    from .ai_doctor_bridge import continue_ai_doctor, doctor_mode
     from .doctor_control import apply_remediation as control_apply_remediation, canary as control_canary, collect_evidence as control_collect_evidence, health as control_health, postvalidate as control_postvalidate, prevalidate as control_prevalidate, restart as control_restart, resume as control_resume, rollback as control_rollback
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
@@ -51,7 +51,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from environment_stage import validate_environment
     from env_store import EnvironmentStoreError, set_values, summary as environment_summary
     from transparency import emit, events_for_run, redact, stream_run
-    from ai_doctor_bridge import continue_ai_doctor
+    from ai_doctor_bridge import continue_ai_doctor, doctor_mode
     from doctor_control import apply_remediation as control_apply_remediation, canary as control_canary, collect_evidence as control_collect_evidence, health as control_health, postvalidate as control_postvalidate, prevalidate as control_prevalidate, restart as control_restart, resume as control_resume, rollback as control_rollback
 
 settings = get_settings()
@@ -264,11 +264,25 @@ def issue_bootstrap_token(server: Server, db: Session) -> str:
 
 
 def _configured_public_url() -> str | None:
-    """PUBLIC_API_BASE_URL override, when it is a real external HTTPS URL."""
+    """PUBLIC_API_BASE_URL override, when it is a real external HTTPS URL.
+
+    The single exception is the explicitly gated local/test mode
+    (ALLOW_LOCAL_BOOTSTRAP_BASE_URL=true): a loopback HTTP URL is then
+    accepted so a same-machine target can run the real bootstrap flow.
+    The flag defaults off and non-loopback HTTP is rejected either way,
+    so production bootstrap tokens still only travel over HTTPS.
+    """
     base_url = settings.public_api_base_url.strip().rstrip("/")
     parsed = urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if (
+        getattr(settings, "allow_local_bootstrap_base_url", False)
+        and parsed.scheme == "http"
+        and host in {"localhost", "127.0.0.1", "::1"}
+    ):
+        return base_url
     blocked_hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "your_public_api_domain"}
-    if parsed.scheme != "https" or not parsed.hostname or parsed.hostname.lower() in blocked_hosts:
+    if parsed.scheme != "https" or not host or host in blocked_hosts:
         return None
     return base_url
 
@@ -340,7 +354,10 @@ def dashboard():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "environment": settings.environment}
+    # doctor_mode is deterministic when no LLM key is configured; the
+    # Doctor is fully capable in that mode and never escalates for it.
+    return {"status": "ok", "environment": settings.environment,
+            "doctor_mode": doctor_mode(settings)}
 
 
 @app.post("/api/repositories/metadata")
@@ -464,6 +481,8 @@ def deployment_job_status(job_id: str, db: Session = Depends(get_db)):
         "doctor": {
             "status": job.doctor_status,
             "detail": job.doctor_detail,
+            "mode": ((job.doctor_report or {}).get("mode")
+                     if isinstance(job.doctor_report, dict) else None) or doctor_mode(settings),
             "updated_at": job.doctor_updated_at.isoformat() if job.doctor_updated_at else None,
             "outcome": job.doctor_outcome,
             "report": job.doctor_report,
@@ -1284,7 +1303,7 @@ json_field() {
 
 # ── 3. Fetch bootstrap config (exchanges token for SSH public key) ────────────
 echo "[launchforge] Fetching bootstrap configuration…"
-config=$(curl --fail --silent --show-error \
+config=$(curl --fail --silent --show-error --connect-timeout 15 -m 60 \
   "$API_BASE/api/servers/$SERVER_ID/bootstrap-config" \
   -H "Authorization: Bearer $BOOTSTRAP_TOKEN")
 
@@ -1338,25 +1357,37 @@ chown -R "$target_user":"$(id -gn "$target_user" 2>/dev/null || echo "$target_us
   "$home_dir/.ssh" 2>/dev/null || true
 
 # ── 10. Collect system facts ──────────────────────────────────────────────────
-os=$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}") || uname -s )
-kernel=$(uname -r)
+# Facts are interpolated into a JSON body below, so every string fact is
+# reduced to a single JSON-safe line first. In particular
+# `systemctl is-active` prints "inactive" AND exits non-zero, so chaining
+# two unit names captured "inactive\ninactive\nunknown" and the literal
+# newlines made the handshake JSON invalid (HTTP 422) on any host where
+# neither ssh.service nor sshd.service was active.
+json_safe() { printf '%s' "$1" | head -n 1 | tr -d '"\\' | tr -cd '[:print:]'; }
+os=$(json_safe "$( (. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-unknown}") || uname -s )")
+kernel=$(json_safe "$(uname -r)")
 ram_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+case "$ram_mb" in ''|*[!0-9]*) ram_mb=0 ;; esac
 disk_gb=$(df -BG / 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$2); print $2}' || echo 0)
-docker_version=$(docker --version 2>/dev/null | head -n1 || echo "not-installed")
-sshd=$(systemctl is-active ssh 2>/dev/null \
-    || systemctl is-active sshd 2>/dev/null \
-    || echo "unknown")
+case "$disk_gb" in ''|*[!0-9]*) disk_gb=0 ;; esac
+docker_version=$(json_safe "$(docker --version 2>/dev/null | head -n 1 || echo "not-installed")")
+sshd=$(systemctl is-active ssh 2>/dev/null | head -n 1 || true)
+if [ -z "$sshd" ] || [ "$sshd" = "inactive" ]; then
+  sshd_alt=$(systemctl is-active sshd 2>/dev/null | head -n 1 || true)
+  [ -n "$sshd_alt" ] && sshd="$sshd_alt"
+fi
+sshd=$(json_safe "${sshd:-unknown}")
 
 # ── 11. Optional: install Docker if missing (Debian/Ubuntu only) ──────────────
 if ! command -v docker >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
   echo "[launchforge] Docker not found — installing via apt…"
   apt-get update -y -qq && apt-get install -y -qq docker.io
-  docker_version=$(docker --version 2>/dev/null | head -n1 || echo "not-installed")
+  docker_version=$(json_safe "$(docker --version 2>/dev/null | head -n 1 || echo "not-installed")")
 fi
 
 # ── 12. Handshake: register facts + receive long-lived agent token ─────────────
 echo "[launchforge] Completing handshake with LaunchForge API…"
-handshake=$(curl --fail --silent --show-error \
+handshake=$(curl --fail --silent --show-error --connect-timeout 15 -m 60 \
   -X POST "$API_BASE/api/servers/$SERVER_ID/handshake" \
   -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
   -H "Content-Type: application/json" \
@@ -1373,6 +1404,13 @@ if [ -n "$agent_token" ]; then
   printf '*/5 * * * * root curl -fsS -m 20 -X POST "%s/api/servers/%s/heartbeat" -H "Authorization: Bearer $(cat /etc/launchforge/agent.token)" >/dev/null 2>&1\n' \
     "$API_BASE" "$SERVER_ID" > /etc/cron.d/launchforge-heartbeat
   chmod 644 /etc/cron.d/launchforge-heartbeat
+  # A cron.d entry does nothing when the cron daemon itself is stopped
+  # (minimal images): the server then flips to DISCONNECTED minutes after
+  # a successful bootstrap and deployments are refused. Best-effort start
+  # it, and send one heartbeat now so last_seen is fresh immediately.
+  systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  curl -fsS --connect-timeout 10 -m 20 -X POST "$API_BASE/api/servers/$SERVER_ID/heartbeat" \
+    -H "Authorization: Bearer $agent_token" >/dev/null 2>&1 || true
   echo "[launchforge] Heartbeat cron installed."
 fi
 

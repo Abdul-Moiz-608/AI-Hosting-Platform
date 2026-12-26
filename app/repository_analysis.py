@@ -291,7 +291,9 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
         package_manager = "pnpm"
     elif "yarn.lock" in manifests:
         package_manager = "yarn"
-    elif "package-lock.json" in manifests:
+    elif "package-lock.json" in manifests or "package.json" in manifests:
+        # No lockfile still means npm installs the dependencies; reporting
+        # "unknown" hid the npm requirement from the capability scan.
         package_manager = "npm"
     elif "poetry.lock" in manifests:
         package_manager = "poetry"
@@ -313,9 +315,9 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
     if framework == "Next.js" and not start_cmd:
         start_cmd = "npm run start"
     if framework == "FastAPI" and not start_cmd:
-        start_cmd = "uvicorn app.main:app --host 0.0.0.0"
+        start_cmd = "uvicorn app.main:app --host 0.0.0.0 --port ${PORT}"
     if framework == "Flask" and not start_cmd:
-        start_cmd = "python -m flask --app app run --host 0.0.0.0 --port $PORT"
+        start_cmd = "python -m flask --app app run --host 0.0.0.0 --port ${PORT}"
     if framework == "Django" and not start_cmd:
         start_cmd = "python manage.py runserver 0.0.0.0:8000"
     dockerfile = manifests.get("Dockerfile", "")

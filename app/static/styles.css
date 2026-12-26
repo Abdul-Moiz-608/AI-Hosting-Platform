@@ -2558,3 +2558,51 @@ label,.field-label{color:var(--muted);letter-spacing:.09em}
   .is-scanning .detect-sweep{animation:none!important;opacity:.7}
   .lf-tilting{transform:none!important}
 }
+
+/* ── Failure diagnostics: root cause first, journal collapsible ── */
+.doctor-mode { margin-top: 8px; color: var(--muted); font-size: .72rem; line-height: 1.5; }
+.exec-blocked-message { font-size: .86rem; font-weight: 600; }
+.diag-label {
+  display: block; color: var(--muted-2, var(--muted)); font-size: .64rem;
+  font-weight: 700; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 3px;
+}
+.diag-root-cause { color: var(--text); font-size: .82rem; line-height: 1.6; margin: 8px 0 0; }
+.diag-summary { color: var(--muted); font-size: .78rem; line-height: 1.6; margin: 8px 0 0; }
+.diag-row { display: flex; align-items: center; gap: 9px; margin-top: 10px; }
+.diag-row .diag-label { display: inline; margin: 0; }
+.diag-chip {
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  color: var(--warning); border-radius: 999px; padding: 2px 9px;
+  font-size: .68rem; font-weight: 600; text-transform: capitalize;
+}
+.diag-block { margin-top: 11px; }
+.diag-list { margin: 0; padding-left: 18px; display: grid; gap: 5px; }
+.diag-list li { color: var(--muted); font-size: .78rem; line-height: 1.55; }
+.diag-next {
+  display: flex; gap: 10px; margin-top: 12px; padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--primary) 40%, transparent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--primary) 9%, transparent);
+}
+.diag-next svg { width: 16px; flex-shrink: 0; color: var(--primary); margin-top: 2px; }
+.diag-next p { margin: 0; color: var(--text); font-size: .82rem; line-height: 1.6; font-weight: 600; }
+.diag-journal { margin-top: 12px; }
+.diag-journal summary {
+  cursor: pointer; color: var(--muted); font-size: .74rem; font-weight: 600;
+  display: flex; align-items: center; gap: 7px; list-style: none;
+}
+.diag-journal summary::-webkit-details-marker { display: none; }
+.diag-journal summary svg { width: 14px; }
+.diag-journal summary:hover { color: var(--text); }
+.diag-journal pre {
+  margin: 9px 0 0; padding: 12px 14px; max-height: 320px; overflow: auto;
+  border: 1px solid var(--border-subtle, var(--border)); border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface-solid) 65%, transparent);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: .7rem; line-height: 1.55; color: var(--muted);
+  white-space: pre-wrap; word-break: break-word;
+}
+.exec-step-note.is-root-cause { color: var(--text); font-weight: 600; }
+.exec-step .diag-next p { font-size: .78rem; }
+.toast { max-width: min(440px, calc(100vw - 44px)); }
+.toast span { word-break: break-word; line-height: 1.5; }

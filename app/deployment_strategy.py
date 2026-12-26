@@ -103,7 +103,7 @@ def _required_for(strategy: DeploymentStrategy, detection: dict[str, Any]) -> li
         return required
     if strategy is DeploymentStrategy.DOCKER_COMPOSE:
         return [ArtifactKind.DOCKER_COMPOSE, ArtifactKind.DOCKERFILE, ArtifactKind.CADDYFILE]
-    return [ArtifactKind.SYSTEMD_SERVICE, ArtifactKind.NGINX_CONF, ArtifactKind.PROCFILE]
+    return [ArtifactKind.SYSTEMD_SERVICE, ArtifactKind.CADDYFILE, ArtifactKind.NGINX_CONF, ArtifactKind.PROCFILE]
 
 
 def select_strategy(detection: dict[str, Any], inventory: Iterable[str], requested: str | None = None) -> StrategySelection:

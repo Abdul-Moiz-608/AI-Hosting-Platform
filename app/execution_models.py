@@ -207,6 +207,54 @@ class ValidationReport(BaseModel):
 
 # ── E.4 Step execution ─────────────────────────────────────────────────────
 
+class StepDiagnostics(BaseModel):
+    """Structured root-cause diagnostics for a failed step.
+
+    This is the contract the dashboard renders instead of a bare exit code:
+    what actually failed (``root_cause`` + the exact ``root_cause_lines``
+    from the journal/app log), how LaunchForge classified it, the bounded
+    redacted evidence it collected over SSH, which approved fixes were
+    already tried, and the one exact ``next_action``.  Every text field is
+    secret-redacted and length-bounded before it reaches this model.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    root_cause: str = ""
+    # Broad taxonomy: SYSTEMD | RUNTIME | PERMISSION | FILESYSTEM | NETWORK |
+    # DNS | TLS | PORT_CONFLICT | DEPENDENCY | USER_CODE | USER_CONFIG |
+    # DATABASE | CACHE | SERVER | ENVIRONMENT | UNKNOWN
+    classification: str = "UNKNOWN"
+    # INFRA | LAUNCHFORGE | USER — who owns the fix.
+    owner: str = "INFRA"
+    confidence: float = 0.0
+    # Fine-grained signature, e.g. "systemd-203-exec", "module-not-found:flask".
+    signature: str = ""
+    # The exact error lines the classification rests on (traceback tail,
+    # journal error lines), redacted, newest last.
+    root_cause_lines: list[str] = Field(default_factory=list)
+    # Bounded journal excerpt (last lines of `journalctl -u <unit> -n 100`).
+    journal_excerpt: str = ""
+    service_status: str = ""
+    # systemd show properties, e.g. {"ExecMainStatus": "203", "Result": "exit-code"}.
+    service_properties: dict[str, str] = Field(default_factory=dict)
+    exec_main_status: str = ""
+    result: str = ""
+    unit_file: str = ""
+    exec_start: str = ""
+    working_directory: str = ""
+    # Listening-socket lines for the app/host port (`ss -ltnp` filtered).
+    port_status: str = ""
+    directory_listing: str = ""
+    app_log_tail: str = ""
+    # Approved remediations already attempted for this step, in order:
+    # {"remediation_id", "classification", "result": FIXED|FAILED, "detail"}.
+    tried_fixes: list[dict] = Field(default_factory=list)
+    # Approved remediation selected for this signature, when one exists.
+    remediation_id: str = ""
+    # The one exact action that resolves this failure.
+    next_action: str = ""
+
+
 class StepResult(BaseModel):
     """The result contract every stage returns, whatever it did.
 
@@ -252,6 +300,9 @@ class StepResult(BaseModel):
     # One sentence naming what to change. Empty when the step succeeded.
     actionable_failure_reason: str = ""
     risk: str = "LOW"
+    # Structured root-cause diagnostics on failure (journal excerpt,
+    # classification, tried fixes, exact next action). None on success.
+    diagnostics: StepDiagnostics | None = None
 
 
 class ExecutionReport(BaseModel):
@@ -269,6 +320,9 @@ class ExecutionReport(BaseModel):
     # Populated when the health check failed, so the dashboard can show *why*
     # rather than only that it did.
     diagnosis: "HealthDiagnosis | None" = None
+    # Mirror of the failed step's diagnostics, so the dashboard/API can read
+    # the root cause without scanning the step list.
+    diagnostics: StepDiagnostics | None = None
 
 
 # ── E.5 Environment schema, validation and secret references ───────────────

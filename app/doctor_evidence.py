@@ -92,6 +92,9 @@ def failure_context(run: Any, message: str = "", events: list[dict[str, Any]] | 
         "output": _text(step.get("output")),
         "note": _text(step.get("note")),
         "actionableFailureReason": _text(step.get("actionable_failure_reason")),
+        # Structured root-cause diagnostics (journal excerpt, classification,
+        # tried fixes, next action), already secret-redacted at collection.
+        "diagnostics": step.get("diagnostics") if isinstance(step.get("diagnostics"), dict) else None,
         "detached": bool(step.get("detached")),
         "resumed": step.get("resumed", 0),
         "executionError": _text(getattr(run, "error", None) or (execution.get("error") if isinstance(execution, dict) else None) or message),

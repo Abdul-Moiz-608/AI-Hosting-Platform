@@ -249,11 +249,18 @@ class Session:
             f"printf '%s' \"$$\" > {quote(pgid_path)}; "
             f"{command}; printf '%s' \"$?\" > {quote(code_path)}"
         )
+        # Brace-group the backgrounding: `A && B && setsid ... & echo`
+        # backgrounds the whole AND-list, whose subshell keeps the SSH
+        # stdout pipe open until the detached work finishes - the launch
+        # then "times out" at 60s and orphans a still-running install
+        # (real E2E: Node runtime provisioning). Grouped, only the
+        # setsid worker is backgrounded, with all fds redirected, and
+        # the launcher returns immediately.
         launcher = (
             f"mkdir -p {quote(work_dir)} && "
             f"rm -f {quote(code_path)} {quote(log_path)} {quote(pgid_path)} && "
-            f"setsid nohup bash -c {quote(body)} "
-            f"> {quote(log_path)} 2>&1 < /dev/null & echo started"
+            f"{{ setsid nohup bash -c {quote(body)} "
+            f"> {quote(log_path)} 2>&1 < /dev/null & }} && echo started"
         )
         return self.run(launcher, timeout=60, privileged=privileged)
 
@@ -361,8 +368,17 @@ class Session:
             )
 
         while True:
-            launch = self._launch(command, work_dir, tag, privileged)
-            if not launch.ok:
+            try:
+                launch = self._launch(command, work_dir, tag, privileged)
+            except CommandTimeout:
+                # The launcher channel timed out but the detached worker
+                # may well have started; the probe/sentinel below is the
+                # judge. Failing here would orphan running work.
+                logger.warning(
+                    "Detached launch for %s timed out on the launcher channel; "
+                    "probing for the worker instead of failing the step", tag)
+                launch = None
+            if launch is not None and not launch.ok:
                 return CommandResult(
                     exit_code=launch.exit_code, stdout=launch.stdout, stderr=launch.stderr,
                     detached=True, command=command, started_at=started_at, log_path=log_path,

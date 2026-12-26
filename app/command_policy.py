@@ -11,9 +11,19 @@ low-confidence guess - is rejected before anything runs.
 Every approved execution produces an audit entry (remediation ID, redacted
 parameters, classification, confidence, result) that the pipeline records in
 the transparency log.
+
+The deterministic classifier (:func:`classify_failure`) is the Doctor's
+known-signature knowledge base.  It maps log/journal signatures - systemd
+203/EXEC, 200/CHDIR, 217/USER, 226/NAMESPACE, port conflicts, missing
+modules, caddy config errors, OOM, disk full, DNS, TLS, missing env vars,
+exec-format errors, missing units, health timeouts - to an approved
+remediation ID, or, for application-code crashes, to the exact user action
+with the application's own error lines.  User code is never mutated and
+unknown processes are never killed.
 """
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -80,7 +90,8 @@ class RemediationSpec:
     id: str
     description: str
     mutating: bool
-    # param name -> validator kind: tool | path | service | port | none
+    # param name -> validator kind:
+    # tool | path | optional_path | service | user | slug | port
     params: dict[str, str] = field(default_factory=dict)
     builder: Callable[[dict[str, Any], dict[str, Any]], str] | None = None
 
@@ -95,12 +106,40 @@ def _install_tool_command(params: dict[str, Any], plan: dict[str, Any]) -> str:
     return install_capability_command([KNOWN_SYSTEM_TOOLS[tool]], plan)
 
 
+
+def _traversal_paths(deployment_path: str, release: str = "") -> str:
+    """Deployment-tree ancestors that must be world-traversable (755).
+
+    Root-created directories under a restrictive umask (027) land as
+    750 root:root; the per-app service user then cannot chdir into its
+    release (systemd 200/CHDIR). Contents/env files keep their modes.
+    """
+    candidates = [posixpath.dirname(deployment_path), deployment_path]
+    if release:
+        candidates += [posixpath.dirname(release), release]
+    return " ".join(quote(p) for p in dict.fromkeys(candidates) if p and p != "/")
+
+
 def _repair_permissions(params: dict[str, Any], plan: dict[str, Any]) -> str:
-    target = params["path"]
-    return (
-        f"install -d -m 755 {quote(target)} && chmod 755 {quote(target)} && "
-        f"echo '[launchforge] AI Doctor: deployment directory {target} repaired'"
-    )
+    target, release, user = params["path"], params.get("release") or "", params["user"]
+    parts = [
+        f"install -d -m 755 {quote(target)} {quote(target + '/data')} || "
+        f"{{ echo 'could not create the deployment directory {target}' >&2; exit 1; }}",
+        f"chmod 755 {_traversal_paths(target, release)}",
+    ]
+    # Ownership is what the service identity actually needs to write its
+    # data/logs; chmod alone left the app unable to write (permission denied
+    # at startup). Only LaunchForge-owned trees are chowned, and only to the
+    # plan's own service identity.
+    owned = " ".join(quote(p) for p in (release, target + "/data") if p)
+    if owned:
+        parts.append(
+            f"if id -u {quote(user)} >/dev/null 2>&1; then "
+            f"chown -R {quote(user + ':' + user)} {owned} || "
+            f"{{ echo 'could not set ownership for {user}' >&2; exit 1; }}; fi"
+        )
+    parts.append(f"echo '[launchforge] AI Doctor: permissions repaired for {target}'")
+    return " && ".join(parts)
 
 
 def _clean_disk(params: dict[str, Any], plan: dict[str, Any]) -> str:
@@ -110,36 +149,56 @@ def _clean_disk(params: dict[str, Any], plan: dict[str, Any]) -> str:
         f"rm -f {quote(target)}/*.incoming.tar.gz 2>/dev/null || true; "
         "apt-get clean >/dev/null 2>&1 || true; "
         "journalctl --vacuum-size=100M >/dev/null 2>&1 || true; "
+        f"df -h {quote(target)} 2>/dev/null | tail -n 1; "
         "echo '[launchforge] AI Doctor: freed disk space from caches and scratch files'"
     )
 
 
 def _add_swap(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    # Every step names its own failure: the old template echoed "ensured"
+    # even when mkswap/swapon had failed, masking the real cause.
     return (
+        "if swapon --show=NAME --noheadings 2>/dev/null | grep -q .; then "
+        "echo '[launchforge] AI Doctor: swap is already active'; exit 0; fi; "
         "if [ ! -f /swapfile.launchforge ]; then "
         "fallocate -l 2G /swapfile.launchforge 2>/dev/null || "
-        "dd if=/dev/zero of=/swapfile.launchforge bs=1M count=2048 status=none; "
-        "chmod 600 /swapfile.launchforge && mkswap /swapfile.launchforge >/dev/null && "
-        "swapon /swapfile.launchforge; fi; "
+        "dd if=/dev/zero of=/swapfile.launchforge bs=1M count=2048 status=none || "
+        "{ echo 'could not allocate a swap file (disk full?)' >&2; exit 1; }; fi; "
+        "chmod 600 /swapfile.launchforge && "
+        "mkswap /swapfile.launchforge >/dev/null 2>&1 || "
+        "{ echo 'mkswap failed for /swapfile.launchforge' >&2; exit 1; }; "
+        "swapon /swapfile.launchforge || "
+        "{ echo 'swapon failed; the server may forbid swap (container/LXC)' >&2; exit 1; }; "
         "echo '[launchforge] AI Doctor: swap space ensured'"
     )
 
 
 def _restart_service(params: dict[str, Any], plan: dict[str, Any]) -> str:
-    return f"systemctl restart {quote(params['service'])} && systemctl is-active {quote(params['service'])}"
+    svc = quote(params["service"])
+    return (
+        f"systemctl reset-failed {svc} >/dev/null 2>&1 || true; "
+        f"systemctl restart {svc} && systemctl is-active {svc}"
+    )
 
 
 def _reload_proxy(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    # Honest result: a failed reload of the active proxy is a failure, not
+    # "no managed proxy" (the old template masked it behind the next branch).
     return (
-        "(command -v caddy >/dev/null 2>&1 && systemctl reload caddy) || "
-        "(command -v nginx >/dev/null 2>&1 && nginx -t && systemctl reload nginx) || "
-        "echo '[launchforge] AI Doctor: no managed proxy to reload'"
+        "if systemctl is-active --quiet caddy 2>/dev/null; then "
+        "systemctl reload caddy || systemctl restart caddy; "
+        "elif systemctl is-active --quiet nginx 2>/dev/null; then "
+        "nginx -t && systemctl reload nginx; "
+        "else echo '[launchforge] AI Doctor: no managed proxy is active to reload'; fi"
     )
 
 
 def _repair_pointer(params: dict[str, Any], plan: dict[str, Any]) -> str:
     release, current = params["release"], params["current"]
     return (
+        f"if [ ! -d {quote(release)} ]; then "
+        f"echo \"LAUNCHFORGE_RELEASE_MISSING: Release directory '{release}' does not exist.\" >&2; "
+        "exit 1; fi && "
         f"ln -sfn {quote(release)} {quote(current + '.new')} && "
         f"mv -Tf {quote(current + '.new')} {quote(current)} && "
         "echo '[launchforge] AI Doctor: current release pointer repaired'"
@@ -147,7 +206,7 @@ def _repair_pointer(params: dict[str, Any], plan: dict[str, Any]) -> str:
 
 
 def _wait_and_retry(params: dict[str, Any], plan: dict[str, Any]) -> str:
-    return "sleep 10; echo '[launchforge] AI Doctor: waited for transient condition to clear'"
+    return "sleep 5; echo '[launchforge] AI Doctor: waited for transient condition to clear'"
 
 
 def _reinstall_venv_tool(params: dict[str, Any], plan: dict[str, Any]) -> str:
@@ -155,12 +214,290 @@ def _reinstall_venv_tool(params: dict[str, Any], plan: dict[str, Any]) -> str:
     # dependencies into that venv only (never system pip, never PEP 668).
     release = params["release"]
     return (
-        f"cd {quote(release)} && "
-        "if [ -x .venv/bin/pip ]; then "
-        "if [ -f requirements.txt ]; then .venv/bin/pip install -q -r requirements.txt; "
-        f"else .venv/bin/pip install -q {quote(params['tool'])}; fi; "
-        "else echo 'release virtualenv missing' >&2; exit 1; fi && "
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if [ ! -x .venv/bin/pip ]; then "
+        "python3 -m venv .venv && .venv/bin/python -m pip install --quiet --upgrade pip || "
+        "{ echo 'could not create the release virtualenv' >&2; exit 1; }; fi; "
+        "if [ -f requirements.txt ]; then .venv/bin/pip install -r requirements.txt; "
+        f"else .venv/bin/pip install {quote(params['tool'])}; fi && "
         "echo '[launchforge] AI Doctor: project dependencies reinstalled into the release venv'"
+    )
+
+
+def _repair_service_identity(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """217/USER and 226/NAMESPACE: the unit's User/Group or its mount
+    namespace directories do not exist. Recreate the plan's own identity
+    (idempotent) and the directories systemd needs before ExecStart."""
+    user, release, path = params["user"], params.get("release") or "", params["path"]
+    identity = quote(user)
+    parts = [
+        f"getent group {identity} >/dev/null 2>&1 || groupadd --system {identity} 2>/dev/null || true",
+        f"getent group {identity} >/dev/null 2>&1 || "
+        f"{{ echo 'could not create the system group {user}' >&2; exit 1; }}",
+        f"id -u {identity} >/dev/null 2>&1 || useradd --system --no-create-home "
+        f"--home-dir {quote(release or path)} --gid {identity} --shell /usr/sbin/nologin {identity} 2>/dev/null || true",
+        f"id -u {identity} >/dev/null 2>&1 || "
+        f"{{ echo 'could not create the system user {user}' >&2; exit 1; }}",
+        f"mkdir -p {quote(path + '/data')} {quote(path + '/shared')} || "
+        f"{{ echo 'could not create service directories under {path}' >&2; exit 1; }}",
+    ]
+    owned = " ".join(quote(p) for p in (release, path + "/data", path + "/shared") if p)
+    parts.append(
+        f"for owned_path in {owned}; do if [ -e \"$owned_path\" ]; then "
+        f"chown -R {identity}:{identity} \"$owned_path\" || "
+        f"{{ echo 'could not set ownership of service directories for {user}' >&2; exit 1; }}; fi; done")
+    if release:
+        parts.append(
+            f"if [ ! -d {quote(release)} ]; then "
+            f"echo \"LAUNCHFORGE_RELEASE_MISSING: Release directory '{release}' does not exist.\" >&2; "
+            "exit 1; fi"
+        )
+    parts.append(f"echo '[launchforge] AI Doctor: service identity {user} and directories repaired'")
+    return " && ".join(parts)
+
+
+def _repair_working_directory(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """200/CHDIR: systemd could not change into WorkingDirectory. Repair the
+    current pointer and traversal permissions; a genuinely missing release
+    is reported with the marker the pipeline re-transfers on, never faked
+    by creating an empty directory."""
+    release, current, path, user = (
+        params["release"], params.get("current") or "", params["path"], params["user"])
+    parts = [
+        f"if [ ! -d {quote(release)} ]; then "
+        f"echo \"LAUNCHFORGE_RELEASE_MISSING: Release directory '{release}' does not exist.\" >&2; "
+        "exit 1; fi",
+        f"mkdir -p {quote(path + '/data')} && chmod 755 {_traversal_paths(path, release)}",
+        f"if id -u {quote(user)} >/dev/null 2>&1; then "
+        f"chown -R {quote(user + ':' + user)} {quote(release)} {quote(path + '/data')} || "
+        f"{{ echo 'could not set working-directory ownership for {user}' >&2; exit 1; }}; fi",
+    ]
+    if current:
+        parts.append(
+            f"ln -sfn {quote(release)} {quote(current + '.new')} && "
+            f"mv -Tf {quote(current + '.new')} {quote(current)}"
+        )
+    parts.append("echo '[launchforge] AI Doctor: working directory and release pointer repaired'")
+    return " && ".join(parts)
+
+
+def _repair_launcher(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """203/EXEC (permission) / exec-format from CRLF: the generated launcher
+    lost its execute bit or gained CRLF line endings. Only LaunchForge's
+    own deploy/start.sh and the release venv binaries are touched - user
+    code is never modified."""
+    release = quote(params["release"])
+    return (
+        f"cd {release} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "changed=0; "
+        "if [ -f deploy/start.sh ]; then sed -i 's/\\r$//' deploy/start.sh && "
+        "chmod 755 deploy/start.sh && changed=1; fi; "
+        "for d in .venv .venv/bin venv venv/bin node_modules; do "
+        "if [ -d \"$d\" ]; then chmod a+rx \"$d\" 2>/dev/null && changed=1; fi; done; "
+        "for f in .venv/bin/* venv/bin/*; do "
+        "if [ -f \"$f\" ]; then chmod +x \"$f\" 2>/dev/null && changed=1; fi; done; "
+        "if [ \"$changed\" != 1 ]; then "
+        "echo 'no generated launcher or release venv found to repair' >&2; exit 1; fi; "
+        "echo '[launchforge] AI Doctor: generated launcher made executable (CRLF stripped)'"
+    )
+
+
+def _reset_failed_service(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Start-limit-hit / stale unit state: reload unit definitions and clear
+    the failed state so the step retry can actually start the service."""
+    svc = quote(params["service"])
+    return (
+        "systemctl daemon-reload && "
+        f"systemctl reset-failed {svc} >/dev/null 2>&1 || true; "
+        f"load=$(systemctl show {svc} --no-pager --property=LoadState --value 2>/dev/null); "
+        f"if [ \"$load\" != loaded ]; then "
+        f"echo \"unit {params['service']} is still not loaded (LoadState=$load)\" >&2; exit 1; fi; "
+        "echo '[launchforge] AI Doctor: unit definitions reloaded, failed state cleared'"
+    )
+
+
+def _reinstall_service_unit(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Unit not found: reinstall LaunchForge's generated unit artifact from
+    the release (fixed candidate paths only) and reload systemd."""
+    release, service, slug = params["release"], params["service"], params["slug"]
+    candidates = " ".join(quote(f"deploy/{name}.service") for name in dict.fromkeys((slug, service, "app")))
+    return (
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        f"unit=''; for candidate in {candidates}; do "
+        "if [ -f \"$candidate\" ]; then unit=\"$candidate\"; break; fi; done; "
+        "if [ -z \"$unit\" ]; then "
+        "echo 'LAUNCHFORGE_UNIT_MISSING: no generated systemd unit artifact in the release deploy/ directory' >&2; "
+        "exit 1; fi; "
+        f"install -m 644 \"$unit\" {quote('/etc/systemd/system/' + service + '.service')} && "
+        "systemctl daemon-reload && "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"echo '[launchforge] AI Doctor: systemd unit {service} reinstalled from the release artifact'"
+    )
+
+
+def _reinstall_python_dependencies(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """No module named X: reinstall the project's *declared* dependencies
+    into the release venv. If the module is not declared, the retry fails
+    with the same signature and the exact user action names the module."""
+    release = quote(params["release"])
+    return (
+        f"cd {release} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if [ ! -x .venv/bin/pip ]; then "
+        "python3 -m venv .venv && .venv/bin/python -m pip install --quiet --upgrade pip || "
+        "{ echo 'could not create the release virtualenv' >&2; exit 1; }; fi; "
+        "if [ -f requirements.txt ]; then .venv/bin/pip install -r requirements.txt; "
+        "elif [ -f pyproject.toml ] || [ -f setup.py ]; then .venv/bin/pip install .; "
+        "else echo 'no python dependency manifest in the release' >&2; exit 1; fi && "
+        "echo '[launchforge] AI Doctor: declared python dependencies reinstalled into the release venv'"
+    )
+
+
+def _reinstall_node_dependencies(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Cannot find module 'x': reinstall declared Node dependencies from the
+    committed lockfile in the release root."""
+    release = quote(params["release"])
+    return (
+        f"cd {release} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if [ ! -f package.json ]; then echo 'no package.json in the release root' >&2; exit 1; fi; "
+        "if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; "
+        "elif [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm install --frozen-lockfile; "
+        "elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then yarn install --frozen-lockfile; "
+        "else npm install --no-audit --no-fund; fi && "
+        "echo '[launchforge] AI Doctor: declared node dependencies reinstalled'"
+    )
+
+
+def _repair_caddy_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Caddy config error: format+validate LaunchForge's generated
+    deploy/Caddyfile (a committed root Caddyfile is only validated, never
+    rewritten), install it where the managed proxy reads it, and reload."""
+    release, slug = params["release"], params["slug"]
+    return (
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if ! command -v caddy >/dev/null 2>&1; then echo 'caddy is not installed' >&2; exit 1; fi; "
+        "if [ -f deploy/Caddyfile ]; then cfg=deploy/Caddyfile; generated=1; "
+        "elif [ -f Caddyfile ]; then cfg=Caddyfile; generated=0; "
+        "else echo 'no Caddyfile found in the release' >&2; exit 1; fi; "
+        "if [ \"$generated\" = 1 ]; then caddy fmt --overwrite \"$cfg\" >/dev/null 2>&1 || true; fi; "
+        "caddy validate --config \"$cfg\" --adapter caddyfile || "
+        "{ echo 'caddy config is still invalid after formatting; see the error above' >&2; exit 1; }; "
+        "if [ \"$generated\" = 1 ] && [ -d /etc/caddy ]; then "
+        f"install -d -m 755 /etc/caddy/conf.d /var/log/caddy && install -m 644 \"$cfg\" {quote('/etc/caddy/conf.d/' + slug + '.caddy')}; "
+        "chown caddy:caddy /var/log/caddy 2>/dev/null || true; "
+        # Distribution Caddyfile does not import conf.d; append once.
+        "if [ ! -f /etc/caddy/Caddyfile ]; then printf 'import conf.d/*.caddy\\n' > /etc/caddy/Caddyfile; "
+        "elif ! grep -q 'conf.d/\\*\\.caddy' /etc/caddy/Caddyfile; then "
+        "printf '\\n# LaunchForge site configs\\nimport conf.d/*.caddy\\n' >> /etc/caddy/Caddyfile; fi; "
+        "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile || "
+        "{ echo 'the main caddy config failed validation after repair' >&2; exit 1; }; fi; "
+        "if systemctl is-active --quiet caddy 2>/dev/null; then "
+        "systemctl reload caddy || systemctl restart caddy || "
+        "{ echo 'caddy config validated but the caddy service would not reload' >&2; exit 1; }; "
+        "elif systemctl cat caddy >/dev/null 2>&1; then systemctl restart caddy || "
+        "{ echo 'caddy config validated but the caddy service would not start' >&2; exit 1; }; fi; "
+        "echo '[launchforge] AI Doctor: caddy config formatted, validated and reloaded'"
+    )
+
+
+def _repair_env_file(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """EnvironmentFile missing: recreate the runtime env file (empty values
+    are never invented; the environment stage rewrites it before start)."""
+    path, user = params["path"], params["user"]
+    return (
+        f"mkdir -p \"$(dirname {quote(path)})\" && touch {quote(path)} && chmod 600 {quote(path)} && "
+        f"if id -u {quote(user)} >/dev/null 2>&1; then chown {quote(user + ':' + user)} {quote(path)}; fi && "
+        "echo '[launchforge] AI Doctor: runtime environment file recreated with mode 600'"
+    )
+
+
+def _repair_dns(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """DNS failure with no resolver configured: add public resolvers. When a
+    resolver already exists the failure is upstream or a wrong hostname, so
+    this refuses (exit 1) instead of pretending to fix it."""
+    return (
+        "if grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then "
+        "echo 'a DNS resolver is already configured; the failure is upstream or the hostname is wrong' >&2; "
+        "exit 1; fi; "
+        "if [ -L /etc/resolv.conf ]; then "
+        "echo '/etc/resolv.conf is managed by systemd-resolved; check that service and the network' >&2; "
+        "exit 1; fi; "
+        "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' >> /etc/resolv.conf && "
+        "echo '[launchforge] AI Doctor: DNS resolvers configured in /etc/resolv.conf'"
+    )
+
+
+def _open_firewall_port(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    port = int(params["port"])
+    return (
+        "if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then "
+        f"ufw allow {port}/tcp && echo '[launchforge] AI Doctor: opened port {port} in ufw'; "
+        "elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then "
+        f"firewall-cmd --permanent --add-port={port}/tcp >/dev/null && firewall-cmd --reload >/dev/null && "
+        f"echo '[launchforge] AI Doctor: opened port {port} in firewalld'; "
+        "else echo 'no active ufw/firewalld firewall found to open' >&2; exit 1; fi"
+    )
+
+
+
+def _rollback_to_previous_release(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Roll back to the previous known-good release recorded at activation.
+
+    The target is read from the server-side marker ACTIVATE_RELEASE wrote
+    (never from the caller), must live under this deployment's releases/
+    tree, and must still exist. Its generated unit is normalized the same
+    way the installer normalizes (WorkingDirectory/User/Group pinned,
+    $PORT braced, venv executable resolved), the service is restarted,
+    health is verified on the assigned port, and only then are the
+    current pointer and markers swapped - so a failed rollback leaves
+    the pointer naming the release that was live before the attempt.
+    """
+    path, release, current = params["path"], params["release"], params["current"]
+    service, slug, user, port = params["service"], params["slug"], params["user"], int(params["port"])
+    health = str((plan.get("resources") or {}).get("health_check_path") or "/")
+    if not re.fullmatch(r"/[A-Za-z0-9._/-]*", health):
+        health = "/"
+    candidates = " ".join(quote(f"deploy/{name}.service")
+                           for name in dict.fromkeys((slug, service, "app")))
+    return (
+        f"previous=$(cat {quote(path + '/shared/previous-release')} 2>/dev/null || true); "
+        f"case \"$previous\" in {path}/releases/*) ;; "
+        f"*) echo 'no previous known-good release is recorded for this deployment; "
+        f"deploy a new release first so a rollback target exists' >&2; exit 1 ;; esac; "
+        f"if [ ! -d \"$previous\" ]; then "
+        f"echo \"previous release $previous no longer exists on the server\" >&2; exit 1; fi; "
+        f"current_release=$(readlink -f {quote(current)} 2>/dev/null || echo {quote(release)}); "
+        f"if [ \"$previous\" = \"$current_release\" ]; then "
+        f"echo 'the recorded previous release is the current release; nothing to roll back' >&2; exit 1; fi; "
+        f"cd \"$previous\" || exit 1; "
+        f"unit=''; for candidate in {candidates}; do "
+        f"if [ -f \"$candidate\" ]; then unit=\"$candidate\"; break; fi; done; "
+        f"if [ -z \"$unit\" ]; then "
+        f"echo 'no generated systemd unit artifact in the previous release' >&2; exit 1; fi; "
+        f"unit_norm=$(mktemp) && cp \"$unit\" \"$unit_norm\" && "
+        f"sed -i -E \"s|^WorkingDirectory=.*|WorkingDirectory=$previous|; "
+        f"s/^User=.*/User={user}/; s/^Group=.*/Group={user}/\" \"$unit_norm\" && "
+        f"sed -i '/^ExecStart=/s/\\$PORT/${{PORT}}/g' \"$unit_norm\"; "
+        f"exec_bin=$(grep -m1 '^ExecStart=' \"$unit_norm\" | sed 's/^ExecStart=//' | awk '{{print $2}}'); "
+        f"if [ -n \"$exec_bin\" ] && [ -x \"$previous/.venv/bin/$exec_bin\" ]; then "
+        f"sed -i \"s|^ExecStart=/usr/bin/env $exec_bin |ExecStart=$previous/.venv/bin/$exec_bin |\" \"$unit_norm\"; fi; "
+        f"chmod 755 {_traversal_paths(path)} \"$previous\" 2>/dev/null || true; "
+        f"install -m 644 \"$unit_norm\" {quote('/etc/systemd/system/' + service + '.service')} || "
+        f"{{ echo 'could not install the previous release unit' >&2; exit 1; }}; "
+        f"systemctl daemon-reload && systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} || "
+        f"{{ echo 'the previous release service would not restart' >&2; "
+        f"journalctl -u {quote(service)} -n 50 --no-pager 2>&1 || true; exit 1; }}; "
+        f"healthy=0; for attempt in $(seq 1 30); do "
+        f"if curl -fsS -m 5 -o /dev/null {quote(f'http://127.0.0.1:{port}{health}')}; then healthy=1; break; fi; "
+        f"sleep 2; done; "
+        f"if [ \"$healthy\" != 1 ]; then "
+        f"echo 'the previous release did not answer its health check after rollback; "
+        f"the current pointer was not moved' >&2; "
+        f"journalctl -u {quote(service)} -n 50 --no-pager 2>&1 || true; exit 1; fi; "
+        f"ln -sfn \"$previous\" {quote(current + '.new')} && mv -Tf {quote(current + '.new')} {quote(current)} && "
+        f"printf '%s\\n' \"$current_release\" > {quote(path + '/shared/previous-release')} && "
+        f"printf '%s\\n' \"$previous\" > {quote(path + '/shared/last-release')} && "
+        f"echo \"[launchforge] rolled back to previous known-good release $previous; health check passed\""
     )
 
 
@@ -171,8 +508,9 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         True, {"tool": "tool"}, _install_tool_command),
         RemediationSpec("REINSTALL_VENV_TOOL", "Reinstall declared dependencies into the release venv",
                         True, {"tool": "tool", "release": "path"}, _reinstall_venv_tool),
-        RemediationSpec("REPAIR_PERMISSIONS", "Create/repair the deployment directory",
-                        True, {"path": "path"}, _repair_permissions),
+        RemediationSpec("REPAIR_PERMISSIONS", "Create/repair the deployment directory and service ownership",
+                        True, {"path": "path", "release": "optional_path", "user": "user"},
+                        _repair_permissions),
         RemediationSpec("CLEAN_DISK", "Free space from LaunchForge scratch, apt cache, journal",
                         True, {"path": "path"}, _clean_disk),
         RemediationSpec("ADD_SWAP", "Ensure a 2 GB swap file for memory pressure",
@@ -185,6 +523,47 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         True, {"release": "path", "current": "path"}, _repair_pointer),
         RemediationSpec("WAIT_AND_RETRY", "Wait out a transient lock/network condition",
                         False, {}, _wait_and_retry),
+        RemediationSpec("REPAIR_SERVICE_IDENTITY",
+                        "Recreate the plan's system user/group and service directories (217/USER, 226/NAMESPACE)",
+                        True, {"user": "user", "release": "optional_path", "path": "path"},
+                        _repair_service_identity),
+        RemediationSpec("REPAIR_WORKING_DIRECTORY",
+                        "Repair WorkingDirectory traversal, ownership and the current pointer (200/CHDIR)",
+                        True, {"release": "path", "current": "optional_path", "path": "path",
+                               "user": "user"}, _repair_working_directory),
+        RemediationSpec("REPAIR_LAUNCHER",
+                        "Make the generated launcher executable and strip CRLF (203/EXEC permission, exec format)",
+                        True, {"release": "path"}, _repair_launcher),
+        RemediationSpec("RESET_FAILED_SERVICE",
+                        "Reload unit definitions and clear failed/start-limit state",
+                        True, {"service": "service"}, _reset_failed_service),
+        RemediationSpec("REINSTALL_SERVICE_UNIT",
+                        "Reinstall the generated systemd unit artifact from the release (unit not found)",
+                        True, {"release": "path", "service": "service", "slug": "slug"},
+                        _reinstall_service_unit),
+        RemediationSpec("REINSTALL_PYTHON_DEPENDENCIES",
+                        "Reinstall declared Python dependencies into the release venv (No module named)",
+                        True, {"release": "path"}, _reinstall_python_dependencies),
+        RemediationSpec("REINSTALL_NODE_DEPENDENCIES",
+                        "Reinstall declared Node dependencies from the lockfile (Cannot find module)",
+                        True, {"release": "path"}, _reinstall_node_dependencies),
+        RemediationSpec("REPAIR_CADDY_CONFIG",
+                        "Format, validate and reload the generated Caddyfile",
+                        True, {"release": "path", "slug": "slug"}, _repair_caddy_config),
+        RemediationSpec("REPAIR_ENV_FILE",
+                        "Recreate the runtime environment file with mode 600 (EnvironmentFile missing)",
+                        True, {"path": "path", "user": "user"}, _repair_env_file),
+        RemediationSpec("REPAIR_DNS",
+                        "Configure DNS resolvers when none are configured",
+                        True, {}, _repair_dns),
+        RemediationSpec("OPEN_FIREWALL_PORT",
+                        "Open the published port in the active ufw/firewalld firewall",
+                        True, {"port": "port"}, _open_firewall_port),
+        RemediationSpec("ROLLBACK_TO_PREVIOUS_RELEASE",
+                        "Roll back to the previous known-good release recorded at activation",
+                        True, {"path": "path", "release": "path", "current": "path",
+                               "service": "service", "slug": "slug", "user": "user",
+                               "port": "port"}, _rollback_to_previous_release),
     )
 }
 
@@ -208,9 +587,20 @@ def _validate_param(kind: str, name: str, value: Any) -> Any:
         if not isinstance(value, str) or not _SAFE_PATH.match(value) or ".." in value:
             raise PolicyViolation(f"parameter '{name}' is not a safe absolute path: {value!r}")
         return value
-    if kind == "service":
+    if kind == "optional_path":
+        if value in ("", None):
+            return ""
+        if not isinstance(value, str) or not _SAFE_PATH.match(value) or ".." in value:
+            raise PolicyViolation(f"parameter '{name}' is not a safe absolute path: {value!r}")
+        return value
+    if kind in {"service", "slug"}:
         if not isinstance(value, str) or not _SAFE_SERVICE.match(value):
             raise PolicyViolation(f"parameter '{name}' is not a safe service name: {value!r}")
+        return value
+    if kind == "user":
+        if (not isinstance(value, str) or len(value) > 32
+                or not re.match(r"^[a-z_][a-z0-9_-]*$", value)):
+            raise PolicyViolation(f"parameter '{name}' is not a safe system user name: {value!r}")
         return value
     if kind == "port":
         if not isinstance(value, int) or not (1 <= value <= 65535):
@@ -264,7 +654,7 @@ def validate_request(payload: Any) -> tuple[RemediationSpec, dict[str, Any]]:
         if name not in raw_params:
             raise PolicyViolation(f"missing required parameter '{name}' for {spec.id}")
         value = raw_params[name]
-        if isinstance(value, str) and _METACHARS.search(value):
+        if isinstance(value, str) and value and _METACHARS.search(value):
             raise PolicyViolation(f"parameter '{name}' contains shell metacharacters")
         params[name] = _validate_param(kind, name, value)
     return spec, params
@@ -299,6 +689,11 @@ class Diagnosis:
     remediation_id: str | None
     params: dict[str, Any] = field(default_factory=dict)
     user_action: str = ""
+    # Human root-cause sentence and fine-grained signature for diagnostics.
+    root_cause: str = ""
+    signature: str = ""
+    # Exact next action when no (further) approved fix applies.
+    next_action: str = ""
 
     def request(self) -> dict[str, Any]:
         return {
@@ -308,18 +703,56 @@ class Diagnosis:
             "confidence": self.confidence,
         }
 
+    @property
+    def action(self) -> str:
+        return self.next_action or self.user_action
+
 
 _EXEC_MISSING = re.compile(
     r"LAUNCHFORGE_EXEC_MISSING:[^\n]*?'([^']+)'|Missing executable:\s*(\S+)|"
-    r"(?:^|\s)([A-Za-z0-9._+-]+): command not found", re.M)
+    r"(?:^|\s)([A-Za-z0-9._+-]+): command not found|"
+    # /usr/bin/env: 'uvicorn': No such file or directory (curly quotes too) -
+    # the venv tool exists but systemd PATH cannot see it (E2E finding).
+    r"/usr/bin/env:\s*['\u2018]([A-Za-z0-9._+-]+)['\u2019]: No such file or directory", re.M)
+_EXEC_PATH = re.compile(
+    r"Failed to execute ([^\s:]+)|Unable to locate executable '([^']+)'|"
+    r"exec(?:ute)?[^\n:]*:\s*([^\s:]+): (?:No such file|Permission denied)", re.I)
+_MODULE_PY = re.compile(r"No module named ['\"]?([A-Za-z0-9_.]+)['\"]?")
+_MODULE_NODE = re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]")
+_ENV_VAR = re.compile(
+    r"(?:Missing required environment variable|required environment variable|"
+    r"environment variable)[:\s]+['\"]?([A-Z][A-Z0-9_]{2,})|"
+    r"KeyError:\s*['\"]([A-Z][A-Z0-9_]{2,})['\"]|"
+    r"\b([A-Z][A-Z0-9_]{2,})\s+(?:is\s+)?(?:not set|is missing|must be set)\b")
+_LISTENING_PORT = re.compile(
+    r"(?:Uvicorn running on|listening on|server (?:started|listening)|"
+    r"started server process|Application startup complete)[^\n]*?:(\d{2,5})\b", re.I)
+
+
+def _service_user(plan: dict[str, Any], resources: dict[str, Any]) -> str:
+    recorded = str(resources.get("service_user") or "")
+    if recorded and len(recorded) <= 32 and re.match(r"^[a-z_][a-z0-9_-]*$", recorded):
+        return recorded
+    service = str(resources.get("service_name") or "")
+    if service:
+        try:
+            from .deployment_resources import system_identity
+        except ImportError:
+            from deployment_resources import system_identity
+        return system_identity(service)
+    return "launchforge-app"
 
 
 def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnosis | None:
     """Map a step failure to an approved remediation, or a precise user action.
 
-    Returns None when nothing is recognised (caller reports the raw reason).
-    Infrastructure causes get a remediation; user-code causes get owner=USER
-    and no remediation, so the policy gate refuses to touch them.
+    Returns None when nothing is recognised (caller reports the raw reason
+    with the collected journal excerpt). Infrastructure causes get a
+    remediation; user-code causes get owner=USER and no remediation, so the
+    policy gate refuses to touch them. ``output`` may be the step output
+    alone or step output plus collected diagnostics (journal, unit file,
+    port status); signatures are ordered most-specific first so a journal
+    root cause always outranks the generic "failed to start" wrapper.
     """
     text = output or ""
     low = text.lower()
@@ -327,69 +760,401 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
     release = str(resources.get("release_directory") or "")
     deployment_path = str(resources.get("deployment_path") or "/opt/launchforge")
     service = str(resources.get("service_name") or "")
+    slug = str(resources.get("app_slug") or "application")
+    if not _SAFE_SERVICE.match(slug):
+        slug = "application"
+    current = str(resources.get("current_symlink") or "")
+    env_file = str(resources.get("env_file_path") or "")
+    host_port = resources.get("host_port") if isinstance(resources.get("host_port"), int) else 0
+    user = _service_user(plan, resources)
+    safe_release = release if _SAFE_PATH.match(release or "") else ""
+    safe_current = current if _SAFE_PATH.match(current or "") else ""
 
+    def diag(classification, owner, confidence, remediation_id, params=None,
+             root_cause="", signature="", next_action=""):
+        return Diagnosis(
+            classification, owner, confidence, remediation_id, params or {},
+            user_action=next_action if owner == "USER" else "",
+            root_cause=root_cause, signature=signature, next_action=next_action)
+
+    # ── systemd exec / identity / namespace / chdir (journal signatures) ──
+    if "203/exec" in low or "failed to execute" in low and "status=" in low:
+        match = _EXEC_PATH.search(text)
+        exec_path = next((g for g in (match.groups() if match else ()) if g), "")
+        tool = exec_path.rsplit("/", 1)[-1].strip()
+        if "permission denied" in low and safe_release:
+            return diag("SYSTEMD", "INFRA", 0.92, "REPAIR_LAUNCHER",
+                        {"release": safe_release},
+                        root_cause=(f"systemd could not execute '{exec_path or 'the start command'}' "
+                                    "(203/EXEC, permission denied): the generated launcher or venv "
+                                    "binary is not executable."),
+                        signature="systemd-203-exec-permission",
+                        next_action=("Make the start command executable on the server "
+                                     "(chmod +x on the launcher/binary), then retry."))
+        if tool in VENV_TOOLS and safe_release:
+            return diag("RUNTIME", "INFRA", 0.95, "REINSTALL_VENV_TOOL",
+                        {"tool": tool, "release": safe_release},
+                        root_cause=f"systemd could not execute '{exec_path}' (203/EXEC): {tool} is missing from the release virtualenv.",
+                        signature="systemd-203-exec-venv-tool",
+                        next_action=f"Install the project dependencies (including {tool}) into the release virtualenv, then retry.")
+        if tool in KNOWN_SYSTEM_TOOLS:
+            return diag("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL", {"tool": tool},
+                        root_cause=f"systemd could not execute '{exec_path or tool}' (203/EXEC): {tool} is not installed on the server.",
+                        signature="systemd-203-exec-missing-tool",
+                        next_action=f"Install {tool} on the server, then retry.")
+        if safe_release and (not exec_path or exec_path.startswith(release) or "start.sh" in exec_path):
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.85, "REPAIR_LAUNCHER",
+                        {"release": safe_release},
+                        root_cause=(f"systemd could not execute '{exec_path or 'the generated launcher'}' "
+                                    "(203/EXEC). The launcher may be missing its execute bit or have CRLF line endings."),
+                        signature="systemd-203-exec-launcher",
+                        next_action=("Check that the start command in the generated unit points at a file "
+                                     "that exists in the release and is executable, then retry."))
+        return diag("USER_CODE", "USER", 0.9, None,
+                    root_cause=f"systemd could not execute '{exec_path or tool or 'the start command'}' (203/EXEC): it does not exist on the server and is not a known system tool.",
+                    signature="systemd-203-exec-unknown",
+                    next_action=(f"Add '{tool or 'the executable'}' to the project (dependency or committed "
+                                 "binary) or correct the start command, then retry."))
+    if "200/chdir" in low or "failed to change to directory" in low or "launchforge_workdir_missing" in low:
+        if safe_release:
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.95, "REPAIR_WORKING_DIRECTORY",
+                        {"release": safe_release, "current": safe_current,
+                         "path": deployment_path, "user": user},
+                        root_cause=("systemd could not change into the unit WorkingDirectory "
+                                    "(200/CHDIR): the release directory is missing, the current "
+                                    "pointer is dangling, or traversal permission is denied."),
+                        signature="systemd-200-chdir",
+                        next_action=("Confirm the release directory exists on the server and the "
+                                     "service user can traverse it, then retry."))
+    if "217/user" in low or "failed to determine user credentials" in low or "failed to set up user" in low:
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.95, "REPAIR_SERVICE_IDENTITY",
+                    {"user": user, "release": safe_release, "path": deployment_path},
+                    root_cause=(f"systemd could not set up the service user '{user}' (217/USER): "
+                                "the per-application system user/group does not exist."),
+                    signature="systemd-217-user",
+                    next_action=f"Create the system user/group '{user}' on the server, then retry.")
+    if any(m in low for m in ("useradd:", "groupadd:", "could not create the system user",
+                               "could not create the system group", "invalid user name",
+                               "invalid group name")):
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.92, "REPAIR_SERVICE_IDENTITY",
+                    {"user": user, "release": safe_release, "path": deployment_path},
+                    root_cause=(f"The per-application system user/group '{user}' could not be "
+                                "created (see the useradd/groupadd line in the diagnostics)."),
+                    signature="service-identity-create-failed",
+                    next_action=(f"Create the system user/group '{user}' on the server "
+                                 "(shortened identity for long repository names), then retry."))
+    if "226/namespace" in low or "failed to set up mount namespacing" in low:
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.9, "REPAIR_SERVICE_IDENTITY",
+                    {"user": user, "release": safe_release, "path": deployment_path},
+                    root_cause=("systemd could not set up the mount namespace (226/NAMESPACE): "
+                                "a directory the unit bind-mounts or writes to is missing or "
+                                "not owned by the service user."),
+                    signature="systemd-226-namespace",
+                    next_action=("Confirm the release, data and shared directories exist and are "
+                                 f"owned by '{user}', then retry."))
+    if any(code in low for code in ("218/capabilities", "209/stdout", "210/root_directory",
+                                     "211/stdin", "212/stdout")):
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.85, "REPAIR_SERVICE_IDENTITY",
+                    {"user": user, "release": safe_release, "path": deployment_path},
+                    root_cause="systemd failed during service setup before ExecStart (capabilities/stdio/root directory): service directories or identity are missing.",
+                    signature="systemd-setup",
+                    next_action=f"Confirm the service identity '{user}' and its directories exist, then retry.")
+    if "start request repeated too quickly" in low or "start-limit-hit" in low:
+        if service and _SAFE_SERVICE.match(service):
+            return diag("SYSTEMD", "INFRA", 0.92, "RESET_FAILED_SERVICE", {"service": service},
+                        root_cause="systemd refused to start the service again (start-limit-hit) after repeated crashes.",
+                        signature="systemd-start-limit",
+                        next_action="Fix the crash shown in the journal, reset the failed state, then retry.")
+    if (re.search(r"unit\s+\S+\.service\s+(?:not found|could not be found|not loaded)", low)
+            or "failed to restart" in low and "not found" in low
+            or "launchforge_unit_missing" in low):
+        if safe_release and service and _SAFE_SERVICE.match(service):
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.92, "REINSTALL_SERVICE_UNIT",
+                        {"release": safe_release, "service": service, "slug": slug},
+                        root_cause=f"The systemd unit '{service}.service' is not installed/loaded on the server.",
+                        signature="systemd-unit-not-found",
+                        next_action=("Reinstall the generated unit into /etc/systemd/system and run "
+                                     "systemctl daemon-reload, then retry."))
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.85, None,
+                    root_cause="The systemd unit for this application is not installed/loaded on the server.",
+                    signature="systemd-unit-not-found",
+                    next_action="Redeploy so the generated unit is installed, then retry.")
+    if "failed to load environment files" in low or "launchforge_envfile_missing" in low:
+        if env_file and _SAFE_PATH.match(env_file):
+            return diag("ENVIRONMENT", "LAUNCHFORGE", 0.92, "REPAIR_ENV_FILE",
+                        {"path": env_file, "user": user},
+                        root_cause=f"systemd could not load the EnvironmentFile '{env_file}': it does not exist or is not readable by the service user.",
+                        signature="systemd-envfile-missing",
+                        next_action=f"Recreate {env_file} (mode 600, owned by {user}), then retry.")
+
+    # ── Missing executable named by validation / shell ────────────────────
     match = _EXEC_MISSING.search(text)
     if match or "launchforge_exec_missing" in low:
         tool = next((g for g in (match.groups() if match else ()) if g), "")
         tool = tool.rsplit("/", 1)[-1].strip()
-        if tool in VENV_TOOLS and _SAFE_PATH.match(release or ""):
-            return Diagnosis("RUNTIME", "INFRA", 0.95, "REINSTALL_VENV_TOOL",
-                             {"tool": tool, "release": release})
+        if tool in VENV_TOOLS and safe_release:
+            return diag("RUNTIME", "INFRA", 0.95, "REINSTALL_VENV_TOOL",
+                        {"tool": tool, "release": safe_release},
+                        root_cause=f"The start command needs '{tool}', which is missing from the release virtualenv.",
+                        signature="exec-missing-venv-tool",
+                        next_action=f"Install the project dependencies (including {tool}) into the release virtualenv, then retry.")
         if tool in KNOWN_SYSTEM_TOOLS:
-            return Diagnosis("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL", {"tool": tool})
-        return Diagnosis(
-            "USER_CODE", "USER", 0.9, None,
-            user_action=(
-                f"The start command needs '{tool or 'an executable'}', which is not a known "
-                "system tool and is not in the release. Add it to the project (dependency or "
-                "committed binary) or correct the start command, then retry."))
+            return diag("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL", {"tool": tool},
+                        root_cause=f"The start command needs '{tool}', which is not installed on the server.",
+                        signature="exec-missing-system-tool",
+                        next_action=f"Install {tool} on the server, then retry.")
+        return diag("USER_CODE", "USER", 0.9, None,
+                    root_cause=f"The start command needs '{tool or 'an executable'}', which is not a known system tool and is not in the release.",
+                    signature="exec-missing-unknown",
+                    next_action=(f"Add '{tool or 'the executable'}' to the project (dependency or "
+                                 "committed binary) or correct the start command, then retry."))
 
-    if "no space left on device" in low or "disk quota exceeded" in low:
-        return Diagnosis("FILESYSTEM", "INFRA", 0.9, "CLEAN_DISK", {"path": deployment_path})
-    if any(m in low for m in ("out of memory", "oom-killed", "cannot allocate memory", "killed process")):
-        return Diagnosis("SERVER", "INFRA", 0.85, "ADD_SWAP", {})
-    if any(m in low for m in ("could not get lock", "unable to acquire the dpkg",
-                               "another app is currently holding", "resource temporarily unavailable")):
-        return Diagnosis("ENVIRONMENT", "INFRA", 0.9, "WAIT_AND_RETRY", {})
-    if any(m in low for m in ("temporary failure in name resolution", "could not resolve host",
-                               "connection reset by peer", "network is unreachable",
-                               "tls handshake timeout", "503 service unavailable")):
-        return Diagnosis("NETWORK", "INFRA", 0.85, "WAIT_AND_RETRY", {})
-    if "permission denied" in low or "operation not permitted" in low:
-        return Diagnosis("PERMISSION", "INFRA", 0.85, "REPAIR_PERMISSIONS",
-                         {"path": deployment_path})
-    if "launchforge_workdir_missing" in low and release:
-        current = str(resources.get("current_symlink") or "")
-        if current and _SAFE_PATH.match(current):
-            return Diagnosis("SYSTEMD", "LAUNCHFORGE", 0.95, "REPAIR_RELEASE_POINTER",
-                             {"release": release, "current": current})
+    # ── Port conflict (never kill an unknown process) ─────────────────────
     if any(m in low for m in ("address already in use", "already bound by another process",
-                               "port is already allocated")):
-        return Diagnosis(
-            "PORT_CONFLICT", "USER", 0.9, None,
-            user_action=(
-                "The assigned host port is bound by another process. LaunchForge never kills "
-                "unknown processes: stop that process or re-plan for a different port, then retry."))
+                               "port is already allocated", "eaddrinuse")):
+        own = bool(service and re.search(
+            r"listen[^\n]*" + re.escape(service), low))
+        if own and _SAFE_SERVICE.match(service):
+            return diag("PORT_CONFLICT", "INFRA", 0.85, "RESTART_OWNED_SERVICE",
+                        {"service": service},
+                        root_cause=f"The assigned port is bound by this application's own service '{service}'.",
+                        signature="port-conflict-own-service",
+                        next_action=f"Restart the '{service}' service, then retry.")
+        holder = next((line.strip() for line in text.splitlines()
+                       if "listen" in line.lower() and host_port and str(host_port) in line), "")
+        return diag("PORT_CONFLICT", "USER", 0.92, None,
+                    root_cause=("The assigned host port is already bound by another process"
+                                + (f": {holder[:200]}" if holder else ".")),
+                    signature="port-conflict",
+                    next_action=("LaunchForge never kills unknown processes: stop the process using "
+                                 f"port {host_port or 'the assigned port'}, or re-plan for a different "
+                                 "port, then retry."))
+
+    # ── Missing modules / dependencies ────────────────────────────────────
+    module = _MODULE_PY.search(text)
+    if module:
+        name = module.group(1)
+        if safe_release and step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT",
+                                        "BUILD_APPLICATION", "INSTALL_DEPENDENCIES"}:
+            return diag("DEPENDENCY", "INFRA", 0.88, "REINSTALL_PYTHON_DEPENDENCIES",
+                        {"release": safe_release},
+                        root_cause=f"The application crashed with ModuleNotFoundError: No module named '{name}'.",
+                        signature=f"module-not-found:{name}",
+                        next_action=(f"If '{name}' is still missing after reinstalling declared "
+                                     f"dependencies, add the package providing '{name}' to "
+                                     "requirements.txt, commit it, and retry."))
+        return diag("USER_CODE", "USER", 0.9, None,
+                    root_cause=f"The application crashed with ModuleNotFoundError: No module named '{name}'.",
+                    signature=f"module-not-found:{name}",
+                    next_action=f"Add the package providing '{name}' to requirements.txt, commit it, and retry.")
+    node_module = _MODULE_NODE.search(text)
+    if node_module:
+        name = node_module.group(1)
+        if name.startswith((".", "/")):
+            return diag("USER_CODE", "USER", 0.92, None,
+                        root_cause=f"The application crashed: Cannot find module '{name}' - a file the code imports is missing from the repository.",
+                        signature="node-module-missing-file",
+                        next_action=f"Add the missing file '{name}' to the repository (check .gitignore), commit it, and retry.")
+        if safe_release:
+            return diag("DEPENDENCY", "INFRA", 0.88, "REINSTALL_NODE_DEPENDENCIES",
+                        {"release": safe_release},
+                        root_cause=f"The application crashed: Cannot find module '{name}'.",
+                        signature=f"node-module-not-found:{name}",
+                        next_action=(f"If '{name}' is still missing after reinstalling declared "
+                                     f"dependencies, add '{name}' to package.json dependencies, "
+                                     "commit the lockfile, and retry."))
     if any(m in low for m in ("resolutionimpossible", "no matching distribution",
                                "could not find a version that satisfies",
                                "eresolve unable to resolve", "lockfile does not match",
                                "err_pnpm_outdated_lockfile")):
-        return Diagnosis(
-            "DEPENDENCY", "USER", 0.95, None,
-            user_action=(
-                "The declared dependencies cannot be resolved as committed. Fix the manifest/"
-                "lockfile in the project and commit it, then retry."))
-    if any(m in low for m in ("syntaxerror", "modulenotfounderror", "cannot find module",
-                               "importerror")):
-        return Diagnosis(
-            "USER_CODE", "USER", 0.9, None,
-            user_action="The project's own code failed. Fix the reported file and line, then retry.")
-    if "missing required environment" in low or "environment variable" in low and "required" in low:
-        return Diagnosis(
-            "USER_CONFIG", "USER", 0.9, None,
-            user_action="A required environment variable is not set. Provide it in the dashboard, then retry.")
+        return diag("DEPENDENCY", "USER", 0.95, None,
+                    root_cause="The declared dependencies cannot be resolved as committed.",
+                    signature="dependency-resolution",
+                    next_action="Fix the manifest/lockfile in the project and commit it, then retry.")
+
+    # ── ExecStart port placeholder ────────────────────────────────────────
+    # systemd substitutes $PORT only as a whole word; an embedded `:$PORT`
+    # reaches caddy/php literally. Unit normalization now rewrites it to
+    # ${PORT}, so the fix is update + retry, not a Caddyfile repair.
+    if "invalid listener address" in low and "$port" in low:
+        return diag("SYSTEMD", "LAUNCHFORGE", 0.95, None,
+                    root_cause=("The service start command contained an unexpanded $PORT placeholder "
+                                "(systemd only substitutes $PORT as a whole word), so the server "
+                                "rejected its listen address."),
+                    signature="execstart-unexpanded-port",
+                    next_action=("Update LaunchForge (unit normalization rewrites $PORT to ${PORT}) "
+                                 "and retry the deployment; no project change is needed."))
+
+    # ── Caddy / proxy configuration ───────────────────────────────────────
+    if any(m in low for m in ("adapting config using caddyfile", "parsing caddyfile",
+                               "caddyfile:", "error: adapting config")) or (
+            "caddy" in low and "config" in low and ("error" in low or "invalid" in low)):
+        if safe_release:
+            return diag("REVERSE_PROXY_FAILURE", "LAUNCHFORGE", 0.88, "REPAIR_CADDY_CONFIG",
+                        {"release": safe_release, "slug": slug},
+                        root_cause="Caddy rejected its configuration file; the exact config error line is in the journal excerpt.",
+                        signature="caddy-config-error",
+                        next_action=("Fix the Caddyfile line named in the journal excerpt "
+                                     "(caddy validate --config deploy/Caddyfile), then retry."))
+    if "nginx" in low and ("emerg" in low or "configuration file" in low and "test failed" in low):
+        return diag("REVERSE_PROXY_FAILURE", "USER", 0.88, None,
+                    root_cause="Nginx rejected its configuration; the exact emerg line is in the journal excerpt.",
+                    signature="nginx-config-error",
+                    next_action="Fix the nginx configuration line named in the journal excerpt (nginx -t), then retry.")
+
+    # ── Resource exhaustion ───────────────────────────────────────────────
+    if "no space left on device" in low or "disk quota exceeded" in low:
+        return diag("FILESYSTEM", "INFRA", 0.92, "CLEAN_DISK", {"path": deployment_path},
+                    root_cause="The server ran out of disk space (No space left on device).",
+                    signature="disk-full",
+                    next_action="Free disk space on the deployment filesystem (old releases, logs, caches), then retry.")
+    if any(m in low for m in ("out of memory", "oom-killed", "oom-kill", "cannot allocate memory",
+                               "killed process", "memory cgroup out of memory",
+                               "status=9/kill", "signal=killed", "signal: killed")):
+        return diag("SERVER", "INFRA", 0.88, "ADD_SWAP", {},
+                    root_cause="The application process was killed for using too much memory (OOM).",
+                    signature="oom-killed",
+                    next_action="Resize the server or add swap, reduce the app's memory use, then retry.")
+
+    # ── Missing environment variable (exact name) ─────────────────────────
+    env_match = _ENV_VAR.search(text)
+    if env_match or "missing required environment" in low:
+        name = next((g for g in (env_match.groups() if env_match else ()) if g), "")
+        return diag("USER_CONFIG", "USER", 0.92, None,
+                    root_cause=(f"The application requires the environment variable {name}, which is not set."
+                                if name else
+                                "The application requires an environment variable that is not set; the journal excerpt names it."),
+                    signature=f"missing-env:{name}" if name else "missing-env",
+                    next_action=(f"Set {name} in LaunchForge (Environment section), then retry."
+                                 if name else
+                                 "Set the missing variable named in the journal excerpt in LaunchForge, then retry."))
+
+    # ── Exec format error ─────────────────────────────────────────────────
+    if "exec format error" in low:
+        if safe_release and any(m in low for m in (".sh", "start.sh", "\\r", "crlf")):
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.85, "REPAIR_LAUNCHER",
+                        {"release": safe_release},
+                        root_cause="Exec format error: the launcher script likely has CRLF line endings, so its shebang does not resolve.",
+                        signature="exec-format-crlf",
+                        next_action="Convert the launcher script to LF line endings, then retry.")
+        return diag("USER_CODE", "USER", 0.88, None,
+                    root_cause="Exec format error: the start binary was built for a different CPU architecture than this server.",
+                    signature="exec-format-arch",
+                    next_action="Rebuild/commit the binary for this server's architecture, or start from source, then retry.")
+
+    # ── DNS / TLS / network ───────────────────────────────────────────────
+    if any(m in low for m in ("temporary failure in name resolution", "could not resolve host",
+                               "name or service not known", "nxdomain", "getaddrinfo failed",
+                               "no such host")):
+        return diag("DNS", "INFRA", 0.85, "REPAIR_DNS", {},
+                    root_cause="DNS resolution failed on the server (the hostname in the journal excerpt could not be resolved).",
+                    signature="dns-failure",
+                    next_action=("Check the server's DNS resolver (/etc/resolv.conf) and that the "
+                                 "hostname is correct, then retry."))
+    if any(m in low for m in ("obtaining certificate", "acme", "too many certificates",
+                               "rate limit", "rate-limit")) and any(
+            m in low for m in ("certificate", "acme", "tls", "ssl")):
+        return diag("TLS", "INFRA", 0.82, "WAIT_AND_RETRY", {},
+                    root_cause="TLS certificate issuance (ACME) failed or is rate-limited; the journal excerpt names the domain and reason.",
+                    signature="tls-acme",
+                    next_action=("Confirm the domain's DNS A/AAAA record points at this server and "
+                                 "ports 80/443 are reachable, wait out any ACME rate limit, then retry."))
+    if any(m in low for m in ("certificate has expired", "certificate expired", "x509:",
+                               "ssl handshake", "tls handshake", "ssl_error", "certificate verify failed")):
+        return diag("TLS", "USER", 0.88, None,
+                    root_cause="A TLS/SSL certificate problem stopped the application; the journal excerpt names the certificate/host.",
+                    signature="tls-certificate",
+                    next_action=("Renew/replace the expired or mismatched certificate (or fix the "
+                                 "hostname it was issued for), then retry."))
+    if any(m in low for m in ("could not get lock", "unable to acquire the dpkg",
+                               "another app is currently holding", "resource temporarily unavailable")):
+        return diag("ENVIRONMENT", "INFRA", 0.9, "WAIT_AND_RETRY", {},
+                    root_cause="Another package operation is holding the system package lock.",
+                    signature="package-lock",
+                    next_action="Wait for the other package operation to finish, then retry.")
+    if any(m in low for m in ("connection reset by peer", "network is unreachable",
+                               "tls handshake timeout", "503 service unavailable",
+                               "connection timed out", "no route to host")):
+        return diag("NETWORK", "INFRA", 0.85, "WAIT_AND_RETRY", {},
+                    root_cause="A network connection failed or timed out; the journal excerpt names the endpoint.",
+                    signature="network-transient",
+                    next_action="Check the server's outbound network access to that endpoint, then retry.")
+
+    # ── Database / cache connection ───────────────────────────────────────
+    if any(m in low for m in ("could not connect to server", "connection to server at",
+                               "econnrefused 127.0.0.1:5432", "econnrefused 127.0.0.1:3306",
+                               "password authentication failed", "access denied for user")):
+        return diag("DATABASE", "USER", 0.88, None,
+                    root_cause="The application could not connect/authenticate to its database; the journal excerpt names the host and error.",
+                    signature="database-connection",
+                    next_action=("Confirm the database is running and DATABASE_URL (host, port, user, "
+                                 "password) in LaunchForge matches it, then retry."))
+    if "econnrefused 127.0.0.1:6379" in low or "redis" in low and "connection refused" in low:
+        return diag("CACHE", "USER", 0.88, None,
+                    root_cause="The application could not connect to Redis on 127.0.0.1:6379.",
+                    signature="redis-connection",
+                    next_action="Start Redis on the server or point REDIS_URL at a running Redis, then retry.")
+
+    # ── Permission denied (generic, after exec-specific cases) ────────────
+    if "permission denied" in low or "operation not permitted" in low or "eacces" in low:
+        return diag("PERMISSION", "INFRA", 0.85, "REPAIR_PERMISSIONS",
+                    {"path": deployment_path, "release": safe_release, "user": user},
+                    root_cause=(f"Permission denied: the service user '{user}' cannot read/write a path "
+                                "the application needs (named in the journal excerpt)."),
+                    signature="permission-denied",
+                    next_action=(f"Grant '{user}' ownership/write access to the deployment data "
+                                 "directory, then retry."))
+
+    # ── Health-check specific: wrong port / wrong path ────────────────────
+    if step_id == "VERIFY_HEALTH":
+        listening = _LISTENING_PORT.search(text)
+        if listening and host_port and int(listening.group(1)) != host_port:
+            return diag("USER_CONFIG", "USER", 0.9, None,
+                        root_cause=(f"The application is listening on port {listening.group(1)}, but "
+                                    f"LaunchForge assigned host port {host_port} and probes that port."),
+                        signature="health-port-mismatch",
+                        next_action=(f"Make the app listen on the PORT environment variable "
+                                     f"({host_port}) instead of hardcoding {listening.group(1)}, then retry."))
+        if re.search(r"http/\d(?:\.\d)?\s+404", low) or '"get /' in low and " 404" in low:
+            health_path = str(resources.get("health_check_path") or "/")
+            return diag("USER_CONFIG", "USER", 0.85, None,
+                        root_cause=(f"The application answered the health probe with HTTP 404 for "
+                                    f"{health_path}; it is running but that path does not exist."),
+                        signature="health-path-404",
+                        next_action=(f"Add a {health_path} route returning 200, or change the "
+                                     "health-check path in the plan, then retry."))
+    # ── Application-code crash (traceback / syntax / panic) ───────────────
+    if any(m in low for m in ("traceback (most recent call last)", "syntaxerror",
+                               "indentationerror", "nameerror", "typeerror", "valueerror",
+                               "attributeerror", "importerror", "cannot import name",
+                               "panic:", "exception in thread", "unhandled exception",
+                               "segmentation fault", "core dumped")):
+        return diag("USER_CODE", "USER", 0.92, None,
+                    root_cause="The application's own code crashed at startup; its traceback/error lines are in the diagnostics.",
+                    signature="app-crash",
+                    next_action=("Fix the file and line named in the traceback/error lines, commit "
+                                 "the fix, and retry. LaunchForge never modifies application code."))
+
+    if step_id == "VERIFY_HEALTH" and ("no healthy response" in low or "health" in low and "timed out" in low):
+            return diag("APPLICATION_STARTUP_FAILURE", "INFRA", 0.82, "WAIT_AND_RETRY", {},
+                        root_cause=("The application never answered its health check in time; the "
+                                    "journal excerpt shows whether it crashed, is still starting, "
+                                    "or is listening on another port."),
+                        signature="health-timeout",
+                        next_action=("Read the journal excerpt: fix the crash it shows, or make the "
+                                     f"app listen on port {host_port or 'the assigned port'} and answer "
+                                     f"{resources.get('health_check_path') or '/'} with 200, then retry."))
+
+
+    # ── Generic systemd failure: one bounded restart of the owned service ─
     if step_id in {"START_SERVICE", "VERIFY_HEALTH"} and service and _SAFE_SERVICE.match(service):
-        if any(m in low for m in ("failed to start", "entered failed state", "main process exited")):
-            return Diagnosis("SYSTEMD", "INFRA", 0.8, "RESTART_OWNED_SERVICE",
-                             {"service": service})
+        if any(m in low for m in ("failed to start", "entered failed state", "main process exited",
+                                   "failed with result", "job for", "is not active")):
+            return diag("SYSTEMD", "INFRA", 0.8, "RESTART_OWNED_SERVICE",
+                        {"service": service},
+                        root_cause=(f"The systemd service '{service}' failed to start; the journal "
+                                    "excerpt contains the application's own startup output."),
+                        signature="systemd-start-failed",
+                        next_action=("Read the journal excerpt for the application's startup error, "
+                                     "fix that cause, then retry."))
     return None
