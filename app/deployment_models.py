@@ -118,6 +118,10 @@ class ResourceAssignment(BaseModel):
     # missing root route never fails a deployment or asks the user to
     # add one.
     health_candidates: list[str] = Field(default_factory=list)
+    # Route verified 2xx/3xx at deploy time; primary live link points here.
+    verified_path: str = ""
+    candidate_paths: list[str] = Field(default_factory=list)
+    static_output_dir: str = ""
     reused_allocation: bool = False
 
 

@@ -617,6 +617,31 @@ def _rollback_to_previous_release(params: dict[str, Any], plan: dict[str, Any]) 
     )
 
 
+def _repair_static_root(params, plan):
+    """Point generated serving config at real build output (dist/build/out/public).
+
+    Only LaunchForge-generated unit/config is rewritten; user code untouched.
+    SPA fallback via generated Caddyfile try_files.
+    """
+    service = params["service"]; release = params["release"]; port = params["port"]
+    unit = f"/etc/systemd/system/{service}.service"
+    return (
+        f"root=''; for d in dist build out public .; do "
+        f"if [ -f {quote(release)}/$d/index.html ]; then root=$d; break; fi; done; "
+        f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html under dist/build/out/public in release' >&2; exit 1; fi; "
+        f"mkdir -p {quote(release + '/deploy')}; "
+        f"printf ':%s {{\n\troot * %s/%s\n\t@spa not file\n\trewrite @spa /index.html\n\tfile_server\n}}\n' "
+        f"{quote(str(port))} {quote(release)} \"$root\" > {quote(release + '/deploy/launchforge-static.Caddyfile')}; "
+        f"tmp=$(mktemp); grep -v '^ExecStart=' {quote(unit)} > \"$tmp\" || true; "
+        f"printf 'ExecStart=/usr/bin/caddy run --config %s --adapter caddyfile\n' "
+        f"{quote(release + '/deploy/launchforge-static.Caddyfile')} >> \"$tmp\"; "
+        f"install -m 644 \"$tmp\" {quote(unit)}; rm -f \"$tmp\"; "
+        f"systemctl daemon-reload && systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)}; "
+        f"echo \"AI Doctor repaired static serving root to $root with SPA fallback; service restarted\""
+    )
+
+
 REMEDIATIONS: dict[str, RemediationSpec] = {
     spec.id: spec
     for spec in (
@@ -685,6 +710,11 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
         RemediationSpec("OPEN_FIREWALL_PORT",
                         "Open the published port in the active ufw/firewalld firewall",
                         True, {"port": "port"}, _open_firewall_port),
+        RemediationSpec("REPAIR_STATIC_ROOT",
+                        "Point generated serving config at the real build output "
+                        "(dist/build/out/public) with SPA fallback and restart",
+                        True, {"service": "service", "release": "path", "port": "port"},
+                        _repair_static_root),
         RemediationSpec("ROLLBACK_TO_PREVIOUS_RELEASE",
                         "Roll back to the previous known-good release recorded at activation",
                         True, {"path": "path", "release": "path", "current": "path",
@@ -971,6 +1001,22 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                             "Redeploy so the generated unit is normalized "
                             "($PORT rewritten to ${PORT}) and installed, then retry; "
                             "no project change is needed."))
+
+    # ── Missing package manager (auto-provision, never escalate) ──
+    if "missing_package_manager" in low or "missing package manager" in low or "package manager" in low and ("not found" in low or "unknown" in low):
+        # Default tool by runtime hints in plan detection
+        det = plan.get("detection") or {}
+        runtime = str(det.get("runtime") or "").lower()
+        tool = "npm" if "node" in runtime else "pip" if "python" in runtime else "npm"
+        if tool not in KNOWN_SYSTEM_TOOLS:
+            tool = "npm"
+        return diag("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL", {"tool": tool},
+                    root_cause=("The package manager for this project was not detected/installed; "
+                                "LaunchForge provisions the default package manager automatically."),
+                    signature="missing-package-manager",
+                    next_action=("AI Doctor installs/ensures the package manager from distribution "
+                                 "packages, verifies it, and continues in the same run; "
+                                 "no manual action is needed."))
 
     # ── systemd exec / identity / namespace / chdir (journal signatures) ──
     if "203/exec" in low or "failed to execute" in low and "status=" in low:
@@ -1314,6 +1360,18 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                         signature="health-port-mismatch",
                         next_action=(f"Make the app listen on the PORT environment variable "
                                      f"({host_port}) instead of hardcoding {listening.group(1)}, then retry."))
+        if "launchforge_health_no_route" in low or "no health route was found" in low:
+            if service and _SAFE_SERVICE.match(service) and safe_release and host_port:
+                return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.95, "REPAIR_STATIC_ROOT",
+                            {"service": service, "release": safe_release, "port": int(host_port)},
+                            root_cause=("The application is running but every probed route returned 404; "
+                                        "the generated serving configuration is pointing at the wrong "
+                                        "document root (build output such as dist/build is not being served)."),
+                            signature="health-no-working-route",
+                            next_action=("AI Doctor locates the real build output, repairs the generated "
+                                         "serving configuration with SPA fallback, restarts the service, "
+                                         "verifies a working URL and continues in the same run; "
+                                         "no manual action is needed."))
         health_status = re.search(r"http/\d(?:\.\d)?\s+(404|405|401|403)\b", low)
         if health_status or '"get /' in low and " 404" in low:
             health_path = str(resources.get("health_check_path") or "/")

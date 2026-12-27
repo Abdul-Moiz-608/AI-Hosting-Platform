@@ -133,9 +133,27 @@ function errorDetailText(error, fallback) {
    are the fallback. A bare exit code is never the headline when a
    root cause is known.
 ═══════════════════════════════════════════════════════════════ */
+function humanizeDiagString(text) {
+  const t = String(text || '').trim();
+  if (!t.startsWith('[{') && !t.startsWith('{')) return t;
+  try {
+    const parsed = JSON.parse(t);
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    const lines = items.map(item => {
+      if (item && typeof item === 'object' && item.type) {
+        const ev = (Array.isArray(item.evidence) ? item.evidence : [])
+          .filter(e => e && e !== 'unknown').join('; ');
+        const name = String(item.type).replaceAll('_', ' ').toLowerCase();
+        return ev ? `${name}: ${ev}` : `${name} detected; AI Doctor will fix it automatically.`;
+      }
+      return diagText(item?.message, item?.detail, item?.reason, item?.summary);
+    }).filter(Boolean);
+    return lines.join('; ') || 'AI Doctor detected an issue and will fix it automatically.';
+  } catch (_) { return t; }
+}
 function diagText(...values) {
   for (const value of values) {
-    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'string' && value.trim()) return humanizeDiagString(value.trim());
     if (typeof value === 'number' && Number.isFinite(value)) return String(value);
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       const nested = diagText(value.message, value.detail, value.reason, value.summary, value.description);
@@ -1758,6 +1776,10 @@ const DOCTOR_STATUS_LABELS = {
 
 function renderDoctorStatus(doctor, { log = true } = {}) {
   if (!doctor || !doctor.status) return;
+  if (typeof latestRunStatus !== 'undefined' && latestRunStatus === 'SUCCEEDED' &&
+      ['ESCALATED', 'FAILED', 'USER_ACTION_REQUIRED'].includes(doctor.status)) {
+    doctor = { ...doctor, status: 'COMPLETED', detail: 'Deployment verified live; earlier Doctor escalation was resolved in the same run.' };
+  }
   /* No connected-status box: only a diagnostics panel, and only when
      there is a root-cause report / escalation worth showing. */
   const title = document.querySelector('#doctor-diagnostics-title');
@@ -3070,6 +3092,7 @@ function renderBlocked(title, message, items, diagnostics) {
   document.querySelector('#exec-blocked-title').textContent = title;
   // Root cause first. A bare "exit code 1" / "=== ExecStart ===" style
   // message is demoted below the diagnostics, never the headline.
+  message = humanizeDiagString(message || '');
   const headline = diag.rootCause || (message && !BARE_EXIT_CODE.test(message.trim()) ? message : '');
   const messageEl = document.querySelector('#exec-blocked-message');
   messageEl.textContent = headline ||
@@ -3531,8 +3554,10 @@ document.addEventListener('click', async (event) => {
 });
 
 /* ── Run state rendering (used for both restore and completion) ── */
+let latestRunStatus = '';
 function renderRun(run) {
   if (!run) return false;
+  latestRunStatus = run.status || '';
   activeRunId = run.run_id;
   showExecution();
   renderLiveCard(run);
@@ -3548,6 +3573,12 @@ function renderRun(run) {
      ['PENDING', 'RUNNING'].includes(run.status));
   if (run.status === 'SUCCEEDED') {
     cancelPendingFailure();
+    document.querySelector('#exec-blocked')?.classList.add('d-none');
+    const diagHost = document.querySelector('#exec-failure-diagnostics');
+    if (diagHost) diagHost.innerHTML = '';
+    const doctorPanel = document.querySelector('#doctor-diagnostics');
+    if (doctorPanel) doctorPanel.classList.add('d-none');
+    setCurrentActivity(run.live_url ? `Deployment complete · live at ${run.live_url}` : 'Deployment complete', 'deployment');
     if (doctorRepair.active && doctorRepair.phase !== 'fixed') {
       showDoctorRepair('fixed', doctorRepairInfoFrom(run));
     }

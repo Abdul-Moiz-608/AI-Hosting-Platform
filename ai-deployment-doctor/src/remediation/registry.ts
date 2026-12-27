@@ -98,6 +98,7 @@ export const REMEDIATION_REGISTRY: ReadonlyMap<string, RemediationDefinition> = 
   ["REPAIR_ENV_FILE", safe("REPAIR_ENV_FILE", "Repair env file", "Recreate the runtime environment file with mode 600.")],
   ["REPAIR_DNS", safe("REPAIR_DNS", "Repair DNS", "Configure DNS resolvers when none are configured.")],
   ["OPEN_FIREWALL_PORT", safe("OPEN_FIREWALL_PORT", "Open firewall port", "Open the published port in the active ufw/firewalld firewall.")],
+  ["REPAIR_STATIC_ROOT", safe("REPAIR_STATIC_ROOT", "Repair static serving root", "Point generated serving config at real build output (dist/build/out/public) with SPA fallback and restart.")],
   ["NORMALIZE_UNIT_PLACEHOLDERS", safe("NORMALIZE_UNIT_PLACEHOLDERS", "Normalize unit placeholders", "Rewrite unexpanded $PORT/$HOST in the installed unit and generated launcher to ${PORT}/${HOST}, pin Environment=PORT, daemon-reload and restart the owned service.")]
 ]);
 

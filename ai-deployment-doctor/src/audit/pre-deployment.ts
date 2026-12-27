@@ -29,7 +29,12 @@ export function auditDeployment(input: Record<string, unknown>): AuditResult {
     if (artifact.validation?.valid === false || artifact.status === "FAILED") findings.push(finding("INVALID_DEPLOYMENT_ARTIFACT", "HIGH", String(artifact.kind ?? "artifact"), [...(artifact.validation?.errors ?? []), artifact.note ?? "Artifact validation failed"].slice(0, 5), "LAUNCHFORGE"));
   }
   if (!detection.runtime || ["unknown", "none", ""].includes(String(detection.runtime).toLowerCase())) findings.push(finding("MISSING_RUNTIME", "HIGH", "runtime", ["Runtime detection is missing or unknown."], "INFRA"));
-  if (detection.package_manager === "missing" || detection.package_manager === "unknown") findings.push(finding("MISSING_PACKAGE_MANAGER", "MEDIUM", "package-manager", [String(detection.package_manager)], "INFRA"));
+  const runtimeName = String(detection.runtime ?? "").toLowerCase();
+  const needsPackageManager = /node|python|php|ruby|java|go|rust|\.net/.test(runtimeName);
+  if (needsPackageManager && ["missing", "unknown", ""].includes(String(detection.package_manager ?? "").toLowerCase())) {
+    findings.push(finding("MISSING_PACKAGE_MANAGER", "MEDIUM", "package-manager",
+      [`No package manager was detected for runtime ${detection.runtime}; LaunchForge will provision the default package manager automatically.`], "INFRA"));
+  }
   const manifest = Array.isArray(input.transferManifest) ? input.transferManifest : [];
   if (manifest.length === 0 && input.transferManifest !== undefined) findings.push(finding("EMPTY_TRANSFER_MANIFEST", "HIGH", "transfer", ["No files are present in the transfer manifest."], "LAUNCHFORGE"));
   return { clean: findings.length === 0, findings };

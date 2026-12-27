@@ -353,7 +353,7 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
             next_action = diagnosis.exhausted_action
         else:
             next_action = diagnosis.action or (
-                "Fix the cause named in the root-cause lines, then retry.")
+                "AI Doctor collected the evidence above; retry deployment to re-run diagnosis with fresh evidence.")
     else:
         classification, owner, confidence, signature, remediation_id = (
             "UNKNOWN", "INFRA", 0.3, "unknown", "")
@@ -361,9 +361,9 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
             "The step failed without printing an error; the journal excerpt "
             "below is the evidence collected from the server.")
         next_action = (
-            "Read the journal excerpt/root-cause lines in the diagnostics, fix "
-            "that exact error, then retry. No approved automatic fix matches "
-            "this signature yet.")
+            "AI Doctor collected the journal evidence above; no approved "
+            "automatic fix matches this signature yet. Retry deployment to "
+            "re-run diagnosis with fresh evidence, or share this report.")
     if any("LAUNCHFORGE_RELEASE_MISSING" in str(fix.get("detail") or "") for fix in tried):
         next_action = ("The release directory is missing on the server; LaunchForge "
                        "re-transfers the project once and retries the steps. " + next_action)

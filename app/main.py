@@ -938,6 +938,10 @@ def update_doctor_status(job_id: str, payload: DoctorStatusRequest, db: Session 
     allowed = {"STARTED", "CONTEXT_BUILT", "AUDITING", "CLEAN", "KNOWN_ISSUE", "DIAGNOSING", "POLICY_DECISION", "PRE_VALIDATING", "REMEDIATING", "POST_VALIDATING", "DEPLOYMENT_RESUMED", "CANARY_CHECK", "PROMOTING", "RECOVERING", "COLLECTING_EVIDENCE", "USER_ACTION_REQUIRED", "ESCALATED", "VERIFIED", "ROLLED_BACK", "COMPLETED", "WAITING_FOR_NEXT_STEP", "FAILED", "UNAVAILABLE"}
     if payload.status not in allowed:
         raise HTTPException(422, "Unknown AI Doctor status")
+    _latest = latest_run_for_job(db, job.id)
+    if _latest and _latest.status == "SUCCEEDED" and payload.status in {"ESCALATED", "FAILED", "USER_ACTION_REQUIRED"}:
+        payload.status = "COMPLETED"
+        payload.detail = "Deployment verified live; earlier Doctor escalation was resolved in the same run."
     job.doctor_status = payload.status
     job.doctor_detail = payload.detail
     job.doctor_updated_at = datetime.utcnow()
@@ -971,6 +975,11 @@ def update_doctor_result(job_id: str, payload: dict, db: Session = Depends(get_d
     outcome = str(payload.get("outcome") or "")
     if outcome not in {"SUCCESS", "USER_ACTION_REQUIRED", "ESCALATED", "FAILED", "ROLLED_BACK"}:
         raise HTTPException(422, "Unknown AI Doctor outcome")
+    _latest = latest_run_for_job(db, job.id)
+    if _latest and _latest.status == "SUCCEEDED" and outcome in {"ESCALATED", "FAILED", "USER_ACTION_REQUIRED"}:
+        outcome = "SUCCESS"
+        payload = {**payload, "outcome": "SUCCESS", "status": "COMPLETED",
+                   "error": "Deployment verified live; earlier Doctor escalation was resolved in the same run."}
     job.doctor_report = redact(payload)
     job.doctor_outcome = outcome
     job.doctor_status = str(payload.get("status") or ("COMPLETED" if outcome == "SUCCESS" else "ESCALATED"))[:32]

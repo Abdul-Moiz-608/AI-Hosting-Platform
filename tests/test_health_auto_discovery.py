@@ -75,15 +75,28 @@ def test_fastapi_without_root_discovers_api_health():
     assert "LAUNCHFORGE_HEALTH_PATH_DISCOVERED=/api/health" in result.stdout
 
 
-def test_app_with_only_items_route_still_deploys_with_warning():
+def test_app_with_only_items_route_verified_via_candidate_paths():
     server, port = _serve({"/items": 200})
+    plan = {**PLAN, "resources": {**PLAN["resources"], "host_port": port,
+                                   "candidate_paths": ["/items"]}}
+    try:
+        command = _verify_health(StepContext(plan, None))
+        result = subprocess.run(["bash", "-c", command], capture_output=True,
+                                text=True, timeout=60)
+    finally:
+        server.shutdown()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "LAUNCHFORGE_HEALTH_PATH_DISCOVERED=/items" in result.stdout
+
+
+def test_all_routes_404_fails_for_doctor_repair_not_success():
+    server, port = _serve({})
     try:
         result = _run_health(port)
     finally:
         server.shutdown()
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode != 0
     assert "LAUNCHFORGE_HEALTH_NO_ROUTE=1" in result.stdout
-    assert "no route needs to be added" in result.stdout
 
 
 def test_auth_protected_health_is_alive():

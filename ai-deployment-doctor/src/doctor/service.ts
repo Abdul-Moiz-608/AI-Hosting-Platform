@@ -177,7 +177,7 @@ export class DoctorService {
         action: "COLLECT_EVIDENCE", remediationId: "COLLECT_STARTUP_EVIDENCE",
         reason: `Deterministic diagnosis: no approved remediation matches this signature. ${llmNote}`,
         evidence: lines,
-        nextAction: "Read the root-cause lines/journal excerpt in the evidence, fix that exact error, then retry.",
+        nextAction: "AI Doctor collected the evidence above; no approved automatic fix matched yet. Retry deployment to re-run diagnosis with fresh evidence, or share this report with support.",
       };
     };
     if (!audit.clean || request.currentFailure) {

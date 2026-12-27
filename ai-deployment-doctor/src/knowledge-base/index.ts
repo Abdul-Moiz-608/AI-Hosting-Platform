@@ -2,7 +2,29 @@ import { failureSignature } from "../context/builder.js";
 import type { FailureClassification } from "../types.js";
 import { lookupRunbook } from "./runbooks.js";
 
+export function humanizeFailure(failure: unknown): string {
+  // Findings arrays / structured objects must never reach the user as raw JSON.
+  if (Array.isArray(failure)) {
+    return failure.map((f: any) => {
+      if (f && typeof f === "object" && f.type) {
+        const ev = Array.isArray(f.evidence) ? f.evidence.filter((e: any) => e && e !== "unknown").join("; ") : "";
+        return `${String(f.type).replace(/_/g, " ").toLowerCase()}: ${ev || "detected during pre-deployment audit; AI Doctor will fix it automatically."}`;
+      }
+      return humanizeFailure(f);
+    }).join("\n");
+  }
+  if (failure && typeof failure === "object") {
+    const o: any = failure;
+    if (o.type && o.component) return humanizeFailure([o]);
+    const msg = o.message ?? o.error ?? o.summary ?? o.rootCause;
+    if (typeof msg === "string" && msg) return msg;
+  }
+  return "";
+}
+
 function diagnosticText(failure: unknown): string {
+  const human = humanizeFailure(failure);
+  if (human) return human;
   if (typeof failure === "string") return failure;
   try {
     const s = JSON.stringify(failure ?? "") ?? "";
@@ -67,6 +89,8 @@ const rules: Rule[] = [
   // ── Missing executable / runtime ──
   { category: "missing venv tool", pattern: /(?:missing executable|command not found|exec_missing)[\s\S]{0,120}(uvicorn|gunicorn)|(uvicorn|gunicorn)[\s\S]{0,80}(?:not found|missing)/i, remediationId: "REINSTALL_VENV_TOOL", owner: "INFRA", safe: true, reason: "Reinstall declared dependencies into the release virtualenv.", classification: "RUNTIME", rootCause: "The start command needs uvicorn/gunicorn, missing from the release virtualenv.", nextAction: "Install project dependencies into the release virtualenv, then retry.", confidence: 0.95 },
   { category: "missing system tool", pattern: new RegExp(`(?:missing executable|command not found|exec_missing|no such file)[\\s\\S]{0,120}\\b(${KNOWN_TOOLS.join("|")})\\b|\\b(${KNOWN_TOOLS.join("|")})\\b[\\s\\S]{0,80}(?:command not found|not installed|is not installed)`, "i"), remediationId: "INSTALL_SYSTEM_TOOL", owner: "INFRA", safe: true, reason: "Install the known system tool from distribution packages.", classification: "RUNTIME", rootCause: "A known system tool the start/build command needs is not installed on the server.", nextAction: "Install the named tool on the server, then retry.", confidence: 0.95 },
+  { category: "health no working route", pattern: /LAUNCHFORGE_HEALTH_NO_ROUTE|no health route was found|every probed route returned 404/i, remediationId: "REPAIR_STATIC_ROOT", owner: "LAUNCHFORGE", safe: true, reason: "Locate real build output, repair generated serving config with SPA fallback, restart and verify a working URL.", classification: "SYSTEMD", rootCause: "The application is running but every probed route returned 404; generated serving configuration points at the wrong document root.", nextAction: "AI Doctor repairs the serving root automatically, verifies a working URL and continues in the same run; no manual action is needed.", confidence: 0.95 },
+  { category: "missing package manager", pattern: /MISSING_PACKAGE_MANAGER|missing package manager|package manager.*(?:not detected|unknown|missing|not found)/i, remediationId: "INSTALL_SYSTEM_TOOL", owner: "INFRA", safe: true, reason: "Provision the default package manager (npm/pip) from distribution packages and verify it.", classification: "RUNTIME", rootCause: "The package manager for this project was not detected or is not installed on the server.", nextAction: "AI Doctor installs/ensures the package manager automatically, verifies it, and continues in the same run; no manual action is needed.", confidence: 0.95 },
   { category: "missing runtime", pattern: /(?:command|executable|runtime).*(?:not found|missing)/i, remediationId: "VERIFY_RUNTIME_REQUIREMENT", owner: "INFRA", safe: false, reason: "Validate runtime availability before any mutation.", classification: "RUNTIME", rootCause: "A runtime/executable the project needs was not found on the server.", nextAction: "Declare the runtime in the repository so LaunchForge provisions it, or add the tool to the project, then retry.", confidence: 0.85 },
   { category: "runtime version", pattern: /unsupported runtime|version.*(?:old|unsupported)|unsupported class file|invalid target release/i, remediationId: "VERIFY_RUNTIME_VERSION", owner: "INFRA", safe: false, reason: "Validate the runtime requirement against server capabilities.", classification: "RUNTIME", rootCause: "The project was built/run against the wrong runtime version.", nextAction: "Declare the required runtime version in the repository (e.g. pom.xml, .nvmrc, pyproject.toml), then retry.", confidence: 0.85 },
 

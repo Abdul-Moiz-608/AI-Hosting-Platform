@@ -137,7 +137,7 @@ test("no LLM key: unknown failure reports evidence, never 'verify the Kimi key'"
   assert.equal(result.outcome, "ESCALATED");
   assert.doesNotMatch(result.error ?? "", /Kimi/i);
   assert.doesNotMatch(result.report?.nextAction ?? "", /Verify the Kimi/i);
-  assert.match(result.report?.nextAction ?? "", /root-cause lines|journal/i);
+  assert.match(result.report?.nextAction ?? "", /AI Doctor collected the evidence/i);
   assert.ok(result.evidence!.length >= 1);
 });
 

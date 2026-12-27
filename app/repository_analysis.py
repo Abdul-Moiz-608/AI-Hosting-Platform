@@ -99,6 +99,10 @@ class Detection(BaseModel):
     # routes (never from the LLM); "" when none was found, in which case
     # planning falls back to framework defaults + runtime auto-discovery.
     health_path: str = ""
+    # All GET routes detected deterministically (for verified live URL).
+    routes: list[str] = Field(default_factory=list)
+    # Build-output dir for SPA frameworks (dist/build/out/public or "").
+    static_output_dir: str = ""
 
 
 class RepositoryAnalysisError(RuntimeError):
@@ -313,6 +317,8 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
         package_manager = "go"
     elif "Gemfile" in manifests:
         package_manager = "bundler"
+    elif runtime == "static":
+        package_manager = "none"
 
     build_cmd = str(scripts.get("build")) if scripts.get("build") else None
     start_cmd = str(scripts.get("start")) if scripts.get("start") else None
@@ -468,6 +474,55 @@ _ROUTE_PATTERNS = (
 )
 
 
+def detect_routes(root: Path) -> list[str]:
+    """All concrete GET routes in repo (deterministic, bounded)."""
+    found: list[str] = []
+    patterns = list(_ROUTE_PATTERNS) + [re.compile(r"""path\s*=\s*["']([^"']+)["']""")]
+    for path in _repository_files(root):
+        if path.suffix.lower() not in {".py", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".php", ".rb", ".go", ".html"}:
+            continue
+        content = _read_file(path, MAX_FILE_BYTES)
+        if not content:
+            continue
+        for pattern in patterns:
+            for match in pattern.finditer(content):
+                route = match.group(1).strip()
+                if not route or "{" in route or "<" in route or "*" in route or ":" in route:
+                    continue
+                route = "/" + route.strip("/")
+                if route == "/":
+                    route = "/"
+                if re.fullmatch(r"/[A-Za-z0-9._/-]*", route) and route not in found:
+                    found.append(route)
+    # Root first, then health, then shortest concrete routes.
+    found.sort(key=lambda r: (r != "/", r.rsplit("/",1)[-1].lower() not in _HEALTH_ROUTE_NAMES, len(r), r))
+    return found[:40]
+
+
+def detect_static_output_dir(root: Path, framework: str = "") -> str:
+    """SPA build-output hint from repo files/deps (generated config only)."""
+    names = {p.name for p in _repository_files(root)}
+    pkg = ""
+    try:
+        pkg = (root / "package.json").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        pass
+    if "react-scripts" in pkg:
+        return "build"
+    if "vite" in pkg or "vite.config.js" in names or "vite.config.ts" in names:
+        return "dist"
+    if framework.lower() in {"react", "vue", "angular", "svelte"}:
+        return "dist"
+    if "index.html" in names:
+        # locate shallowest index.html
+        cands = [p.relative_to(root).as_posix() for p in _repository_files(root) if p.name == "index.html"]
+        cands.sort(key=lambda x: (x.count("/"), x))
+        if cands:
+            d = cands[0].rsplit("/",1)[0] if "/" in cands[0] else ""
+            return d
+    return ""
+
+
 def detect_health_path(root: Path) -> str:
     """Detect a health endpoint from the repository's own routes.
 
@@ -519,9 +574,13 @@ def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection
     payload = detection.model_dump()
     try:
         payload["health_path"] = detect_health_path(root)
+        payload["routes"] = detect_routes(root)
+        payload["static_output_dir"] = detect_static_output_dir(root, str(payload.get("framework") or ""))
     except Exception:
         logger.exception("Health endpoint detection failed; runtime auto-discovery will handle it")
         payload["health_path"] = ""
+        payload["routes"] = []
+        payload["static_output_dir"] = ""
 
     try:
         requirements = detect_runtime_requirements(root)

@@ -175,7 +175,7 @@ test("recovery collects concrete evidence before diagnosing an opaque exit code"
   assert.ok(executor.calls.includes("evidence"), "executor must collect evidence");
   assert.doesNotMatch(result.error ?? "", /Kimi/i);
   assert.doesNotMatch(result.report?.nextAction ?? "", /Kimi API endpoint and key/i);
-  assert.match(result.report?.nextAction ?? "", /root-cause lines|journal/i);
+  assert.match(result.report?.nextAction ?? "", /AI Doctor collected the evidence/i);
   assert.equal(lookupKnownFailure(failure), undefined);
   assert.equal(failureSignature(failure), failureSignature({ ...failure, failureContext: { ...failure.failureContext, executionError: "Step exited with code 6. Documented rollback: Remove the created network." } }));
 });

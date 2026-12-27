@@ -191,7 +191,9 @@ def test_every_remediation_renders_only_from_its_template():
                             "user": "launchforge-site"},
         "REPAIR_DNS": {},
         "OPEN_FIREWALL_PORT": {"port": 30500},
-        "ROLLBACK_TO_PREVIOUS_RELEASE": {
+        "REPAIR_STATIC_ROOT": {"service": "launchforge-site",
+                                   "release": "/opt/launchforge/site/releases/abc", "port": 30500},
+            "ROLLBACK_TO_PREVIOUS_RELEASE": {
             "path": "/opt/launchforge/site",
             "release": "/opt/launchforge/site/releases/abc",
             "current": "/opt/launchforge/site/current",

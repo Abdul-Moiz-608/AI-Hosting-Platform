@@ -158,7 +158,9 @@ class StepContext:
         """Ordered approved probe paths for health auto-discovery."""
         raw = self.resources.get("health_candidates")
         candidates: list[str] = []
-        for value in [self.health_path, *(raw if isinstance(raw, list) else []),
+        extra = self.resources.get("candidate_paths")
+        for value in ["/", self.health_path, *(raw if isinstance(raw, list) else []),
+                      *(extra if isinstance(extra, list) else []),
                       "/health", "/api/health", "/healthz", "/ready", "/docs",
                       "/openapi.json", "/index.html", "/"]:
             path = str(value or "").strip()
@@ -980,10 +982,12 @@ def _verify_health(ctx: StepContext) -> str:
         f"echo \"healthy after $attempt attempt(s) on $found; "
         f"LAUNCHFORGE_HEALTH_PATH_DISCOVERED=$found\"; exit 0; fi; "
         f"if [ \"$saw_client_error\" = 1 ] && [ \"$saw_server_error\" = 0 ] && {service_active}; then "
-        f"echo \"AI Doctor: application is running and answering HTTP requests, but no health "
-        f"route was found (probed: {' '.join(ctx.health_candidates)}); root may return 404. "
-        f"Deployment continues - no route needs to be added. "
-        f"LAUNCHFORGE_HEALTH_NO_ROUTE=1\"; exit 0; fi ;; "
+        f"echo \"AI Doctor fixing: application is running but every probed route returned 404 "
+        f"(probed: {' '.join(ctx.health_candidates)}); diagnosing serving root/routes. "
+        f"LAUNCHFORGE_HEALTH_NO_ROUTE=1\"; "
+        f"ls -la {quote(ctx.release)} 2>/dev/null | head -n 40; "
+        f"find {quote(ctx.release)} -maxdepth 3 -name index.html 2>/dev/null | head -n 20; "
+        f"exit 1; fi ;; "
         f"esac; "
         + dead_check
         + f"sleep 2; done; "
@@ -1754,6 +1758,7 @@ def run_plan(
                         # deploys probe the discovered endpoint first.
                         resources = plan.setdefault("resources", {})
                         if isinstance(resources, dict):
+                            resources["verified_path"] = discovered.group(1)
                             resources["health_check_path"] = discovered.group(1)
                             candidates = resources.get("health_candidates")
                             merged = [discovered.group(1)] + [
@@ -1769,16 +1774,11 @@ def run_plan(
                                 "the deployment continues in the same run."),
                             "health_path": discovered.group(1),
                         })
-                    elif "LAUNCHFORGE_HEALTH_NO_ROUTE=1" in (command_result.stdout or ""):
-                        note = ("Application is running and answering HTTP requests, but no "
-                                "health route was found; deployment continues with a "
-                                "warning - no route needs to be added.")
-                        notify("doctor.fixed", step_id, {
-                            "message": (
-                                "AI Doctor: application is running; no health route "
-                                "exists, so health was verified from its HTTP responses "
-                                "and the deployment continues in the same run."),
-                        })
+                    elif "healthy after" in (command_result.stdout or ""):
+                        resources = plan.setdefault("resources", {})
+                        if isinstance(resources, dict) and not resources.get("verified_path"):
+                            resources["verified_path"] = ctx.health_path
+                        note = f"Application healthy on {ctx.health_path} (verified working URL path). "
                 outcome = StepResult(**base, outcome=StepOutcome.SUCCEEDED, note=note or "")
                 break
             if (

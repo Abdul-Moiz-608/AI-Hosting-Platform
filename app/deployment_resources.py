@@ -131,6 +131,7 @@ def _health_candidates(detection: dict[str, Any],
         _safe_health_path(detection.get("health_path")),
         HEALTH_PATHS.get(framework, ""),
         _safe_health_path(get_settings().deployment_health_path),
+        *[_safe_health_path(r) for r in (detection.get("routes") or [])],
         *COMMON_HEALTH_CANDIDATES,
     ]
     candidates: list[str] = []
@@ -167,11 +168,15 @@ def build_live_urls(host: str | None, resources: dict[str, Any] | None) -> dict[
     if proxy_host and "." in proxy_host and not proxy_host.endswith((".local", ".localhost", ".internal")):
         public = f"https://{proxy_host}"
     health_path = _safe_health_path(resources.get("health_check_path")) or "/"
-    primary = public or direct
-    health_url = primary + health_path if health_path != "/" else None
-    return {"live_url": primary, "direct_url": direct, "public_url": public,
+    verified_path = _safe_health_path(resources.get("verified_path"))
+    base_primary = public or direct
+    suffix = verified_path if verified_path and verified_path != "/" else ""
+    primary = base_primary + suffix
+    health_url = base_primary + health_path if health_path != "/" else None
+    return {"live_url": primary, "direct_url": direct + suffix, "public_url": (public + suffix) if public else None,
             "health_url": health_url, "host": host, "port": port,
-            "health_path": health_path}
+            "health_path": health_path, "verified_path": verified_path or None,
+            "verified": bool(verified_path)}
 
 
 def assign_resources(
@@ -238,6 +243,9 @@ def assign_resources(
         reverse_proxy_host=f"{slug}.{domain}",
         health_check_path=_health_path(detection, existing_allocation),
         health_candidates=_health_candidates(detection, existing_allocation),
+        verified_path=_safe_health_path((existing_allocation or {}).get("verified_path")),
+        candidate_paths=[p for p in (_safe_health_path(r) for r in (detection.get("routes") or [])) if p],
+        static_output_dir=str(detection.get("static_output_dir") or ""),
         reused_allocation=reused,
     )
     logger.info("Assigned host port %s and path %s for %s (service %s)", host_port, deployment_path, slug, project_id)

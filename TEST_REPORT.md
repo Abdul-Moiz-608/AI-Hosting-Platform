@@ -634,3 +634,10 @@ server card. Computed from persisted server + plan, so an already-successful
 deployment shows its link without redeploying. Verified: 6 new tests in
 `tests/test_live_url.py`, API E2E with a succeeded run returning the live URL
 and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
+
+## 2026-12-27 Doctor escalation / state / live-URL correctness
+- MISSING_PACKAGE_MANAGER auto-provisions default package manager; findings humanized, no raw JSON in UI.
+- All-404 health no longer succeeds: Doctor REPAIR_STATIC_ROOT fixes generated serving config to dist/build/out/public with SPA fallback, verifies working route; verified_path persisted and primary live link points to it.
+- Route enumeration from repo; SPA start serves build output.
+- Stale Doctor escalation cannot overwrite succeeded run (backend + frontend); success clears failure panel.
+- Proof: 380 Python + 77 Doctor tests; local Caddy E2E wrong-root 404 -> repaired config / 200, deep route 200.

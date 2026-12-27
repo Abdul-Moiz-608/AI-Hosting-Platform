@@ -116,8 +116,13 @@ class TemplateContext:
             "ruby": "bundle exec rackup --host 0.0.0.0 --port ${PORT}",
             ".net": "dotnet app.dll",
             "rust": "./app",
-            "static": "caddy file-server --listen :${PORT}",
+            "static": "caddy file-server --listen :${PORT}" + (f" --root {str(detection_root).strip(chr(47))}" if (detection_root:=str(self.detection.get('static_output_dir') or self.resources.static_output_dir or '')) and str(detection_root).strip('/') not in {'', '.'} else ""),
         }
+        if self.framework.lower() in {"react", "vue", "angular", "svelte"}:
+            out = str(self.detection.get("static_output_dir") or self.resources.static_output_dir or "dist").strip("/")
+            if out not in {"dist", "build", "out", "public"}:
+                out = "dist"
+            return f"caddy file-server --listen :${{PORT}} --root {out}"
         if self.framework.lower() == "flask":
             return "python -m flask --app app run --host 0.0.0.0 --port ${PORT}"
         return defaults.get(self.runtime, "./start")
