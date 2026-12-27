@@ -67,7 +67,7 @@ For the VPS to reach a locally running LaunchForge, either set
 `PUBLIC_API_BASE_URL` to an externally reachable HTTPS URL, or keep
 `TUNNEL_AUTO_START=true` so the built-in tunnel provides one. The tunnel
 tries providers in order — Pinggy, then localhost.run, then Cloudflare
-quick tunnel / localtunnel when those tools are installed — each with a
+serveo, Cloudflare quick tunnel (cloudflared auto-downloaded into `data/bin` when missing) / localtunnel when installed. All SSH tunnels are strictly non-interactive (BatchMode, no password prompts ever reach your terminal; Pinggy free tier uses `free@a.pinggy.io`) and log to `data/tunnel.log` — each with a
 short timeout (`TUNNEL_ATTEMPT_TIMEOUT_SECONDS`, default 15), so if one
 provider is blocked on your network the next is used automatically and
 connecting never hangs indefinitely. `POST /api/tunnel` returns the live

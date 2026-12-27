@@ -159,7 +159,7 @@ def test_build_fallback_order_and_skips(monkeypatch):
     monkeypatch.setattr(tunnels.shutil, "which", lambda name: None)
     fallback = build_fallback_tunnel(8000, attempt_timeout_seconds=15)
     names = [p.provider_name for p in fallback.providers]
-    assert names == ["pinggy", "localhost.run"]
+    assert names == ["pinggy", "localhost.run", "serveo"]
     assert all(p.timeout_seconds == 15 for p in fallback.providers)
     assert any("cloudflare" in s for s in fallback.skipped)
     assert any("localtunnel" in s for s in fallback.skipped)
@@ -167,5 +167,5 @@ def test_build_fallback_order_and_skips(monkeypatch):
     monkeypatch.setattr(tunnels.shutil, "which", lambda name: f"/usr/bin/{name}")
     fallback = build_fallback_tunnel(8000)
     names = [p.provider_name for p in fallback.providers]
-    assert names == ["pinggy", "localhost.run", "cloudflare", "localtunnel"]
+    assert names == ["pinggy", "localhost.run", "serveo", "cloudflare", "localtunnel"]
     assert fallback.skipped == []

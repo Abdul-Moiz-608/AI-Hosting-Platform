@@ -5,6 +5,7 @@ import logging
 import re
 import socket
 import threading
+import time
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -659,7 +660,7 @@ def _probe_public_url(url: str) -> PublicUrlHealth:
     )
 
 
-_PROVIDER_CHAIN = ["pinggy", "localhost.run", "cloudflare", "localtunnel"]
+_PROVIDER_CHAIN = ["pinggy", "localhost.run", "serveo", "cloudflare", "localtunnel"]
 
 
 def _provider_order_after(dead_provider: str | None) -> list[str] | None:
@@ -683,6 +684,7 @@ def _start_fresh_tunnel(dead_provider: str | None = None) -> str:
         health_timeout_seconds=_tunnel_health_timeout(),
         health_attempts=_tunnel_health_attempts(),
         provider_order=_provider_order_after(dead_provider),
+        download_cloudflared=True,
     )
     url = tunnel_manager.start_for(TUNNEL_DEPLOYMENT_ID, tunnel)
     provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or getattr(tunnel, "provider_name", None)
@@ -725,6 +727,11 @@ def start_public_tunnel() -> str:
         if existing_url:
             provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID)
             health = _probe_public_url(existing_url)
+            if not health.ok:
+                # Transient probe failure (DNS blip/screening) must not
+                # flap a healthy tunnel: confirm death with a second probe.
+                time.sleep(2)
+                health = _probe_public_url(existing_url)
             if health.ok:
                 _record_tunnel_state(
                     status="healthy", public_url=existing_url, provider=provider,
@@ -1757,7 +1764,7 @@ def bootstrap_payload(server: Server, token: str, base_url: str, *, reused: bool
     safe_script_url = shlex.quote(base_url.rstrip("/") + "/bootstrap.sh")
     command = (
         "( tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; "
-        "code=$(curl -sSL --retry 3 --retry-delay 2 --connect-timeout 10 -m 60 "
+        "code=$(curl -sSL -H 'X-Pinggy-No-Screening: true' -H 'bypass-tunnel-reminder: true' --retry 3 --retry-delay 2 --connect-timeout 10 -m 60 "
         f"-o \"$tmp\" -w '%{{http_code}}' {safe_script_url}) || code=000; "
         "if [ \"$code\" != \"200\" ]; then "
         "echo \"[launchforge] ERROR: could not download bootstrap.sh (HTTP $code). "
@@ -2055,6 +2062,7 @@ api_fetch() {
   attempt=1
   while [ "$attempt" -le 4 ]; do
     code=$(curl --silent --show-error --connect-timeout 10 -m 60 \
+      -H 'X-Pinggy-No-Screening: true' -H 'bypass-tunnel-reminder: true' \
       -o "$outfile" -w '%{http_code}' "$@" 2>/dev/null) || code=000
     [ -n "$code" ] || code=000
     [ "$code" = "0" ] && code=000

@@ -736,3 +736,8 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
 - No backend logic/flow/config changed. Proof: node --check clean, ID
   cross-check 190 HTML IDs / 164 JS refs / zero missing, no duplicate IDs,
   frontend structure harness 14/14, suites 428 Python + 80 Doctor passing.
+
+
+## Tunnel reliability (2026-12-27)
+
+Pinggy free tier now uses explicit `free@a.pinggy.io` with BatchMode/password-auth disabled and stdin DEVNULL (no `user@free.pinggy.io` password prompts); all SSH providers non-interactive, logs to `data/tunnel.log`. Health verification handles provider screening pages via LaunchForge content markers; bootstrap curls send `X-Pinggy-No-Screening`. Existing tunnel death requires two consecutive failed probes before restart (no flapping). DNS failures retry with backoff; serveo added; cloudflared auto-downloads into `data/bin`. New `tests/test_tunnel_reliability.py`.

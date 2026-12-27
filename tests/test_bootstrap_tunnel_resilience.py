@@ -225,9 +225,9 @@ def test_fallback_rejects_unverified_url_and_tries_next_provider():
 def test_build_fallback_rotates_provider_order_and_verifies(monkeypatch):
     monkeypatch.setattr(tunnels.shutil, "which", lambda name: f"/usr/bin/{name}")
     fallback = build_fallback_tunnel(
-        8000, provider_order=["cloudflare", "localtunnel", "pinggy", "localhost.run"])
+        8000, provider_order=["cloudflare", "localtunnel", "pinggy", "localhost.run", "serveo"])
     assert [p.provider_name for p in fallback.providers] == [
-        "cloudflare", "localtunnel", "pinggy", "localhost.run"]
+        "cloudflare", "localtunnel", "pinggy", "localhost.run", "serveo"]
     assert fallback.health_checker is not None
 
 
@@ -279,7 +279,7 @@ def test_dead_existing_tunnel_restarts_with_new_url(monkeypatch):
     assert main.start_public_tunnel() == NEW_URL
     # Next providers after the dead one are tried first.
     assert captured["provider_order"] == [
-        "cloudflare", "localtunnel", "pinggy", "localhost.run"]
+        "serveo", "cloudflare", "localtunnel", "pinggy", "localhost.run"]
     assert callable(captured["health_checker"])
     assert DEAD_URL in manager.stopped
     payload = main.tunnel_status_payload()

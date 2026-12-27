@@ -9,6 +9,7 @@ replaced.
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import shutil
 import re
@@ -22,6 +23,7 @@ from typing import Callable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
+from pathlib import Path
 import json
 
 
@@ -29,6 +31,90 @@ import json
 # valid HTTPS URL it prints rather than coupling the tunnel to a specific suffix.
 PINGGY_HTTPS_URL_PATTERN = re.compile(r"https://[^\s'\"<>]+", re.IGNORECASE)
 
+
+
+def _ssh_noninteractive_args() -> list[str]:
+    """SSH options guaranteeing no prompt ever reaches the user terminal."""
+    return [
+        "-o", "BatchMode=yes",
+        "-o", "PasswordAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=no",
+        "-o", "ChallengeResponseAuthentication=no",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ExitOnForwardFailure=yes",
+    ]
+
+
+def _creation_flags() -> int:
+    if os.name != "nt":
+        return 0
+    return (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _log_tunnel(message: str) -> None:
+    """Tunnel diagnostics go to data/tunnel.log, never the user terminal."""
+    try:
+        log_dir = Path(os.environ.get("LAUNCHFORGE_DATA_DIR", "data"))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / "tunnel.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now(timezone.utc).isoformat()} {message}\n")
+    except OSError:
+        pass
+
+
+def _is_dns_failure(text: str) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in (
+        "could not resolve hostname", "name or service not known",
+        "temporary failure in name resolution", "nodename nor servname",
+        "getaddrinfo failed"))
+
+
+def ensure_cloudflared(bin_dir: str | Path | None = None, *,
+                       opener: Callable = urlopen) -> str | None:
+    """Download cloudflared into data/bin (no admin) as reliable fallback.
+
+    Returns the executable path or None on any failure. Sanity: HTTPS
+    official GitHub release asset, size > 10 MB.
+    """
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64",
+            "arm64": "arm64"}.get(machine)
+    if not arch or system not in {"windows", "linux", "darwin"}:
+        return None
+    if system == "darwin":
+        return None  # asset is a tarball; skip rather than half-install
+    exe_name = "cloudflared.exe" if system == "windows" else "cloudflared"
+    target_dir = Path(bin_dir) if bin_dir else Path(
+        os.environ.get("LAUNCHFORGE_DATA_DIR", "data")) / "bin"
+    target = target_dir / exe_name
+    if target.is_file() and target.stat().st_size > 10_000_000:
+        return str(target)
+    asset = f"cloudflared-{system}-{arch}" + (".exe" if system == "windows" else "")
+    url = ("https://github.com/cloudflare/cloudflared/releases/latest/download/"
+           + asset)
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        with opener(Request(url, headers={"User-Agent": "LaunchForge"}),
+                    timeout=60) as response:
+            data = response.read()
+        if len(data) <= 10_000_000:
+            return None
+        tmp.write_bytes(data)
+        if system != "windows":
+            tmp.chmod(0o755)
+        tmp.replace(target)
+        _log_tunnel(f"cloudflared downloaded to {target} ({len(data)} bytes)")
+        return str(target)
+    except Exception as exc:
+        _log_tunnel(f"cloudflared download failed: {type(exc).__name__}")
+        return None
 
 class TunnelError(RuntimeError):
     """Raised when a public tunnel cannot be started or checked."""
@@ -112,12 +198,38 @@ def check_public_url_health(
     except (ValueError, AttributeError):
         payload = None
     if not isinstance(payload, dict) or payload.get("status") != "ok":
-        # A 200 screening/interstitial page (or some other service) is not
-        # our API; issuing a bootstrap command against it would 502/fail
-        # on the VPS exactly like a dead tunnel.
+        # Free-tier screening/interstitial (Pinggy) can answer HTML even
+        # though the tunnel serves our API (bootstrap curls send the
+        # X-Pinggy-No-Screening bypass header). Verify via the dashboard
+        # marker / bootstrap.sh marker before declaring the tunnel dead.
+        text = body.decode("utf-8", "replace")
+        screening = any(m in text.lower() for m in (
+            "pinggy", "screening", "you are about to visit",
+            "bypass-tunnel-reminder", "localtunnel"))
+        for probe_path, marker in (("/", "LaunchForge"),
+                                   ("/bootstrap.sh", "LaunchForge one-command")):
+            try:
+                probe_req = Request(base + probe_path, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                    "X-Pinggy-No-Screening": "true",
+                    "bypass-tunnel-reminder": "true",
+                })
+                with opener(probe_req, timeout=timeout) as probe_resp:
+                    probe_status = int(getattr(probe_resp, "status", 0) or 0)
+                    probe_body = probe_resp.read(65536).decode("utf-8", "replace")
+            except Exception:
+                continue
+            if 200 <= probe_status < 400 and marker in probe_body:
+                return PublicUrlHealth(
+                    ok=True, url=base, http_status=probe_status,
+                    detail="public URL verified via LaunchForge content marker "
+                           "(provider screening page on health path)",
+                )
         return PublicUrlHealth(
             ok=False, url=base, http_status=status,
-            detail="public URL answered but did not serve the LaunchForge API health check",
+            detail=("public URL answered with a provider screening page and "
+                    "did not serve LaunchForge content" if screening else
+                    "public URL answered but did not serve the LaunchForge API health check"),
         )
     return PublicUrlHealth(
         ok=True, url=base, http_status=status,
@@ -189,34 +301,32 @@ class PinggyTunnel:
         self.stop()
         overall_deadline = time.monotonic() + self.timeout_seconds
         self.debugger_port = self._available_local_port()
-        creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-        
-        # Build the destination host string: token@host if token is set, otherwise host
-        dest_host = f"{self.token.strip()}@{self.ssh_host}" if self.token.strip() else self.ssh_host
+        creation_flags = _creation_flags()
+
+        # Free tier: explicit "free" user at a.pinggy.io. Without a user,
+        # SSH sends the Windows username and Pinggy prompts for a password
+        # in the user's terminal. Token (Pro) keeps token@host.
+        if self.token.strip():
+            dest_host = f"{self.token.strip()}@{self.ssh_host}"
+        elif self.ssh_host in {"free.pinggy.io", "a.pinggy.io", "pinggy.io"}:
+            dest_host = "free@a.pinggy.io"
+        else:
+            dest_host = f"free@{self.ssh_host}"
 
         command = [
             self.ssh_executable or shutil.which("ssh") or "ssh",
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=30",
-            "-o",
-            "PreferredAuthentications=password",
-            "-o",
-            "PubkeyAuthentication=no",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "NumberOfPasswordPrompts=1",
+            *_ssh_noninteractive_args(),
             "-T",
             "-p",
             str(self.ssh_port),
-            "-R0:127.0.0.1:" + str(self.local_port),  # FIX: Explicit IPv4 loopback to avoid ::1 resolution
+            "-R0:127.0.0.1:" + str(self.local_port),
             "-L" + str(self.debugger_port) + ":localhost:4300",
             dest_host,
         ]
         try:
             self.process = subprocess.Popen(
                 command,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -226,31 +336,9 @@ class PinggyTunnel:
         except OSError as exc:
             raise TunnelError("Could not start SSH for the Pinggy tunnel. Ensure OpenSSH is installed.") from exc
 
-        assert self.process.stdout is not None and self.process.stderr is not None and self.process.stdin is not None
-        
-        # 1. Start the reader threads first so we can capture output and wait for the password prompt
+        assert self.process.stdout is not None and self.process.stderr is not None
         self._read_stream(self.process.stdout)
         self._read_stream(self.process.stderr)
-
-        # 2. Wait for the password prompt to actually appear, then send Enter
-        if not self.token.strip():
-            prompt_deadline = min(overall_deadline, time.monotonic() + 5)
-            while time.monotonic() < prompt_deadline:
-                if self.process.poll() is not None:
-                    break
-                recent_output_lower = " ".join(self._output).lower()
-                if "password" in recent_output_lower:
-                    break
-                time.sleep(0.1)
-
-            try:
-                self.process.stdin.write("\n")
-                self.process.stdin.flush()
-            except OSError:
-                # If writing to stdin fails because the pipe is closed or invalid on Windows,
-                # we ignore it and let the tunnel attempt to establish.
-                pass
-
         deadline = overall_deadline
         public_url = None
 
@@ -278,9 +366,7 @@ class PinggyTunnel:
 
         if public_url:
             self.public_url = public_url
-            print("\n" + "=" * 70)
-            print(f" Pinggy tunnel active: {self.public_url}")
-            print("=" * 70 + "\n", flush=True)
+            _log_tunnel(f"pinggy tunnel active: {self.public_url}")
             # FastAPI may still be starting here, so don't block startup
             # waiting for /api/health. Callers that issue bootstrap
             # commands verify the public URL synchronously themselves
@@ -355,14 +441,11 @@ class PinggyTunnel:
                 return
             try:
                 self._health_check()
-                print("[INFO] Pinggy health check passed.", flush=True)
+                _log_tunnel("pinggy health check passed")
                 return
             except TunnelError:
                 time.sleep(1)
-        print(
-            "[WARNING] Pinggy tunnel is active, but the health check timed out.",
-            flush=True,
-        )
+        _log_tunnel("pinggy tunnel active but health check timed out")
 
     def _debugger_public_url(self) -> str | None:
         if not self.debugger_port:
@@ -464,7 +547,7 @@ class _SubprocessTunnel:
                 f"{self.provider_name}: '{self.default_executable}' not found on PATH "
                 "(on Windows, enable the OpenSSH Client optional feature)."
             )
-        creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+        creation_flags = _creation_flags()
         try:
             self.process = subprocess.Popen(
                 self._command(executable),
@@ -493,7 +576,7 @@ class _SubprocessTunnel:
             url = self._url_from_text(line)
             if url:
                 self.public_url = url
-                print(f"\n{'=' * 70}\n {self.provider_name} tunnel active: {url}\n{'=' * 70}\n", flush=True)
+                _log_tunnel(f"{self.provider_name} tunnel active: {url}")
                 return url
         recent = self._recent_output()
         self.stop()
@@ -533,10 +616,7 @@ class LocalhostRunTunnel(_SubprocessTunnel):
     def _command(self, executable: str) -> list[str]:
         return [
             executable,
-            "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ExitOnForwardFailure=yes",
-            *_known_hosts_args(),
+            *_ssh_noninteractive_args(),
             "-T",
             "-R", f"80:127.0.0.1:{self.local_port}",
             "nokey@localhost.run",
@@ -549,6 +629,28 @@ class LocalhostRunTunnel(_SubprocessTunnel):
         if host in {"localhost.run", "admin.localhost.run"}:
             return False
         return host.endswith(".lhr.life") or host.endswith(".localhost.run")
+
+
+
+@dataclass
+class ServeoTunnel(_SubprocessTunnel):
+    """serveo.net SSH tunnel: ssh -R 80:127.0.0.1:PORT serveo.net"""
+
+    provider_name = "serveo"
+    default_executable = "ssh"
+
+    def _command(self, executable: str) -> list[str]:
+        return [
+            executable,
+            *_ssh_noninteractive_args(),
+            "-T",
+            "-R", f"80:127.0.0.1:{self.local_port}",
+            "serveo.net",
+        ]
+
+    def _accept_url(self, url: str) -> bool:
+        host = (urlsplit(url).hostname or "").lower()
+        return host.endswith(".serveo.net") or host.endswith(".serveousercontent.com")
 
 
 @dataclass
@@ -608,12 +710,27 @@ class FallbackTunnel:
             try:
                 url = provider.start()
             except Exception as exc:  # TunnelError or unexpected: try next provider
-                attempts.append(f"{name}: {exc}")
-                try:
-                    provider.stop()
-                except Exception:
-                    pass
-                continue
+                if _is_dns_failure(str(exc)):
+                    # Transient DNS (localhost.run resolution failure):
+                    # backoff and retry this provider once before moving on.
+                    _log_tunnel(f"{name}: DNS failure, retrying after backoff")
+                    time.sleep(2)
+                    try:
+                        url = provider.start()
+                    except Exception as exc2:
+                        attempts.append(f"{name}: {exc2} (after DNS retry)")
+                        try:
+                            provider.stop()
+                        except Exception:
+                            pass
+                        continue
+                else:
+                    attempts.append(f"{name}: {exc}")
+                    try:
+                        provider.stop()
+                    except Exception:
+                        pass
+                    continue
             if self.health_checker is not None:
                 try:
                     health = self.health_checker(url)
@@ -675,6 +792,7 @@ def build_fallback_tunnel(
     health_timeout_seconds: float = 5.0,
     health_attempts: int = 3,
     provider_order: list[str] | None = None,
+    download_cloudflared: bool = False,
 ) -> FallbackTunnel:
     """Pinggy -> localhost.run -> Cloudflare (if installed) -> localtunnel.
 
@@ -695,14 +813,22 @@ def build_fallback_tunnel(
             token=pinggy_token,
         ),
         "localhost.run": LocalhostRunTunnel(local_port=local_port, timeout_seconds=timeout),
+        "serveo": ServeoTunnel(local_port=local_port, timeout_seconds=timeout),
     }
     skipped: list[str] = []
-    for cls in (CloudflareTunnel, LocalTunnel):
-        if shutil.which(cls.default_executable):
-            by_name[cls.provider_name] = cls(local_port=local_port, timeout_seconds=timeout)
-        else:
-            skipped.append(f"{cls.provider_name}: skipped ('{cls.default_executable}' not installed)")
-    default_order = ["pinggy", "localhost.run", "cloudflare", "localtunnel"]
+    cloudflared = shutil.which("cloudflared")
+    if not cloudflared and download_cloudflared:
+        cloudflared = ensure_cloudflared()
+    if cloudflared:
+        by_name["cloudflare"] = CloudflareTunnel(
+            local_port=local_port, timeout_seconds=timeout, executable=cloudflared)
+    else:
+        skipped.append("cloudflare: skipped ('cloudflared' not installed)")
+    if shutil.which("lt"):
+        by_name["localtunnel"] = LocalTunnel(local_port=local_port, timeout_seconds=timeout)
+    else:
+        skipped.append("localtunnel: skipped ('lt' not installed)")
+    default_order = ["pinggy", "localhost.run", "serveo", "cloudflare", "localtunnel"]
     order = [name for name in (provider_order or default_order) if name in by_name]
     order += [name for name in default_order if name in by_name and name not in order]
     providers = [by_name[name] for name in order]
