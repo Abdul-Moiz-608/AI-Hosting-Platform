@@ -25,17 +25,23 @@ export function budgetConfigFromEnv(
   }).process?.env ?? {})
 ): BudgetConfig {
   return {
-    maxAiCalls: positive(env.MAX_AI_CALLS, 2),
+    maxAiCalls: positive(env.MAX_AI_CALLS, 4),
     maxAiTokens: positive(env.MAX_AI_TOKENS, 4_000),
-    maxRemediationAttempts: positive(env.MAX_REMEDIATION_ATTEMPTS, 2),
-    maxAttemptsPerSignature: positive(env.MAX_ATTEMPTS_PER_SIGNATURE, 1),
-    maxEvidenceLoops: positive(env.MAX_EVIDENCE_LOOPS, 3)
+    maxRemediationAttempts: positive(env.MAX_REMEDIATION_ATTEMPTS, 5),
+    maxAttemptsPerSignature: positive(env.MAX_ATTEMPTS_PER_SIGNATURE, 2),
+    maxEvidenceLoops: positive(env.MAX_EVIDENCE_LOOPS, 6)
   };
 }
 
 export class BudgetGuard {
   readonly usage: BudgetUsage = { aiCalls: 0, aiTokens: 0, remediationAttempts: 0, evidenceLoops: 0, attemptsBySignature: {} };
   constructor(readonly config: BudgetConfig = budgetConfigFromEnv()) {}
+  /** Budget is per deployment job, never process-lifetime. */
+  reset(): void {
+    this.usage.aiCalls = 0; this.usage.aiTokens = 0;
+    this.usage.remediationAttempts = 0; this.usage.evidenceLoops = 0;
+    this.usage.attemptsBySignature = {};
+  }
   canCallAi(estimatedTokens = 0): boolean { return this.usage.aiCalls < this.config.maxAiCalls && this.usage.aiTokens + estimatedTokens <= this.config.maxAiTokens; }
   recordAiCall(tokens: number): void { this.usage.aiCalls += 1; this.usage.aiTokens += Math.max(0, Math.floor(tokens)); }
   canRemediate(signature: string): boolean {

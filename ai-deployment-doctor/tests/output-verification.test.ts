@@ -110,11 +110,11 @@ test("OUTPUT: budget guard returns correct boolean outputs for each gate", () =>
 
 test("OUTPUT: budgetConfigFromEnv reads environment or falls back to defaults", () => {
   const defaults = budgetConfigFromEnv({});
-  assert.equal(defaults.maxAiCalls, 2, "default maxAiCalls is 2");
+  assert.equal(defaults.maxAiCalls, 4, "default maxAiCalls is 4");
   assert.equal(defaults.maxAiTokens, 4000, "default maxAiTokens is 4000");
-  assert.equal(defaults.maxRemediationAttempts, 2, "default maxRemediationAttempts is 2");
-  assert.equal(defaults.maxAttemptsPerSignature, 1, "default maxAttemptsPerSignature is 1");
-  assert.equal(defaults.maxEvidenceLoops, 3, "default maxEvidenceLoops is 3");
+  assert.equal(defaults.maxRemediationAttempts, 5, "default maxRemediationAttempts is 5");
+  assert.equal(defaults.maxAttemptsPerSignature, 2, "default maxAttemptsPerSignature is 2");
+  assert.equal(defaults.maxEvidenceLoops, 6, "default maxEvidenceLoops is 6");
 
   const custom = budgetConfigFromEnv({
     MAX_AI_CALLS: "5",

@@ -140,7 +140,7 @@ export async function executeRegisteredRemediation(
   let operation: OperationResult;
   try { operation = await remediation.apply(r, e); }
   catch (err) { operation = { succeeded: false, summary: err instanceof Error ? err.message : String(err) }; }
-  let post: ValidationResult = { passed: false, summary: "Remediation did not succeed." };
+  let post: ValidationResult = { passed: false, summary: operation.summary || "Remediation did not succeed." };
   if (operation.succeeded) {
     try { post = await remediation.postcondition(r, e); }
     catch (err) { post = { passed: false, summary: err instanceof Error ? err.message : String(err) }; }

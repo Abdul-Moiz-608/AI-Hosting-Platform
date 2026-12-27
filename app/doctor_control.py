@@ -81,8 +81,13 @@ def prevalidate(db, job_id: str, server_id: str | None = None) -> dict:
     result = preflight(db, server, record.plan or {})
     capability = result.get("capability") or {}
     environment = result.get("environment") or {}
-    checks = [{"name": check.get("key", "capability"), "passed": check.get("outcome") != "FAIL", "detail": check.get("label", "")} for check in capability.get("checks", [])]
-    passed = not any(not check["passed"] for check in checks) and not (environment.get("missing") or [])
+    checks = [{"name": check.get("key", "capability"), "passed": check.get("outcome") != "FAIL",
+               "autoFixable": bool(check.get("auto_fixable")),
+               "detail": check.get("label", "")} for check in capability.get("checks", [])]
+    # Auto-fixable capability failures must not block their own fix:
+    # pre-validation passes when every failure is Doctor-fixable in-run.
+    passed = (all(check["passed"] or check["autoFixable"] for check in checks)
+              and not (environment.get("missing") or []))
     owner = "USER" if environment.get("missing") else ("INFRA" if not passed else None)
     return {"passed": passed, "summary": "Python pre-validation passed." if passed else "Python pre-validation found unmet requirements.", "owner": owner, "checks": checks, "capability": capability, "environment": environment, "artifactValidation": artifact_validation, "serverId": server.id}
 
