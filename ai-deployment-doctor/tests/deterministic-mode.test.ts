@@ -43,7 +43,7 @@ test("LLM config: no key means deterministic mode, never an error", () => {
   const client = new DoctorLlmClient(config);
   assert.equal(client.configured, false);
   assert.deepEqual(client.mode(), {
-    mode: "deterministic", provider: "none", model: "", llmConfigured: false,
+    mode: "deterministic", provider: "none", model: "", llmConfigured: false, providers: [],
   });
 });
 

@@ -91,6 +91,8 @@ class FakeSession:
             return CommandResult(exit_code=0, stdout="drwxr-xr-x 5 launchforge-demo app.py")
         if "for f in" in command and "/*.log" in command:
             return CommandResult(exit_code=0, stdout="")
+        if "dmesg" in command or command.startswith("free -m") or "tail -n 200" in command:
+            return CommandResult(exit_code=0, stdout="")
         # Anything else is an approved remediation command.
         self.fix_commands.append(command)
         if self.fix_succeeds:
@@ -355,7 +357,7 @@ def _settings(**overrides):
 def test_doctor_mode_deterministic_without_any_key():
     mode = doctor_mode(_settings())
     assert mode == {"mode": "deterministic", "provider": "none",
-                    "model": "", "llm_configured": False}
+                    "model": "", "llm_configured": False, "providers": []}
 
 
 def test_doctor_mode_prefers_groq_then_kimi():

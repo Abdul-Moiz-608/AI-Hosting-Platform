@@ -10,9 +10,11 @@ import type { DiagnosisResult, DoctorMode } from "../types.js";
  * remediations) and must never escalate solely because an LLM is absent.
  * Provider selection (auto): Groq first (the configured stack), then Kimi.
  */
-export type LlmProvider = "groq" | "kimi" | "none";
+export type LlmProvider = "groq" | "kimi" | "openai-compatible" | "none";
 
 export interface LlmConfig {
+  /** Display name in the provider pool (never a key). */
+  name?: string;
   provider: LlmProvider;
   apiKey: string;
   baseUrl: string;
@@ -65,6 +67,51 @@ export const llmConfigFromEnv = (env: Env = processEnv()): LlmConfig => {
   return { provider: "none", apiKey: "", baseUrl: "", model: "" };
 };
 
+/**
+ * Provider pool: every configured API shares the diagnosis load.
+ * GROQ_API_KEY + GROQ_API_KEY_FALLBACK (same Groq models), a generic
+ * OpenAI-compatible second provider (LLM_API_KEY_2 / LLM_BASE_URL_2 /
+ * LLM_MODEL_2, display name LLM_PROVIDER_NAME_2), and Kimi. Keys come
+ * only from .env; status reporting exposes names/models/health only.
+ */
+export const llmPoolFromEnv = (env: Env = processEnv()): LlmConfig[] => {
+  const requested = (env.DOCTOR_LLM_PROVIDER ?? "auto").trim().toLowerCase();
+  if (["deterministic", "none", "off"].includes(requested)) return [];
+  const groqModel = unglueEnvValue(env.GROQ_MODEL) || "openai/gpt-oss-120b";
+  const groqBase = (env.GROQ_BASE_URL ?? "https://api.groq.com/openai").replace(/\/$/, "");
+  const pool: LlmConfig[] = [];
+  const add = (cfg: LlmConfig) => { if (cfg.apiKey) pool.push(cfg); };
+  if (requested === "auto" || requested === "groq") {
+    add({ name: "groq", provider: "groq", apiKey: (env.GROQ_API_KEY ?? "").trim(),
+      baseUrl: groqBase, model: groqModel,
+      fallbackModel: unglueEnvValue(env.GROQ_FALLBACK_MODEL) || "llama-3.3-70b-versatile" });
+    add({ name: "groq-fallback", provider: "groq",
+      apiKey: (env.GROQ_API_KEY_FALLBACK ?? "").trim(),
+      baseUrl: groqBase, model: groqModel,
+      fallbackModel: unglueEnvValue(env.GROQ_FALLBACK_MODEL) || "llama-3.3-70b-versatile" });
+  }
+  if (requested === "auto" || requested === "llm2" || requested === "openai-compatible") {
+    add({ name: (env.LLM_PROVIDER_NAME_2 ?? "provider-2").trim() || "provider-2",
+      provider: "openai-compatible",
+      apiKey: (env.LLM_API_KEY_2 ?? "").trim(),
+      baseUrl: (env.LLM_BASE_URL_2 ?? "").replace(/\/$/, ""),
+      model: unglueEnvValue(env.LLM_MODEL_2) || "",
+      fallbackModel: unglueEnvValue(env.LLM_FALLBACK_MODEL_2) ?? "" });
+  }
+  if (requested === "auto" || requested === "kimi") {
+    add({ name: "kimi", provider: "kimi", apiKey: (env.KIMI_API_KEY ?? "").trim(),
+      baseUrl: (env.KIMI_BASE_URL ?? "https://api.hcnsec.cn/").replace(/\/$/, ""),
+      model: unglueEnvValue(env.KIMI_MODEL) || "kimi-k3",
+      fallbackModel: unglueEnvValue(env.KIMI_FALLBACK_MODEL) ?? "" });
+  }
+  return pool.filter((c) => c.baseUrl && c.model);
+};
+
+export interface ProviderStatus {
+  name: string; provider: string; model: string; healthy: boolean;
+  cooldownUntil?: string; lastErrorStatus?: number;
+}
+
 export const kimiConfigFromEnv = (env: Env = processEnv()): KimiConfig => ({
   apiKey: env.KIMI_API_KEY ?? "",
   baseUrl: (env.KIMI_BASE_URL ?? "https://api.hcnsec.cn/").replace(/\/$/, ""),
@@ -108,72 +155,137 @@ function extractJson(text: string): string {
   throw new Error("No valid JSON found in AI response");
 }
 
+interface ProviderState {
+  config: LlmConfig; lastUsedAt: number; cooldownUntil: number;
+  lastErrorStatus?: number;
+}
+
 export class DoctorLlmClient {
-  constructor(private readonly config: LlmConfig = llmConfigFromEnv()) {}
+  private readonly pool: ProviderState[];
 
-  /** Honest mode for status reporting; never includes the key. */
+  /** Accepts one config (back-compat), a pool, or defaults to the env pool. */
+  constructor(config?: LlmConfig | LlmConfig[]) {
+    const configs = Array.isArray(config) ? config
+      : config ? (config.provider !== "none" && config.apiKey ? [config] : [])
+      : llmPoolFromEnv();
+    this.pool = configs.map((c) => ({
+      config: { name: c.name ?? c.provider, ...c },
+      lastUsedAt: 0, cooldownUntil: 0,
+    }));
+  }
+
+  /** Provider pool status: names/models/health only, never keys. */
+  providerStatus(): ProviderStatus[] {
+    const now = Date.now();
+    return this.pool.map((st) => ({
+      name: st.config.name ?? st.config.provider,
+      provider: st.config.provider, model: st.config.model,
+      healthy: st.cooldownUntil <= now,
+      ...(st.cooldownUntil > now
+        ? { cooldownUntil: new Date(st.cooldownUntil).toISOString() } : {}),
+      ...(st.lastErrorStatus ? { lastErrorStatus: st.lastErrorStatus } : {}),
+    }));
+  }
+
+  /** Honest mode for status reporting; never includes a key. */
   mode(): DoctorMode {
-    return doctorModeFromConfig(this.config);
+    if (!this.pool.length) {
+      return { mode: "deterministic", provider: "none", model: "",
+        llmConfigured: false, providers: [] };
+    }
+    const first = this.pool[0].config;
+    return { mode: "llm", provider: first.name ?? first.provider,
+      model: first.model, llmConfigured: true,
+      providers: this.providerStatus() };
   }
 
-  get configured(): boolean {
-    return this.config.provider !== "none" && Boolean(this.config.apiKey);
+  get configured(): boolean { return this.pool.length > 0; }
+
+  private endpoint(cfg: LlmConfig, path: string): string {
+    return cfg.baseUrl.endsWith("/v1") ? `${cfg.baseUrl}${path}`
+      : `${cfg.baseUrl}/v1${path}`;
   }
 
-  private endpoint(path: string): string {
-    // Accept base URLs with or without the /v1 suffix
-    // (https://api.groq.com/openai and .../openai/v1 both work).
-    return this.config.baseUrl.endsWith("/v1")
-      ? `${this.config.baseUrl}${path}`
-      : `${this.config.baseUrl}/v1${path}`;
+  /** Least-recently-used healthy providers first: load is distributed
+   * across every configured API instead of pressuring one. */
+  private orderedPool(): ProviderState[] {
+    const now = Date.now();
+    return [...this.pool].sort((a, b) => {
+      const aCool = a.cooldownUntil > now ? 1 : 0;
+      const bCool = b.cooldownUntil > now ? 1 : 0;
+      return aCool - bCool || a.lastUsedAt - b.lastUsedAt;
+    });
   }
 
-  async verifyReachability(): Promise<{ reachable: boolean; configured: boolean; model?: string; error?: string }> {
+  private penalize(st: ProviderState, status?: number): void {
+    st.lastErrorStatus = status;
+    const seconds = status === 401 || status === 403 ? 600
+      : status === 429 ? 60 : 30;
+    st.cooldownUntil = Date.now() + seconds * 1000;
+  }
+
+  async verifyReachability(): Promise<{ reachable: boolean; configured: boolean;
+      model?: string; error?: string; providers: ProviderStatus[] }> {
     if (!this.configured) {
-      // Not an error: deterministic mode is fully capable without an LLM.
-      return { reachable: false, configured: false, error: "no LLM key configured (deterministic mode)" };
+      return { reachable: false, configured: false, providers: [],
+        error: "no LLM key configured (deterministic mode)" };
     }
-    try {
-      const response = await fetch(this.endpoint("/models"), {
-        method: "GET",
-        signal: AbortSignal.timeout(10_000),
-        headers: { Authorization: `Bearer ${this.config.apiKey}` },
-      });
-      if (!response.ok) {
-        return {
-          reachable: false, configured: true,
-          error: response.status === 401 || response.status === 403
-            ? `${this.config.provider} API key was rejected (HTTP ${response.status})`
-            : `${this.config.provider} API answered HTTP ${response.status}`,
-        };
+    let lastError = "";
+    for (const st of this.orderedPool()) {
+      try {
+        const response = await fetch(this.endpoint(st.config, "/models"), {
+          method: "GET", signal: AbortSignal.timeout(10_000),
+          headers: { Authorization: `Bearer ${st.config.apiKey}` },
+        });
+        if (!response.ok) {
+          this.penalize(st, response.status);
+          lastError = `${st.config.name} API answered HTTP ${response.status}`;
+          continue;
+        }
+        const data = await response.json() as { data?: Array<{ id?: string }> };
+        const models = (data.data ?? []).map((m) => m.id ?? "").filter(Boolean);
+        st.cooldownUntil = 0; st.lastErrorStatus = undefined;
+        return { reachable: true, configured: true,
+          model: models.includes(st.config.model) ? st.config.model : models[0],
+          providers: this.providerStatus() };
+      } catch (error) {
+        this.penalize(st);
+        lastError = `${st.config.name}: ${String(error)}`;
       }
-      const data = await response.json() as { data?: Array<{ id?: string }> };
-      const models = (data.data ?? []).map((m) => m.id ?? "").filter(Boolean);
-      return { reachable: true, configured: true, model: models.includes(this.config.model) ? this.config.model : models[0] };
-    } catch (error) {
-      return { reachable: false, configured: true, error: String(error) };
     }
+    return { reachable: false, configured: true, error: lastError,
+      providers: this.providerStatus() };
   }
 
   async diagnose(context: Record<string, unknown>): Promise<DiagnosisResult> {
     if (!this.configured) throw new Error("no LLM key configured (deterministic mode)");
-    const models = [this.config.model, this.config.fallbackModel].filter(Boolean) as string[];
     let lastError: Error | undefined;
-    for (const model of models) {
-      try {
-        return await this._callModel(model, context);
-      } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        if (models.length > 1) continue;
+    // Round-robin (LRU) across the pool with automatic failover on
+    // 401/403/429/5xx/timeout; a failing provider cools down while the
+    // others keep serving, so no single API carries all the pressure.
+    for (const st of this.orderedPool()) {
+      const models = [st.config.model, st.config.fallbackModel]
+        .filter(Boolean) as string[];
+      for (const model of models) {
+        try {
+          st.lastUsedAt = Date.now();
+          const result = await this._callModel(st.config, model, context);
+          st.cooldownUntil = 0; st.lastErrorStatus = undefined;
+          return result;
+        } catch (error) {
+          lastError = error instanceof Error ? error : new Error(String(error));
+          const status = Number(/HTTP (\d{3})/.exec(lastError.message)?.[1] ?? 0);
+          if (status) { this.penalize(st, status); break; }
+          this.penalize(st);
+        }
       }
     }
-    throw lastError ?? new Error(`All ${this.config.provider} models failed`);
+    throw lastError ?? new Error("All LLM providers failed");
   }
 
-  private async _callModel(model: string, context: Record<string, unknown>): Promise<DiagnosisResult> {
-    // Groq answers plain JSON completions reliably; the Kimi-compatible
-    // endpoint streams. Both are OpenAI-shaped.
-    const stream = this.config.provider === "kimi";
+  private async _callModel(cfg: LlmConfig, model: string,
+      context: Record<string, unknown>): Promise<DiagnosisResult> {
+    const stream = cfg.provider === "kimi";
     const body = JSON.stringify({
       model, temperature: 0, max_tokens: 1200, stream,
       messages: [
@@ -181,17 +293,15 @@ export class DoctorLlmClient {
         { role: "user", content: JSON.stringify(context) },
       ],
     });
-
-    const response = await fetch(this.endpoint("/chat/completions"), {
-      method: "POST",
-      signal: AbortSignal.timeout(90_000),
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.config.apiKey}` },
+    const response = await fetch(this.endpoint(cfg, "/chat/completions"), {
+      method: "POST", signal: AbortSignal.timeout(90_000),
+      headers: { "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.apiKey}` },
       body,
     });
     if (!response.ok) {
-      throw new Error(`${this.config.provider} request failed with HTTP ${response.status} (model=${model})`);
+      throw new Error(`${cfg.name ?? cfg.provider} request failed with HTTP ${response.status} (model=${model})`);
     }
-
     const contentType = response.headers.get("content-type") ?? "";
     if (contentType.includes("text/event-stream") || contentType.includes("text/plain") || contentType.includes("application/octet-stream")) {
       const raw = await response.text();
@@ -199,7 +309,6 @@ export class DoctorLlmClient {
       if (!content) throw new Error(`Empty streaming response from model ${model}`);
       return validateDiagnosis(JSON.parse(extractJson(content)));
     }
-
     const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
     const content = data.choices?.[0]?.message?.content ?? "";
     if (!content) throw new Error(`Empty response from model ${model}`);
@@ -215,7 +324,7 @@ export class KimiClient extends DoctorLlmClient {
         ? config
         : config
           ? { provider: config.apiKey ? "kimi" : "none", ...config }
-          : llmConfigFromEnv(),
+          : undefined,
     );
   }
 }

@@ -241,6 +241,12 @@ function doctorModeLabel(doctor) {
     return 'Mode: Deterministic — known-failure fixes, no AI key needed';
   }
   if (/llm|ai|kimi|groq|model/.test(mode) || diag.provider) {
+    const pool = doctor?.doctor_mode?.providers || doctor?.mode?.providers
+      || doctor?.report?.mode?.providers || [];
+    if (Array.isArray(pool) && pool.length) {
+      const names = pool.map((p) => `${p.name} (${p.model})${p.healthy === false ? ' · cooling down' : ''}`).join(', ');
+      return `Mode: LLM pool · ${names} — load distributed, deterministic checks first`;
+    }
     const name = diag.provider || diag.mode;
     return `Mode: LLM${name ? ` · ${name}` : ''} (deterministic checks ran first)`;
   }

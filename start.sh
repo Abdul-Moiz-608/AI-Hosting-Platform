@@ -68,6 +68,12 @@ DATABASE_URL=sqlite:///./data/launchforge.db
 REDIS_URL=
 CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
 GROQ_API_KEY=
+GROQ_API_KEY_FALLBACK=
+GROQ_MODEL=openai/gpt-oss-120b
+LLM_API_KEY_2=
+LLM_BASE_URL_2=
+LLM_MODEL_2=
+LLM_PROVIDER_NAME_2=provider-2
 DOCTOR_URL=http://127.0.0.1:8010
 ENV
   chmod 600 .env 2>/dev/null || true # .env holds generated secrets
@@ -88,8 +94,8 @@ env_value() { # last KEY=value in .env, quotes/CR stripped; never printed
 # are exported below so the API and Doctor agree either way.
 # Repair glued lines from older versions appending to a .env without a
 # trailing newline (e.g. GROQ_MODEL=...120bDOCTOR_URL=http://127.0.0.1:8010).
-if grep -Eq '[^[:space:]](DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=' .env 2>/dev/null; then
-  if sed -E -i.bak 's/([^[:space:]])(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=/\1\n\2=/g' .env 2>/dev/null; then
+if grep -Eq '[^[:space:]](DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|GROQ_API_KEY_FALLBACK|LLM_API_KEY_2|LLM_BASE_URL_2|LLM_MODEL_2|ADMIN_TOKEN|VAULT_MASTER_KEY)=' .env 2>/dev/null; then
+  if sed -E -i.bak 's/([^[:space:]])(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|GROQ_API_KEY_FALLBACK|LLM_API_KEY_2|LLM_BASE_URL_2|LLM_MODEL_2|ADMIN_TOKEN|VAULT_MASTER_KEY)=/\1\n\2=/g' .env 2>/dev/null; then
     rm -f .env.bak
     echo "Repaired glued settings lines in .env."
   fi
@@ -104,6 +110,54 @@ ENV_ADDITIONS=""
   ENV_ADDITIONS="${ENV_ADDITIONS}DOCTOR_SHARED_TOKEN=$DOCTOR_TOKEN
 "
 }
+# --- LLM API keys: one-time secure prompt -----------------------------------
+# GitHub Actions secrets reach ONLY Actions workflows, never code pulled
+# into VS Code and run locally. If a key is missing from .env and not set
+# in this terminal/OS environment, ask ONCE with hidden input (Enter
+# skips), write it to local .env automatically, never echo/log it.
+prompt_llm_key() { # $1=var name $2=label
+  existing=$(env_value "$1")
+  eval "from_os=\${$1:-}"
+  if [ -z "$existing" ] && [ -n "$from_os" ]; then
+    ENV_ADDITIONS="${ENV_ADDITIONS}$1=$from_os
+"
+    echo "$1 found in terminal environment; saved to .env."
+  elif [ -z "$existing" ] && [ -r /dev/tty ]; then
+    printf 'Paste %s - hidden, Enter to skip: ' "$2" > /dev/tty
+    IFS= read -rs entered < /dev/tty || entered=""
+    printf '\n' > /dev/tty
+    if [ -n "$entered" ]; then
+      ENV_ADDITIONS="${ENV_ADDITIONS}$1=$entered
+"
+      echo "$1 saved to local .env (never shown again)."
+      if [ "$1" = "LLM_API_KEY_2" ]; then
+        if [ -z "$(env_value LLM_BASE_URL_2)" ]; then
+          printf 'Second provider base URL (e.g. https://api.example.com/v1): ' > /dev/tty
+          IFS= read -r base < /dev/tty || base=""
+          [ -n "$base" ] && ENV_ADDITIONS="${ENV_ADDITIONS}LLM_BASE_URL_2=$base
+"
+        fi
+        if [ -z "$(env_value LLM_MODEL_2)" ]; then
+          printf 'Second provider strongest model name: ' > /dev/tty
+          IFS= read -r model < /dev/tty || model=""
+          [ -n "$model" ] && ENV_ADDITIONS="${ENV_ADDITIONS}LLM_MODEL_2=$model
+"
+        fi
+      fi
+    fi
+    entered=""
+  fi
+}
+prompt_llm_key GROQ_API_KEY "Groq API key (main)"
+prompt_llm_key GROQ_API_KEY_FALLBACK "Groq API key (fallback, optional)"
+prompt_llm_key LLM_API_KEY_2 "Second provider API key (optional)"
+# LLM provider-pool placeholders: add only when absent, never overwrite.
+for pair in "GROQ_API_KEY_FALLBACK=" "LLM_API_KEY_2=" "LLM_BASE_URL_2=" \
+            "LLM_MODEL_2=" "LLM_PROVIDER_NAME_2=provider-2"; do
+  key="${pair%%=*}"
+  grep -Eq "^$key=" .env 2>/dev/null || printf '%s' "$ENV_ADDITIONS" | grep -Eq "^$key=" || ENV_ADDITIONS="${ENV_ADDITIONS}$pair
+"
+done
 if [ -n "$ENV_ADDITIONS" ]; then
   # Keep the first added key on its own line if .env lacks a trailing newline.
   [ -n "$(tail -c 1 .env 2>/dev/null)" ] && ENV_ADDITIONS="

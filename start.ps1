@@ -88,6 +88,12 @@ DATABASE_URL=sqlite:///./data/launchforge.db
 REDIS_URL=
 CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
 GROQ_API_KEY=
+GROQ_API_KEY_FALLBACK=
+GROQ_MODEL=openai/gpt-oss-120b
+LLM_API_KEY_2=
+LLM_BASE_URL_2=
+LLM_MODEL_2=
+LLM_PROVIDER_NAME_2=provider-2
 DOCTOR_URL=http://127.0.0.1:8010
 "@
   [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot ".env"), $envText,
@@ -159,7 +165,7 @@ try { $envLines = @(Read-EnvLines) } catch {
 $ungluedLines = @()
 $envWasGlued = $false
 foreach ($line in $envLines) {
-  $split = $line -replace '(\S)(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=', "`$1`n`$2="
+  $split = $line -replace '(\S)(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|GROQ_API_KEY_FALLBACK|LLM_API_KEY_2|LLM_BASE_URL_2|LLM_MODEL_2|ADMIN_TOKEN|VAULT_MASTER_KEY)=', "`$1`n`$2="
   if ($split -ne $line) { $envWasGlued = $true }
   $ungluedLines += @($split -split "`n")
 }
@@ -179,6 +185,55 @@ if (-not $doctorUrl) {
 if (-not $doctorToken) {
   $doctorToken = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
   $envAdditions["DOCTOR_SHARED_TOKEN"] = $doctorToken
+}
+# --- LLM API keys: one-time secure prompt -----------------------------------
+# GitHub Actions secrets are injected ONLY into Actions workflows; code
+# pulled into VS Code and run locally can never read them. So instead:
+# if a key is missing from .env and not already set in this terminal/OS
+# environment, ask ONCE with hidden input (Enter skips), write it to the
+# local .env automatically, and never echo or log it. Later runs are silent.
+$llmKeyPrompts = @(
+  @("GROQ_API_KEY", "Groq API key (main)"),
+  @("GROQ_API_KEY_FALLBACK", "Groq API key (fallback, optional)"),
+  @("LLM_API_KEY_2", "Second provider API key (optional)")
+)
+foreach ($pair in $llmKeyPrompts) {
+  $keyName = $pair[0]
+  $existing = Get-EnvValueFrom $envLines $keyName
+  $fromOs = [Environment]::GetEnvironmentVariable($keyName)
+  if (-not $existing -and $fromOs) {
+    # Already set in OS / VS Code terminal: persist to .env, no prompt.
+    $envAdditions[$keyName] = $fromOs
+    Write-Host "$keyName found in terminal environment; saved to .env." -ForegroundColor Yellow
+  } elseif (-not $existing -and -not [Console]::IsInputRedirected) {
+    $secure = Read-Host "Paste $($pair[1]) - hidden, Enter to skip" -AsSecureString
+    $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
+      [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
+    if ($plain) {
+      $envAdditions[$keyName] = $plain.Trim()
+      Write-Host "$keyName saved to local .env (never shown again)." -ForegroundColor Green
+      if ($keyName -eq "LLM_API_KEY_2") {
+        if (-not (Get-EnvValueFrom $envLines "LLM_BASE_URL_2")) {
+          $base = Read-Host "Second provider base URL (e.g. https://api.example.com/v1)"
+          if ($base) { $envAdditions["LLM_BASE_URL_2"] = $base.Trim() }
+        }
+        if (-not (Get-EnvValueFrom $envLines "LLM_MODEL_2")) {
+          $model = Read-Host "Second provider strongest model name"
+          if ($model) { $envAdditions["LLM_MODEL_2"] = $model.Trim() }
+        }
+      }
+    }
+    $plain = $null
+  }
+}
+# LLM provider-pool placeholders: add only when absent, never overwrite.
+foreach ($pair in @(@("GROQ_API_KEY_FALLBACK",""), @("LLM_API_KEY_2",""),
+                    @("LLM_BASE_URL_2",""), @("LLM_MODEL_2",""),
+                    @("LLM_PROVIDER_NAME_2","provider-2"))) {
+  if (-not $envAdditions.ContainsKey($pair[0]) -and
+      -not ($envLines | Where-Object { $_ -match "^$($pair[0])=" })) {
+    $envAdditions[$pair[0]] = $pair[1]
+  }
 }
 if ($envAdditions.Count -gt 0 -and $envLines.Count -gt 0) {
   $repaired = @($envLines)

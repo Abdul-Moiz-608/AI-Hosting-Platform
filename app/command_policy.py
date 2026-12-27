@@ -62,6 +62,9 @@ KNOWN_SYSTEM_TOOLS: dict[str, str] = {
     "gradle": "tool_gradle",
     "composer": "tool_composer",
     "systemctl": "systemd",
+    "make": "tool_build",
+    "gcc": "tool_build",
+    "g++": "tool_build",
     "uvicorn": "tool_uvicorn",
     "gunicorn": "tool_gunicorn",
 }
@@ -642,6 +645,39 @@ def _repair_static_root(params, plan):
     )
 
 
+INSTALL_REPAIR_MODES = frozenset({
+    "legacy-peer-deps", "clean-cache", "registry-retry",
+    "lockfile-fallback", "low-memory", "pip-retry",
+})
+
+
+def _repair_dependency_install(params, plan):
+    """Prepare a dependency-install retry that can actually succeed.
+
+    Writes a LaunchForge-owned marker in the release; the generated
+    install step reads it and adds the approved flags (legacy peer deps,
+    alternate registry, lockfile fallback, low-memory) without mutating
+    user code or the committed lockfile (--package-lock=false). Cache
+    modes also clean the package-manager cache (owned scratch only).
+    """
+    release, mode = params["release"], params["mode"]
+    prep = {
+        "clean-cache": (
+            "npm cache clean --force >/dev/null 2>&1 || true; "
+            "yarn cache clean >/dev/null 2>&1 || true; "
+            "pnpm store prune >/dev/null 2>&1 || true; "
+            "rm -rf node_modules/.cache 2>/dev/null || true; "),
+        "low-memory": "rm -rf node_modules/.cache 2>/dev/null || true; ",
+    }.get(mode, "")
+    return (
+        f"cd {quote(release)} && {prep}"
+        f"printf '%s\n' {quote(mode)} > .launchforge-install-mode && "
+        f"echo '[launchforge] AI Doctor: dependency install repair mode {mode} "
+        "armed; retrying install in the same run'"
+    )
+
+
+
 REMEDIATIONS: dict[str, RemediationSpec] = {
     spec.id: spec
     for spec in (
@@ -715,6 +751,13 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         "(dist/build/out/public) with SPA fallback and restart",
                         True, {"service": "service", "release": "path", "port": "port"},
                         _repair_static_root),
+        RemediationSpec("REPAIR_DEPENDENCY_INSTALL",
+                        "Arm an approved dependency-install repair mode (legacy peer "
+                        "deps, cache clean, registry retry, lockfile fallback, "
+                        "low-memory) and retry the install in the same run; user "
+                        "code and lockfile are never mutated",
+                        True, {"release": "path", "mode": "install_mode"},
+                        _repair_dependency_install),
         RemediationSpec("ROLLBACK_TO_PREVIOUS_RELEASE",
                         "Roll back to the previous known-good release recorded at activation",
                         True, {"path": "path", "release": "path", "current": "path",
@@ -748,6 +791,10 @@ def _validate_param(kind: str, name: str, value: Any) -> Any:
             return ""
         if not isinstance(value, str) or not _SAFE_PATH.match(value) or ".." in value:
             raise PolicyViolation(f"parameter '{name}' is not a safe absolute path: {value!r}")
+        return value
+    if kind == "install_mode":
+        if value not in INSTALL_REPAIR_MODES:
+            raise PolicyViolation(f"parameter '{name}' is not an approved install mode: {value!r}")
         return value
     if kind in {"service", "slug"}:
         if not isinstance(value, str) or not _SAFE_SERVICE.match(value):
@@ -1171,6 +1218,115 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                                  f"port {host_port or 'the assigned port'}, or re-plan for a different "
                                  "port, then retry."))
 
+
+    # ── Dependency-install failures (evidence: the step's own log) ───────
+    # These are platform-repairable: approved install flags/cache/registry
+    # modes, never user-code or lockfile mutation, never a manual task.
+    if safe_release and step_id in {"INSTALL_DEPENDENCIES", "BUILD_APPLICATION"}:
+        def install_diag(mode, root, signature, conf=0.9):
+            return diag("DEPENDENCY", "INFRA", conf, "REPAIR_DEPENDENCY_INSTALL",
+                        {"release": safe_release, "mode": mode},
+                        root_cause=root, signature=signature,
+                        next_action=("AI Doctor arms the approved install repair and "
+                                     "retries the install in the same run; no manual "
+                                     "action is needed."))
+        if any(m in low for m in ("eresolve", "conflicting peer dependency",
+                                  "peer dep", "unable to resolve dependency tree",
+                                  "could not resolve dependency")):
+            return install_diag("legacy-peer-deps",
+                "npm could not resolve the peer-dependency tree as committed; "
+                "the install is retried with legacy peer resolution.",
+                "npm-peer-deps")
+        if any(m in low for m in ("eintegrity", "integrity checksum", "checksum failed",
+                                  "cache corrupted", "corrupted cache",
+                                  "err_pnpm_tarball_integrity", "yarn cache",
+                                  "unexpected end of file", "zlib: unexpected")):
+            return install_diag("clean-cache",
+                "The package-manager cache is corrupted (integrity/checksum "
+                "failure in the install log); Doctor cleans it and retries.",
+                "install-cache-corrupt")
+        if any(m in low for m in ("lockfile does not match", "err_pnpm_outdated_lockfile",
+                                  "npm ci can only install packages when",
+                                  "your lockfile needs to be updated",
+                                  "frozen-lockfile", "lockfile is not up to date")):
+            return install_diag("lockfile-fallback",
+                "The committed lockfile does not match the manifest; Doctor "
+                "installs from the manifest without mutating the lockfile.",
+                "lockfile-mismatch")
+        if any(m in low for m in ("node-gyp", "gyp err", "make: command not found",
+                                  "gcc: command not found", "g++: command not found",
+                                  "python: command not found", "no acceptable c compiler",
+                                  "error: command 'gcc' failed")):
+            return diag("ENVIRONMENT", "INFRA", 0.9, "INSTALL_SYSTEM_TOOL",
+                        {"tool": "make"},
+                        root_cause=("A native module build needs the system build "
+                                    "toolchain (make/gcc/python), which is missing."),
+                        signature="native-build-tools-missing",
+                        next_action=("AI Doctor installs the build toolchain and "
+                                     "retries the install in the same run."))
+        if any(m in low for m in ("ebadengine", "unsupported engine",
+                                  "requires node", "node version")) and "npm" in low:
+            return diag("RUNTIME", "INFRA", 0.85, "INSTALL_SYSTEM_TOOL",
+                        {"tool": "node"},
+                        root_cause=("The project requires a different Node version "
+                                    "than the server provides (EBADENGINE in the log)."),
+                        signature="node-version-mismatch",
+                        next_action=("AI Doctor provisions the required Node "
+                                     "runtime and retries in the same run."))
+        if any(m in low for m in ("etimedout", "econnreset", "econnrefused",
+                                  "fetch failed", "registry.npmjs.org",
+                                  "503 service unavailable", "429 too many requests",
+                                  "network timeout", "socket hang up")):
+            return install_diag("registry-retry",
+                "The package registry connection failed during install; "
+                "Doctor retries with backoff and an alternate registry.",
+                "registry-network", conf=0.85)
+        if any(m in low for m in ("externally-managed-environment",
+                                  "no module named pip", "ensurepip")):
+            return diag("ENVIRONMENT", "INFRA", 0.9, "REINSTALL_PYTHON_DEPENDENCIES",
+                        {"release": safe_release},
+                        root_cause=("Python dependency install hit the system "
+                                    "environment (PEP 668 / missing pip); Doctor "
+                                    "reinstalls into the release venv."),
+                        signature="pip-environment")
+        if "pip" in low and any(m in low for m in (
+                "connection error", "read timed out", "newconnectionerror",
+                "temporary failure in name resolution")):
+            return install_diag("pip-retry",
+                "pip could not reach its index; Doctor retries the install "
+                "with network backoff in the same run.", "pip-network", conf=0.85)
+
+    # ── Step vanished / stalled without an exit code ─────────────────────
+    # Evidence (step log tail + kernel OOM lines) is collected before this
+    # classification runs; a bare vanished step with no other signature is
+    # treated as memory pressure first (swap + low-memory install), never
+    # UNKNOWN with a manual retry instruction.
+    if any(m in low for m in ("stopped on the host without recording an exit code",
+                              "resume budget is exhausted", "produced no output for")):
+        if any(m in low for m in ("out of memory", "oom", "killed process")):
+            return diag("SERVER", "INFRA", 0.88, "ADD_SWAP", {},
+                        root_cause=("The step was killed for using too much memory "
+                                    "(kernel OOM evidence in the collected log)."),
+                        signature="step-oom-killed",
+                        next_action=("AI Doctor adds swap and retries the step "
+                                     "in the same run."))
+        if safe_release and step_id in {"INSTALL_DEPENDENCIES", "BUILD_APPLICATION"}:
+            return diag("DEPENDENCY", "INFRA", 0.82, "REPAIR_DEPENDENCY_INSTALL",
+                        {"release": safe_release, "mode": "low-memory"},
+                        root_cause=("The install step stopped without recording an "
+                                    "exit code (killed/stalled on the host); Doctor "
+                                    "retries it in low-memory mode with a fresh "
+                                    "resume budget."),
+                        signature="install-vanished-low-memory",
+                        next_action=("AI Doctor retries the install in low-memory "
+                                     "mode in the same run; no manual action is needed."))
+        return diag("SERVER", "INFRA", 0.82, "WAIT_AND_RETRY", {},
+                    root_cause=("The step stopped on the host without recording an "
+                                "exit code; Doctor collected its log and retries "
+                                "with a fresh resume budget."),
+                    signature="step-vanished",
+                    next_action="AI Doctor retries the step in the same run.")
+
     # ── Missing modules / dependencies ────────────────────────────────────
     module = _MODULE_PY.search(text)
     if module:
@@ -1205,9 +1361,7 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                                      f"dependencies, add '{name}' to package.json dependencies, "
                                      "commit the lockfile, and retry."))
     if any(m in low for m in ("resolutionimpossible", "no matching distribution",
-                               "could not find a version that satisfies",
-                               "eresolve unable to resolve", "lockfile does not match",
-                               "err_pnpm_outdated_lockfile")):
+                               "could not find a version that satisfies")):
         return diag("DEPENDENCY", "USER", 0.95, None,
                     root_cause="The declared dependencies cannot be resolved as committed.",
                     signature="dependency-resolution",

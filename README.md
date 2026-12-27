@@ -144,11 +144,50 @@ as a crash in your own code, a dependency conflict, or a port held by an
 unknown process.
 
 The Doctor card states its mode honestly: **Deterministic** (known-failure
-classification and safe fixes) runs with **no AI key at all** — a Kimi or
-Groq key is optional and only adds AI diagnosis for unknown failures. The
-Doctor never escalates merely because a key is missing; an escalation
-shows the full reason, what was tried, and the next action. If you see an
-older message implying a Kimi key is required, update and hard-refresh.
+classification and safe fixes) runs with **no AI key at all** — AI keys are
+optional and only add AI diagnosis for unknown failures. The Doctor never
+escalates merely because a key is missing; an escalation shows the full
+reason, what was tried, and the next action.
+
+**Multiple APIs, load distributed:** configure any combination in `.env`
+(start scripts add these placeholders without overwriting existing values;
+paste keys ONLY into `.env` — never chat or GitHub — and rotate any key
+ever pasted in chat):
+
+```env
+GROQ_API_KEY=<your Groq key>
+GROQ_API_KEY_FALLBACK=<optional second Groq key>
+GROQ_MODEL=openai/gpt-oss-120b
+LLM_API_KEY_2=<second provider key>
+LLM_BASE_URL_2=<second provider OpenAI-compatible base URL, e.g. https://api.example.com/v1>
+LLM_MODEL_2=<that provider's strongest model>
+LLM_PROVIDER_NAME_2=provider-2
+```
+
+**Why not GitHub Secrets?** GitHub Actions secrets are injected only
+into Actions workflow runs on GitHub's runners — code pulled into VS Code
+and run on your PC can never read them, by design. (They would apply only
+if you ran the Doctor inside a CI workflow.) So LaunchForge does the
+closest zero-manual-edit flow instead: the first time you run
+`.\start.ps1` / `./start.sh` with a key missing, it prompts once with
+**hidden input** for each provider key (Enter skips), writes it to your
+local `.env` automatically without echoing or logging it, and every later
+run is silent. Keys already set in your OS/VS Code terminal environment
+are picked up automatically. You never open or edit `.env` yourself.
+
+The Doctor pool shares diagnosis work across every configured API
+round-robin (least-recently-used first) with automatic failover and
+cooldown on 401/403/429/5xx/timeout, so no single API carries all the
+pressure. The dashboard Doctor panel lists each provider's name, model
+and health — never keys. With zero keys, deterministic mode is fully
+capable.
+
+**Install failures are evidence-first:** when a step fails, the Doctor
+reads that step's own log file, kernel OOM lines and a resource snapshot
+before classifying. npm peer-dependency, cache-corruption, registry,
+lockfile-mismatch, native-build-tool, Node-version, OOM and disk errors
+are repaired in-run with approved install modes and the same step is
+retried with a fresh resume budget — no manual retry instruction.
 
 ## Deploy an application
 

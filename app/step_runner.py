@@ -36,7 +36,7 @@ try:
         placeholder_normalization_shell, render_command, validate_request,
     )
     from .doctor_tools import (
-        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
     )
     from .execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
@@ -60,7 +60,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
         placeholder_normalization_shell, render_command, validate_request,
     )
     from doctor_tools import (
-        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
     )
     from execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
@@ -438,7 +438,33 @@ def _node_install(include_dev: bool) -> str:
         yarn = "yarn install --production --frozen-lockfile"
         pnpm = "pnpm install --prod --frozen-lockfile"
         fallback = "npm install --omit=dev --no-audit --no-fund"
-    return (
+    # AI Doctor install-repair marker (written by the approved
+    # REPAIR_DEPENDENCY_INSTALL remediation): the retry reads it and adds
+    # approved flags only. User code/lockfile are never mutated
+    # (--package-lock=false). Heartbeat lines keep long installs visibly
+    # alive so they are not treated as stalled.
+    marker = (
+        "lf_mode=$(cat .launchforge-install-mode 2>/dev/null || cat ../.launchforge-install-mode 2>/dev/null || echo ''); "
+        "case \"$lf_mode\" in "
+        "legacy-peer-deps) echo '[launchforge] Doctor install mode: legacy-peer-deps'; "
+        "npm() { command npm install --legacy-peer-deps --package-lock=false --no-audit --no-fund; }; "
+        "export -f npm 2>/dev/null || true;; "
+        "lockfile-fallback) echo '[launchforge] Doctor install mode: lockfile-fallback'; "
+        "npm() { command npm install --package-lock=false --no-audit --no-fund; }; "
+        "export -f npm 2>/dev/null || true;; "
+        "registry-retry) echo '[launchforge] Doctor install mode: registry-retry'; "
+        "export npm_config_fetch_retries=5 npm_config_fetch_retry_mintimeout=20000 "
+        "npm_config_registry=https://registry.npmmirror.com;; "
+        "low-memory) echo '[launchforge] Doctor install mode: low-memory'; "
+        "export NODE_OPTIONS=--max-old-space-size=1024 npm_config_maxsockets=2;; "
+        "clean-cache) echo '[launchforge] Doctor install mode: clean-cache';; "
+        "esac; "
+        "( while true; do sleep 60; echo '[launchforge] install heartbeat: still working'; done ) & "
+        "lf_hb=$!; trap 'kill $lf_hb 2>/dev/null || true' EXIT; "
+    )
+    # npm ci ignores legacy-peer-deps function override args ordering; the
+    # function above converts any npm invocation to the repair install.
+    return marker + (
         f"if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then {npm}; "
         f"elif [ -f yarn.lock ]; then "
         f"if command -v yarn >/dev/null 2>&1; then {yarn}; "
@@ -1668,8 +1694,7 @@ def run_plan(
                 else:
                     command_result = session.run(command, timeout=max(1, timeout))
             except CommandTimeout as exc:
-                sections = (collect_service_diagnostics(session, plan)
-                            if step_id in _SERVICE_DIAGNOSTIC_STEPS else {})
+                sections = collect_step_diagnostics(session, plan, step_id)
                 diagnostics = build_step_diagnostics(
                     plan, step_id, f"{exc}\nstep timed out after {timeout}s",
                     sections, tried_fixes)
@@ -1805,8 +1830,9 @@ def run_plan(
             sections: dict = {}
             diagnostics: dict | None = None
             if not command_result.cancelled:
-                if step_id in _SERVICE_DIAGNOSTIC_STEPS:
-                    sections = collect_service_diagnostics(session, plan)
+                sections = collect_step_diagnostics(
+                    session, plan, step_id,
+                    log_path=getattr(command_result, "log_path", "") or "")
                 step_output = f"{command_result.stdout}\n{command_result.stderr}"
                 diagnostics = build_step_diagnostics(
                     plan, step_id, step_output, sections, tried_fixes)

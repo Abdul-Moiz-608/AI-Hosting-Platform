@@ -137,6 +137,8 @@ class FakeSession:
             return CommandResult(exit_code=0, stdout="")
         if "release recorded" in command:  # MARK_SUCCESS step
             return CommandResult(exit_code=0, stdout="release recorded")
+        if "dmesg" in command or command.startswith("free -m") or "tail -n 200" in command:
+            return CommandResult(exit_code=0, stdout="")
         # Anything else is an approved remediation command.
         self.fix_commands.append(command)
         if self.fix_failures:

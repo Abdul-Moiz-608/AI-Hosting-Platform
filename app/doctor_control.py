@@ -22,7 +22,7 @@ try:
     )
     from .config import get_settings
     from .doctor_tools import (
-        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         run_diagnostic_tools,
     )
     from .doctor_evidence import failure_context, validate_plan_artifacts
@@ -36,7 +36,7 @@ except ImportError:
     )
     from config import get_settings
     from doctor_tools import (
-        build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
+        build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         run_diagnostic_tools,
     )
     from doctor_evidence import failure_context, validate_plan_artifacts
@@ -106,7 +106,7 @@ def collect_evidence(db, job_id: str, server_id: str | None = None, run_id: str 
     session = connect(server)
     try:
         tool_results = run_diagnostic_tools(session, record.plan)
-        sections = collect_service_diagnostics(session, record.plan)
+        sections = collect_step_diagnostics(session, record.plan, str(failure.get('failedStepId') or 'START_SERVICE'))
     finally:
         session.close()
     diagnostics = build_step_diagnostics(
@@ -163,7 +163,7 @@ def _apply_approved_remediation(db, job_id: str, remediation_id: str,
     if diagnosis is None or diagnosis.remediation_id != remediation_id:
         session = connect(server)
         try:
-            sections = collect_service_diagnostics(session, record.plan)
+            sections = collect_step_diagnostics(session, record.plan, step_id)
         finally:
             session.close()
         diagnosis = classify_failure(

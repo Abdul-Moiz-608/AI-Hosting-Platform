@@ -217,6 +217,47 @@ def collect_service_diagnostics(session, plan: dict | None = None) -> dict[str, 
     return sections
 
 
+def collect_step_diagnostics(session, plan: dict | None = None,
+                             step_id: str = "", log_path: str = "") -> dict[str, str]:
+    """Approved read-only evidence for ANY failed step, before classifying.
+
+    Reads the step's own log tail (the evidence that was previously named
+    in the failure message but never read), kernel OOM lines, and a
+    resource snapshot. Bounded, redacted, never raises, never mutates.
+    Service steps additionally get the service probes.
+    """
+    sections: dict[str, str] = {}
+    probes: list[DiagnosticTool] = []
+    if log_path and _SAFE_PATH.match(log_path):
+        lp = shlex.quote(log_path)
+        probes.append(DiagnosticTool(
+            "step_log", "Logs", "Tail of the failed step's own log file",
+            f"ls -l {lp} 2>&1; tail -n 200 {lp} 2>&1 || true",
+            timeout_seconds=20, max_output_chars=12000))
+    probes.extend([
+        DiagnosticTool(
+            "kernel_oom", "Logs", "Kernel OOM-killer evidence",
+            "(dmesg 2>/dev/null | grep -iE 'out of memory|oom|killed process' | tail -n 20) "
+            "|| (journalctl -k -n 200 --no-pager 2>/dev/null | "
+            "grep -iE 'out of memory|oom|killed process' | tail -n 20) || true",
+            timeout_seconds=20, max_output_chars=3000),
+        DiagnosticTool(
+            "resources", "Resources", "Memory, swap and disk snapshot",
+            "free -m 2>/dev/null; swapon --show 2>/dev/null; df -h / /opt 2>/dev/null | head -n 5",
+            timeout_seconds=20, max_output_chars=2000),
+    ])
+    for tool in probes:
+        try:
+            result = session.run(tool.command, timeout=tool.timeout_seconds, privileged=True)
+            output = result.output if hasattr(result, "output") else str(result)
+            sections[tool.id] = _bounded(output, tool.max_output_chars)
+        except Exception as exc:
+            sections[tool.id] = f"diagnostic probe {tool.id} unavailable: {type(exc).__name__}: {exc}"
+    if step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT"}:
+        sections.update(collect_service_diagnostics(session, plan))
+    return sections
+
+
 def journal_segment(journal: str) -> str:
     """The journal from the most recent start attempt, so stale errors from
     a previous deployment do not masquerade as this failure's root cause."""
@@ -297,7 +338,8 @@ def diagnostics_text(step_output: str, sections: dict[str, str] | None) -> str:
     sections = sections or {}
     if sections.get("journal"):
         parts.append("=== JOURNAL ===\n" + journal_segment(sections["journal"]))
-    for key in ("service_status", "service_properties", "unit_file",
+    for key in ("step_log", "kernel_oom", "resources",
+                "service_status", "service_properties", "unit_file",
                 "port_status", "directory_listing", "app_logs"):
         if sections.get(key):
             parts.append(f"=== {key.upper()} ===\n{sections[key]}")
@@ -353,7 +395,7 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
             next_action = diagnosis.exhausted_action
         else:
             next_action = diagnosis.action or (
-                "AI Doctor collected the evidence above; retry deployment to re-run diagnosis with fresh evidence.")
+                "AI Doctor read the step log evidence above; the exact error lines are shown in the excerpt.")
     else:
         classification, owner, confidence, signature, remediation_id = (
             "UNKNOWN", "INFRA", 0.3, "unknown", "")
@@ -361,9 +403,10 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
             "The step failed without printing an error; the journal excerpt "
             "below is the evidence collected from the server.")
         next_action = (
-            "AI Doctor collected the journal evidence above; no approved "
-            "automatic fix matches this signature yet. Retry deployment to "
-            "re-run diagnosis with fresh evidence, or share this report.")
+            "AI Doctor read the step log and server evidence above and tried "
+            "every approved automatic fix for this signature; the exact error "
+            "lines are shown in the evidence excerpt. Deployment stopped only "
+            "because no approved fix remained for this cause.")
     if any("LAUNCHFORGE_RELEASE_MISSING" in str(fix.get("detail") or "") for fix in tried):
         next_action = ("The release directory is missing on the server; LaunchForge "
                        "re-transfers the project once and retries the steps. " + next_action)

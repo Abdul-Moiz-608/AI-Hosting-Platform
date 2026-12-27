@@ -31,9 +31,12 @@ export type DoctorOutcome = "SUCCESS" | "USER_ACTION_REQUIRED" | "ESCALATED" | "
  * known signatures) vs LLM-assisted for unknown failures. Never carries a key. */
 export interface DoctorMode {
   mode: "deterministic" | "llm";
-  provider: "groq" | "kimi" | "none";
+  provider: string;
   model: string;
   llmConfigured: boolean;
+  /** Provider pool status (names/models/health only, never keys). */
+  providers?: Array<{ name: string; provider: string; model: string;
+    healthy: boolean; cooldownUntil?: string; lastErrorStatus?: number }>;
   /** Set when an LLM was configured but unreachable/invalid and the Doctor
    * fell back to deterministic diagnosis instead of escalating. */
   fallbackReason?: string;

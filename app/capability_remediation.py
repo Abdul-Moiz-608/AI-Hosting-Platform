@@ -92,6 +92,11 @@ _PACKAGES: dict[str, dict[str, str]] = {
     "tool_maven": {"apt": "maven", "dnf": "maven", "yum": "maven", "apk": "maven"},
     "tool_gradle": {"apt": "gradle", "dnf": "gradle", "yum": "gradle", "apk": "gradle"},
     "tool_composer": {"apt": "composer", "dnf": "composer", "yum": "composer", "apk": "composer"},
+    # Native-module build toolchain (node-gyp / compiled wheels).
+    "tool_build": {"apt": "build-essential python3 python3-dev make g++",
+                   "dnf": "gcc gcc-c++ make python3 python3-devel",
+                   "yum": "gcc gcc-c++ make python3 python3-devel",
+                   "apk": "build-base python3 python3-dev make g++"},
 }
 
 # Fixed template: distribution caddy first; on apt systems without it, the

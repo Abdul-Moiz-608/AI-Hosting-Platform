@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # one connect attempt per address family before the refusal surfaces.
     redis_url: str = "redis://127.0.0.1:6379/0"
     groq_api_key: str = ""
+    # Second Groq key: the Doctor distributes diagnosis load across every
+    # configured API (round-robin + failover), never pressuring one key.
+    groq_api_key_fallback: str = ""
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str = "llama-3.3-70b-versatile"
     groq_base_url: str = "https://api.groq.com/openai"
@@ -95,6 +98,14 @@ class Settings(BaseSettings):
     # auto | groq | kimi | deterministic. Auto prefers Groq, then Kimi,
     # then deterministic mode. The Doctor never escalates solely because
     # no LLM key is configured.
+    # Generic OpenAI-compatible second provider (any vendor with a
+    # /v1/chat/completions endpoint). Set all three in .env; the Doctor
+    # pool then shares load between Groq and this provider automatically.
+    llm_api_key_2: str = ""
+    llm_base_url_2: str = ""
+    llm_model_2: str = ""
+    llm_fallback_model_2: str = ""
+    llm_provider_name_2: str = "provider-2"
     doctor_llm_provider: str = "auto"
     # Optional TypeScript AI Deployment Doctor service.
     doctor_url: str = "http://127.0.0.1:8010"
@@ -194,7 +205,9 @@ class Settings(BaseSettings):
     execution_diagnostic_log_lines: int = 40
 
     @field_validator("groq_model", "groq_fallback_model", "kimi_model",
-                     "kimi_fallback_model", "doctor_url", mode="after")
+                     "kimi_fallback_model", "doctor_url", "llm_model_2",
+                     "llm_fallback_model_2", "llm_base_url_2",
+                     "groq_base_url", "kimi_base_url", mode="after")
     @classmethod
     def _repair_glued_env_values(cls, value: str) -> str:
         return str(_unglue_env_value(value) or "")

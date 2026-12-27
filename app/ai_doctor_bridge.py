@@ -64,35 +64,47 @@ def doctor_unavailable_detail(exc: Exception, doctor_url: str) -> str:
 
 
 def doctor_mode(settings=None) -> dict:
-    """Honest Doctor mode: deterministic vs LLM, and which provider.
+    """Honest Doctor mode + provider pool (names/models only, never keys).
 
-    No LLM key is ever required. Without GROQ_API_KEY/KIMI_API_KEY (or with
-    DOCTOR_LLM_PROVIDER=deterministic) the Doctor runs fully in
-    deterministic mode - known-signature classification plus approved
-    remediations - and must never escalate solely for a missing LLM.
-    Auto prefers Groq (the configured stack), then Kimi. Never returns a key.
+    No LLM key is ever required: with none configured the Doctor runs
+    fully deterministic. With several APIs configured (Groq main +
+    fallback, a generic OpenAI-compatible provider-2, Kimi) the Doctor
+    distributes diagnosis load across all of them round-robin with
+    automatic failover, so no single API carries all the pressure.
     """
     settings = settings or get_settings()
-    provider = str(getattr(settings, "doctor_llm_provider", "auto") or "auto").strip().lower()
-    groq_key = str(getattr(settings, "groq_api_key", "") or "").strip()
-    kimi_key = str(getattr(settings, "kimi_api_key", "") or "").strip()
-    chosen = ""
-    if provider == "groq" and groq_key:
-        chosen = "groq"
-    elif provider == "kimi" and kimi_key:
-        chosen = "kimi"
-    elif provider in {"auto", ""}:
-        chosen = "groq" if groq_key else "kimi" if kimi_key else ""
-    if not chosen:
-        return {"mode": "deterministic", "provider": "none", "model": "",
-                "llm_configured": False}
     try:
         from .config import _unglue_env_value as _unglue
     except ImportError:
         from config import _unglue_env_value as _unglue  # type: ignore
-    model = str(_unglue(settings.groq_model if chosen == "groq" else settings.kimi_model) or "")
-    return {"mode": "llm", "provider": chosen, "model": model,
-            "llm_configured": True}
+    provider = str(getattr(settings, "doctor_llm_provider", "auto") or "auto").strip().lower()
+    if provider in {"deterministic", "none", "off"}:
+        return {"mode": "deterministic", "provider": "none", "model": "",
+                "llm_configured": False, "providers": []}
+    pool: list[dict] = []
+    def add(name, kind, key, model):
+        if str(key or "").strip() and str(_unglue(model) or "").strip():
+            pool.append({"name": name, "provider": kind,
+                         "model": str(_unglue(model)).strip(), "healthy": True})
+    if provider in {"auto", "", "groq"}:
+        add("groq", "groq", getattr(settings, "groq_api_key", ""),
+            getattr(settings, "groq_model", "openai/gpt-oss-120b"))
+        add("groq-fallback", "groq", getattr(settings, "groq_api_key_fallback", ""),
+            getattr(settings, "groq_model", "openai/gpt-oss-120b"))
+    if provider in {"auto", "", "llm2", "openai-compatible"}:
+        if str(getattr(settings, "llm_base_url_2", "") or "").strip():
+            add(str(getattr(settings, "llm_provider_name_2", "") or "provider-2"),
+                "openai-compatible", getattr(settings, "llm_api_key_2", ""),
+                getattr(settings, "llm_model_2", ""))
+    if provider in {"auto", "", "kimi"}:
+        add("kimi", "kimi", getattr(settings, "kimi_api_key", ""),
+            getattr(settings, "kimi_model", "kimi-k3"))
+    if not pool:
+        return {"mode": "deterministic", "provider": "none", "model": "",
+                "llm_configured": False, "providers": []}
+    return {"mode": "llm", "provider": pool[0]["name"],
+            "model": pool[0]["model"], "llm_configured": True,
+            "providers": pool}
 
 
 def doctor_mode_detail() -> str:
@@ -100,7 +112,10 @@ def doctor_mode_detail() -> str:
     if mode["mode"] == "deterministic":
         return ("AI Doctor started in deterministic mode (no LLM key configured; "
                 "known-signature diagnosis and approved fixes still apply)")
-    return f"AI Doctor started in LLM mode via {mode['provider']} ({mode['model']})"
+    names = ", ".join(f"{p['name']} ({p['model']})" for p in mode["providers"])
+    return (f"AI Doctor started in LLM mode via {names}; diagnosis load is "
+            "distributed across all configured APIs with automatic failover")
+
 
 
 def _post_json(url: str, payload: dict, timeout: float = 8.0, attempts: int = 3) -> dict:

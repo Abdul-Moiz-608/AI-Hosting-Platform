@@ -668,3 +668,33 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
   link, dedupe, selection rejections create nothing, valid selection
   summary, duplicate gate, history cleanup). Suite: 390 Python +
   77 Doctor passing; node --check + ID cross-check clean.
+
+## 2026-12-27 Install-dependencies evidence + multi-API Doctor pool
+- Root cause: INSTALL_DEPENDENCIES failure classified UNKNOWN with manual
+  retry instruction; diagnostics collected only for service steps, so the
+  step's own log (named in the message) was never read.
+- collect_step_diagnostics: every failed step now reads its step-log tail,
+  kernel OOM lines and resource snapshot (approved read-only) BEFORE
+  classifying. New approved REPAIR_DEPENDENCY_INSTALL modes:
+  legacy-peer-deps, clean-cache, registry-retry (alternate registry),
+  lockfile-fallback (--package-lock=false, lockfile never mutated),
+  low-memory, pip-retry; plus native build toolchain install, Node
+  version provisioning, ADD_SWAP/CLEAN_DISK. Vanished/stalled install
+  retries in low-memory mode with fresh resume budget; heartbeat lines
+  keep long installs visibly alive. UNKNOWN never instructs manual retry.
+- Provider pool: GROQ_API_KEY + GROQ_API_KEY_FALLBACK + generic
+  OpenAI-compatible LLM_API_KEY_2/LLM_BASE_URL_2/LLM_MODEL_2 + Kimi.
+  Round-robin (LRU) distribution, failover + cooldown on
+  401/403/429/5xx/timeout, dashboard status names/models/health only.
+  Deterministic Doctor fully capable with zero keys.
+- Keys: GitHub Actions secrets cannot reach local VS Code runs (Actions
+  only). start.ps1/start.sh prompt ONCE with hidden input for missing
+  keys (Enter skips), write local .env automatically, never echo/log;
+  OS/VS Code terminal env vars picked up automatically; later runs silent.
+- Glued DOCTOR_URL: unglue at config validators + doctor_mode/detail +
+  TS env loader; detail string fixed.
+- Proof: tests/test_install_doctor_pool.py (14: peer-deps/cache/registry/
+  lockfile/vanished/OOM simulated through run_plan — log read, fix applied,
+  deployment completes) + ai-deployment-doctor/tests/provider-pool.test.ts
+  (rotation, 429 failover+cooldown, mocked endpoints). Suites: 404 Python
+  + 80 Doctor passing.
