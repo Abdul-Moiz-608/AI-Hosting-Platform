@@ -319,6 +319,7 @@ mobileMenuBtn.addEventListener('click', () => {
 const PAGES = {
   dashboard: document.querySelector('#page-home'),
   servers:   document.querySelector('#page-servers'),
+  history:   document.querySelector('#page-history'),
   deploy:    document.querySelector('#page-deploy'),
   docs:      document.querySelector('#page-docs'),
   login:     document.querySelector('#page-login'),
@@ -365,6 +366,7 @@ function navigate(route) {
 
   // Page-specific init
   if (route === 'servers') loadServers();
+  if (route === 'history') loadProjects();
   if (route === 'dashboard') { loadTunnelStatusHome(); loadDashboard(); }
 
   refreshIcons();
@@ -990,14 +992,14 @@ let knownServerHosts = []; // from GET /api/servers, for the IP-history dropdown
 async function loadProjects() {
   const list = document.querySelector('#project-list');
   const historyList = document.querySelector('#history-list');
-  if (!list) return;
+  if (!list && !historyList) return;
   try {
     const res = await fetchWithTimeout('/api/projects?verify=true', {}, 30000);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(apiErrorMessage(data, 'Could not load projects.'));
     const deployed = Array.isArray(data.deployed) ? data.deployed : [];
     const history = Array.isArray(data.history) ? data.history : [];
-    list.innerHTML = deployed.length ? deployed.map(pr => `
+    if (list) list.innerHTML = deployed.length ? deployed.map(pr => `
       <article class="server-card">
         <div class="server-name">${escapeHtml(pr.name)}</div>
         <div class="server-host">${escapeHtml(pr.repository_url || '')}</div>
@@ -1033,8 +1035,8 @@ async function loadProjects() {
         : '<p class="dash-empty">No failed or stale deployment attempts.</p>';
     }
   } catch (e) {
-    list.innerHTML = `<p class="dash-empty">Could not load projects: ${escapeHtml(e.message)}</p>`;
-    if (historyList) historyList.innerHTML = '';
+    if (list) list.innerHTML = `<p class="dash-empty">Could not load projects: ${escapeHtml(e.message)}</p>`;
+    if (historyList) historyList.innerHTML = `<p class="dash-empty">Could not load history: ${escapeHtml(e.message)}</p>`;
   }
 }
 document.querySelector('#projects-refresh')?.addEventListener('click', loadProjects);
@@ -1150,6 +1152,10 @@ async function loadServers() {
               ${ready ? '<i data-lucide="arrow-right"></i></button>' : '</span>'}
             </div>
             <div class="server-facts">
+              <span class="fact-chip">Provider · ${escapeHtml(s.provider_label || 'Other / BYO VPS')}</span>
+              <span class="fact-chip">SSH port · ${s.ssh_port}</span>
+              ${(facts.city || facts.country) ? `<span class="fact-chip">Location · ${escapeHtml([facts.city, facts.country].filter(Boolean).join(', '))}</span>` : ''}
+              ${facts.asn ? `<span class="fact-chip">ASN · AS${escapeHtml(facts.asn)}</span>` : ''}
               <span class="fact-chip">OS · ${escapeHtml(facts.os || '—')}</span>
               <span class="fact-chip">RAM · ${facts.ram_mb ? `${facts.ram_mb} MB` : '—'}</span>
               <span class="fact-chip">CPU · —</span>
@@ -1157,7 +1163,7 @@ async function loadServers() {
               <span class="fact-chip">Latency · —</span>
             </div>
             <div class="server-host" style="margin-top:12px;">
-              Last heartbeat · ${lastSeen ? relativeTime(lastSeen) : 'Not yet reported'}
+              Last heartbeat · ${lastSeen ? relativeTime(lastSeen) : 'Not yet reported'}${s.created_at ? ` · Registered ${relativeTime(s.created_at)}` : ''}
             </div>
             ${hostCounts[`${String(s.host || '').trim().toLowerCase()}:${s.ssh_port}`] > 1
               ? `<div class="server-duplicate-note"><i data-lucide="copy"></i><span>Duplicate registration — this host is registered more than once. Reconnect the one you want to keep, then Remove the extra.</span></div>` : ''}

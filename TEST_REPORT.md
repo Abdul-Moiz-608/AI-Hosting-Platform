@@ -722,3 +722,17 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
 - Proof: tests/test_detached_reattach.py (13) + tests/test_long_step_evidence_memory.py
   (11); slow-install E2E >2min with simulated SSH observer drop completes
   without resume. Suites: 428 Python + 80 Doctor passing.
+
+## History tab / Servers page reorganization (2026-12-27, frontend only)
+- New History navbar tab (Dashboard / Deploy / Servers / History /
+  Documentation, desktop + mobile drawer + footer, active state) with its
+  own page holding Deployment history (list, Clear failed history, Delete
+  entry — controls/logic unchanged, moved only).
+- Servers page no longer contains history; it shows connected and
+  previously connected servers first (provider, host, SSH port, location/ASN
+  when reported, OS/RAM/disk, status, last heartbeat, registered date,
+  Reconnect/Disconnect/Remove, tunnel Restart/Stop), then Deployed projects
+  with live links and start/stop/restart/redeploy/logs/health/delete controls.
+- No backend logic/flow/config changed. Proof: node --check clean, ID
+  cross-check 190 HTML IDs / 164 JS refs / zero missing, no duplicate IDs,
+  frontend structure harness 14/14, suites 428 Python + 80 Doctor passing.

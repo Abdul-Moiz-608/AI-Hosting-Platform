@@ -30,6 +30,7 @@
         <a class="nav-link" href="#dashboard" data-route="dashboard"><i data-lucide="layout-dashboard"></i>Dashboard</a>
         <a class="nav-link" href="#deploy" data-route="deploy"><i data-lucide="rocket"></i>Deploy</a>
         <a class="nav-link" href="#servers" data-route="servers"><i data-lucide="server"></i>Servers</a>
+        <a class="nav-link" href="#history" data-route="history"><i data-lucide="history"></i>History</a>
         <a class="nav-link" href="#docs" data-route="docs"><i data-lucide="book-open"></i>Documentation</a>
       </div>
       <div class="nav-actions">
@@ -44,6 +45,7 @@
       <a class="mobile-nav-link" href="#dashboard" data-route="dashboard">Dashboard</a>
       <a class="mobile-nav-link" href="#deploy" data-route="deploy">Deploy</a>
       <a class="mobile-nav-link" href="#servers" data-route="servers">Servers</a>
+      <a class="mobile-nav-link" href="#history" data-route="history">History</a>
       <a class="mobile-nav-link" href="#docs" data-route="docs">Documentation</a>
       <button class="mobile-nav-link mobile-logout" id="logout-btn-mobile" type="button">Log out</button>
     </div>
@@ -271,24 +273,19 @@
         <!-- Server list -->
         <div class="server-list-wrap">
           <div class="server-list-header">
-            <span class="list-label">Connected servers</span>
+            <span class="list-label">Connected &amp; previously connected servers</span>
             <span class="server-count-badge" id="server-count">—</span>
           </div>
-          <div class="server-list-header" style="margin-top:28px;">
-            <span class="list-label">Deployed projects — verified live, each isolated with own port &amp; link</span>
-            <button class="button button-ghost button-sm" type="button" id="projects-refresh"><span>Refresh health</span></button>
-          </div>
-          <div id="project-list" class="server-grid"><p class="dash-empty">Loading projects…</p></div>
-          <div class="server-list-header" style="margin-top:28px;">
-            <span class="list-label">Deployment history — failed or stale attempts, not live</span>
-            <button class="button button-ghost button-sm" type="button" id="history-clear-failed"><span>Clear failed history</span></button>
-          </div>
-          <div id="history-list" class="server-grid"><p class="dash-empty">Loading history…</p></div>
-          <pre id="project-output" class="d-none" style="white-space:pre-wrap;max-height:300px;overflow:auto;"></pre>
           <div id="server-list" class="server-grid">
             <div class="skeleton-server glass-card"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div>
             <div class="skeleton-server glass-card"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div>
           </div>
+          <div class="server-list-header" style="margin-top:28px;">
+            <span class="list-label">Deployed projects on your servers — verified live, each isolated with own port &amp; link</span>
+            <button class="button button-ghost button-sm" type="button" id="projects-refresh"><span>Refresh health</span></button>
+          </div>
+          <div id="project-list" class="server-grid"><p class="dash-empty">Loading projects…</p></div>
+          <pre id="project-output" class="d-none" style="white-space:pre-wrap;max-height:300px;overflow:auto;"></pre>
         </div>
       </div>
 
@@ -803,6 +800,26 @@
   </main>
 
 
+
+  <!-- ═══════════════════════════════ PAGE: HISTORY ═══════════════════════════════ -->
+  <main id="page-history" class="page page-history d-none">
+    <div class="container-wide page-shell">
+      <header class="page-header">
+        <div>
+          <div class="page-kicker"><i data-lucide="history"></i> Deployment record</div>
+          <h1 class="page-title">History</h1>
+          <p class="page-desc">Failed or stale deployment attempts, kept for the record. Nothing here is live — verified live projects stay on the Servers page with their links and controls.</p>
+        </div>
+        <span class="secure-label glass-card"><i data-lucide="scroll-text"></i> History entries never touch your servers</span>
+      </header>
+      <div class="server-list-header">
+        <span class="list-label">Deployment history — failed or stale attempts, not live</span>
+        <button class="button button-ghost button-sm" type="button" id="history-clear-failed"><span>Clear failed history</span></button>
+      </div>
+      <div id="history-list" class="server-grid"><p class="dash-empty">Loading history…</p></div>
+    </div>
+  </main>
+
   <!-- ═══════════════════════════════ PAGE: DOCUMENTATION ═══════════════════════════════ -->
   <main id="page-docs" class="page page-docs d-none">
     <div class="container-wide page-shell">
@@ -893,6 +910,7 @@
         <a href="#dashboard" data-route="dashboard">Dashboard</a>
         <a href="#deploy" data-route="deploy">Deploy</a>
         <a href="#servers" data-route="servers">Servers</a>
+        <a href="#history" data-route="history">History</a>
         <a href="#docs" data-route="docs">Documentation</a>
       </nav>
       <span class="footer-note">Native deployment to your own server · Docker coming soon</span>

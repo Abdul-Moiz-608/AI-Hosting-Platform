@@ -3135,3 +3135,10 @@ body.is-locked .topbar,body.is-locked .site-footer{display:none}
 .selection-summary{font-size:.85rem;line-height:1.55;opacity:.92;margin:10px 0}
 .selection-confirm{display:flex;gap:10px;align-items:flex-start;margin:10px 0 16px;cursor:pointer;font-size:.9rem}
 .server-card.is-history{opacity:.82}
+
+/* History page (deployment record, moved off Servers) */
+.page-history .server-grid { margin-top: 18px; }
+.page-history .server-card.is-history { border-style: dashed; }
+@media (prefers-reduced-motion: reduce) {
+  .page-history .server-card { animation: none; transition: none; }
+}
