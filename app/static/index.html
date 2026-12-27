@@ -416,38 +416,29 @@
           <div id="repository-flags" class="repo-flags"></div>
         </article>
 
-        <!-- Deployment method selection -->
+        <!-- Compact deploy bar: repo selection is the explicit choice.
+             Branch defaults to the repo default; the READY server is
+             auto-selected. Native is implicit; Docker is Coming Soon. -->
         <section id="deployment-selection" class="deployment-selection-card mt-4 d-none">
-          <div class="selection-header">
-            <div>
-              <div class="section-kicker"><i data-lucide="route"></i> Deployment method</div>
-              <h3>Choose deployment method</h3>
-              <p>Select how you want to deploy this repository</p>
-            </div>
-          </div>
           <div class="selection-fields">
             <div class="field-group">
-              <label for="deploy-branch">Branch to deploy</label>
+              <label for="deploy-branch">Branch</label>
               <input id="deploy-branch" name="branch" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="main">
             </div>
             <div class="field-group">
-              <label for="deploy-server">Target server</label>
+              <label for="deploy-server">Server</label>
               <select id="deploy-server" name="server_id" required>
                 <option value="">Select a connected server…</option>
               </select>
             </div>
           </div>
           <div id="selection-summary" class="selection-summary" aria-live="polite"></div>
-          <label class="selection-confirm">
-            <input type="checkbox" id="selection-confirmed">
-            <span>I confirm deploying exactly this repository and branch to this server.</span>
-          </label>
           <div class="deployment-options">
-            <button class="deployment-option" data-strategy="native">
-              <div class="option-icon"><i data-lucide="server-cog"></i></div>
+            <button class="deployment-option" id="deploy-now" data-strategy="native">
+              <div class="option-icon"><i data-lucide="rocket"></i></div>
               <div class="option-content">
-                <h4>Native</h4>
-                <p>Deploy directly on your server with systemd services</p>
+                <h4>Deploy now</h4>
+                <p>Native deployment on your server — analysis, Doctor fixes and live link are automatic</p>
               </div>
               <div class="option-badge">Recommended</div>
             </button>
@@ -459,18 +450,10 @@
               </div>
               <div class="option-badge disabled-badge">Coming Soon</div>
             </button>
-            <button class="deployment-option disabled" disabled>
-              <div class="option-icon"><i data-lucide="cloud-cog"></i></div>
-              <div class="option-content">
-                <h4>PaaS</h4>
-                <p>Platform-as-a-Service deployment </p>
-              </div>
-              <div class="option-badge disabled-badge">Coming Soon</div>
-            </button>
           </div>
         </section>
 
-            <p class="wizard-hint" id="wizard-repo-hint"><i data-lucide="info"></i> Validate the repository, then choose <strong>Native</strong> to move to analysis. Docker is coming soon.</p>
+            <p class="wizard-hint" id="wizard-repo-hint"><i data-lucide="info"></i> Validate the repository, then click <strong>Deploy now</strong>. Only this selected repository will be deployed.</p>
           </section>
           <section class="wizard-panel" data-wizard-panel="2" aria-label="Step 2: Analysis and plan" hidden>
         <article id="deployment-result" class="repository-card mt-3 d-none">

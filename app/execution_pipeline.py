@@ -281,7 +281,13 @@ def execute_run(run_id: str) -> None:
 
         # ── SSH session ───────────────────────────────────────────────────
         try:
-            session = connect(server)
+            session = connect(server, on_retry=lambda attempt, exc: emit(
+                run_id, "doctor.fixing",
+                f"SSH session timed out ({exc}); AI Doctor is reconnecting "
+                f"(attempt {attempt + 1}) — deployment continues automatically.",
+                phase=RunPhase.CAPABILITY.value, level=EventLevel.WARN,
+                data={"stage": "ssh", "attempt": attempt + 1},
+            ))
         except HostKeyMismatch as exc:
             # A changed host key stops the deployment; it is never a warning.
             emit(run_id, "ssh.host_key_rejected", str(exc), phase=RunPhase.CAPABILITY.value,

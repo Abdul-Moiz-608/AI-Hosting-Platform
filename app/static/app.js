@@ -1764,7 +1764,7 @@ document.querySelectorAll('.copy').forEach(button => {
    DEPLOY PAGE — Repository validation & deployment
    (Original logic — preserved exactly)
 ═══════════════════════════════════════════════════════════════ */
-/* ── Strict deployment selection: repo + branch + server + confirm ── */
+/* ── Deployment selection: repo + branch + auto-selected READY server ── */
 let deployServers = [];
 let repositoryMetadata = null;
 function populateDeployServers(servers) {
@@ -1779,6 +1779,10 @@ function populateDeployServers(servers) {
       return `<option value="${escapeHtml(s.id)}" ${ready ? '' : 'disabled'}>${escapeHtml(s.label || s.host)} · ${escapeHtml(s.host)} · ${escapeHtml(status)}${ready ? '' : ' (not connected)'}</option>`;
     }).join('');
   if (current && deployServers.some(s => s.id === current)) select.value = current;
+  if (!select.value) {
+    const ready = deployServers.find(s => (s.connection_status || s.status) === 'READY');
+    if (ready) select.value = ready.id;
+  }
   updateSelectionSummary();
 }
 function selectedDeployment() {
@@ -1788,7 +1792,7 @@ function selectedDeployment() {
     repository: repositoryMetadata,
     branch: (document.querySelector('#deploy-branch')?.value || '').trim(),
     server,
-    confirmed: Boolean(document.querySelector('#selection-confirmed')?.checked),
+    confirmed: true, /* Deploy click is the explicit confirmation */
   };
 }
 function updateSelectionSummary() {
@@ -1796,15 +1800,11 @@ function updateSelectionSummary() {
   if (!box) return;
   const sel = selectedDeployment();
   if (!sel.repository?.url) { box.textContent = ''; return; }
-  box.innerHTML =
-    `<strong>Deployment summary</strong><br>` +
-    `Repository: ${escapeHtml(sel.repository.owner)}/${escapeHtml(sel.repository.repo)}<br>` +
-    `Branch: ${escapeHtml(sel.branch || sel.repository.default_branch || '—')}<br>` +
-    `Target server: ${sel.server ? `${escapeHtml(sel.server.label || sel.server.host)} (${escapeHtml(sel.server.host)})` : 'not selected'}<br>` +
-    `Port: auto-allocated at plan time (existing project port is reused on redeploy). ` +
-    `Only this selected repository will be deployed.`;
+  box.textContent = sel.server
+    ? `Deploying ${sel.repository.owner}/${sel.repository.repo} (${sel.branch || sel.repository.default_branch || 'default branch'}) to ${sel.server.label || sel.server.host} (${sel.server.host}). Only this repository will be deployed.`
+    : 'Connect a server first — it will be selected automatically when READY.';
 }
-['#deploy-branch', '#deploy-server', '#selection-confirmed'].forEach(sel =>
+['#deploy-branch', '#deploy-server'].forEach(sel =>
   document.querySelector(sel)?.addEventListener('change', updateSelectionSummary));
 document.querySelector('#deploy-branch')?.addEventListener('input', updateSelectionSummary);
 
@@ -1834,8 +1834,6 @@ repositoryForm.addEventListener('submit', async event => {
   document.querySelector('#deployment-result').classList.add('d-none');
   document.querySelector('#repository-loading').classList.add('d-none');
   repositoryMetadata = null;
-  const confirmBox = document.querySelector('#selection-confirmed');
-  if (confirmBox) confirmBox.checked = false;
   setButtonLoading(button, 'Checking…', true);
 
   try {
@@ -2115,11 +2113,6 @@ async function startDeployment(strategy, optionButton) {
   if (!selection.server) {
     showToast('Select the target server for this deployment.', 'circle-alert');
     document.querySelector('#deploy-server')?.focus();
-    return;
-  }
-  if (!selection.confirmed) {
-    showToast('Confirm the deployment summary before deploying.', 'circle-alert');
-    document.querySelector('#selection-confirmed')?.focus();
     return;
   }
   const result   = document.querySelector('#job-result');

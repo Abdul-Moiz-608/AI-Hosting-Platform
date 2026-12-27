@@ -184,7 +184,7 @@ def _check(
 
 
 def _exists(session: Session, path: str) -> bool:
-    return session.run(f"test -e {quote(path)}", timeout=30).ok
+    return session.run(f"test -e {quote(path)}", timeout=120).ok
 
 
 def _has_file(session: Session, release: str, *names: str) -> str:
@@ -340,7 +340,7 @@ def _validate_typescript(session: Session, release: str, lockfile: str, timeout:
         "test -f tsconfig.json || find . -maxdepth 5 "
         "\\( -name '*.ts' -o -name '*.tsx' \\) -not -path './node_modules/*' -print -quit | grep -q ."
     )
-    present = session.run(f"cd {quote(release)} && ({source_probe})", timeout=30)
+    present = session.run(f"cd {quote(release)} && ({source_probe})", timeout=120)
     if not present.ok:
         return []
 
@@ -349,7 +349,7 @@ def _validate_typescript(session: Session, release: str, lockfile: str, timeout:
         'process.stdout.write(scripts.typecheck ? "typecheck" : '
         '(scripts["type-check"] ? "type-check" : ""))'
     )
-    script = session.run(f"cd {quote(release)} && node -e {quote(script_probe)}", timeout=30).output.strip()
+    script = session.run(f"cd {quote(release)} && node -e {quote(script_probe)}", timeout=120).output.strip()
     manager = "pnpm" if lockfile == "pnpm-lock.yaml" else "yarn" if lockfile == "yarn.lock" else "npm"
     if script:
         command = f"{manager} run {quote(script)}"
@@ -483,7 +483,7 @@ def _validate_env_requirements(session: Session, release: str, detection: dict, 
         return [_check("env_vars", "Required environment variables", True, skipped=True,
                        detail="This project declares no required environment variables.", blocking=False)]
     present = session.run(
-        f"if [ -f {quote(env_file)} ]; then cut -d= -f1 {quote(env_file)} | tr -d ' '; fi", timeout=30,
+        f"if [ -f {quote(env_file)} ]; then cut -d= -f1 {quote(env_file)} | tr -d ' '; fi", timeout=120,
     )
     defined = {line.strip() for line in present.stdout.splitlines() if line.strip()}
     missing = [name for name in required if name not in defined]
@@ -518,7 +518,7 @@ def _validate_start_command(session: Session, release: str, detection: dict) -> 
     found = session.run(
         f"cd {quote(release)} && command -v {quote(binary)} >/dev/null 2>&1 "
         f"|| test -x {quote(binary)} || test -f {quote(binary)}",
-        timeout=30,
+        timeout=120,
     )
     return [_check(
         "start_cmd", "Start command resolves", found.ok, "",

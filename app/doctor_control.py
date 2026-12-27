@@ -352,10 +352,10 @@ def health(db, job_id: str, server_id: str | None = None, run_id: str | None = N
     session = connect(server)
     try:
         service_probe = f"systemctl is-active {shlex.quote(service)}" if service and "DOCKER" not in strategy else f"docker inspect -f '{{{{.State.Running}}}}' {shlex.quote(container)}"
-        process_ok = session.run(service_probe, timeout=30, privileged=True).ok
-        port_ok = bool(port and session.run(f"(ss -H -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE '[:.]{port}\\b'", timeout=30, privileged=True).ok)
+        process_ok = session.run(service_probe, timeout=120, privileged=True).ok
+        port_ok = bool(port and session.run(f"(ss -H -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -qE '[:.]{port}\\b'", timeout=120, privileged=True).ok)
         health_url = f"http://127.0.0.1:{port}{str(resources.get('health_check_path') or '/') }"
-        local_ok = bool(port and session.run(f"curl -fsS -m 5 -o /dev/null {shlex.quote(health_url)}", timeout=30, privileged=False).ok)
+        local_ok = bool(port and session.run(f"curl -fsS -m 5 -o /dev/null {shlex.quote(health_url)}", timeout=120, privileged=False).ok)
     finally:
         session.close()
     public_ok = True

@@ -204,9 +204,7 @@ class Session:
         for attempt in range(1, max(1, attempts) + 1):
             try:
                 return self.run(command, timeout=timeout, privileged=privileged)
-            except CommandTimeout:
-                raise
-            except Exception as exc:  # A dropped channel, a closed transport, EOF.
+            except Exception as exc:  # Timeout, dropped channel, closed transport, EOF.
                 last = exc
                 if attempt >= max(1, attempts):
                     break
@@ -841,7 +839,7 @@ def _open_client(server, timeout: int) -> tuple[object, str, str]:
     )
 
 
-def connect(server, timeout: int | None = None) -> Session:
+def connect(server, timeout: int | None = None, on_retry=None, attempts: int = 3) -> Session:
     """Open and verify an SSH session to ``server``.
 
     Host key handling is trust-on-first-use with pinning: when the server record
@@ -867,6 +865,41 @@ def connect(server, timeout: int | None = None) -> Session:
     timeout = timeout or settings.execution_ssh_connect_timeout_seconds
     trusted = (getattr(server, "host_key_fingerprint", "") or "").strip()
 
+    # A slow handshake/identity probe (busy server, first-boot apt locks,
+    # network blip) must never kill the deployment on the first timeout:
+    # retry the whole verified connect with backoff, reporting each retry
+    # so the UI can show Doctor fixing/verifying instead of a failure.
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            return _connect_once(server, timeout, trusted)
+        except HostKeyMismatch:
+            raise
+        except (CommandTimeout, TransportError) as exc:
+            last_error = exc
+            # Key/auth/sudo problems do not heal by retrying.
+            message = str(exc).lower()
+            if any(marker in message for marker in (
+                "rejected by every candidate", "passwordless sudo",
+                "could not be decrypted", "not a usable openssh",
+            )):
+                raise
+            if attempt >= max(1, attempts):
+                break
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, exc)
+                except Exception:
+                    logger.debug("connect on_retry callback failed", exc_info=True)
+            time.sleep(min(10.0, 2.0 * attempt))
+    raise TransportError(
+        f"Could not establish a verified SSH session to {server.host}:{server.ssh_port} "
+        f"after {max(1, attempts)} attempts: {last_error} "
+        "Confirm the server is running and the SSH port is open, then retry."
+    ) from last_error
+
+
+def _connect_once(server, timeout: int, trusted: str) -> Session:
     client, user, fingerprint = _open_client(server, timeout)
     session = Session(
         host=server.host, port=server.ssh_port, user=user, client=client,
@@ -875,11 +908,11 @@ def connect(server, timeout: int | None = None) -> Session:
         # path, so a dropped network costs a reconnect and never the deployment.
         reopen=lambda: _open_client(server, timeout)[0],
     )
-    whoami = session.run("id -un", timeout=30, privileged=False)
+    whoami = session.run("id -un", timeout=120, privileged=False)
     identity = whoami.stdout.strip() or user
     session.needs_sudo = identity != "root"
     if session.needs_sudo:
-        probe = session.run("sudo -n true", timeout=30, privileged=False)
+        probe = session.run("sudo -n true", timeout=120, privileged=False)
         session.sudo_available = probe.ok
         if not probe.ok:
             session.close()

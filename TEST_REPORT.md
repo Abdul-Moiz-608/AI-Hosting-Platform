@@ -741,3 +741,9 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
 ## Tunnel reliability (2026-12-27)
 
 Pinggy free tier now uses explicit `free@a.pinggy.io` with BatchMode/password-auth disabled and stdin DEVNULL (no `user@free.pinggy.io` password prompts); all SSH providers non-interactive, logs to `data/tunnel.log`. Health verification handles provider screening pages via LaunchForge content markers; bootstrap curls send `X-Pinggy-No-Screening`. Existing tunnel death requires two consecutive failed probes before restart (no flapping). DNS failures retry with backoff; serveo added; cloudflared auto-downloads into `data/bin`. New `tests/test_tunnel_reliability.py`.
+
+## 2026-12-27 — SSH 30s timeout retry + compact deploy bar
+- Root cause: identity/sudo probes after SSH connect used timeout=30 and raised CommandTimeout, which the pipeline did not catch -> bare "execution run stopped unexpectedly".
+- Fix: connect retries whole verified session 3x with backoff + Doctor fixing event; identity/probe timeouts 120s; SSH connect timeout 60s; run_resilient retries timeouts; auth/sudo/key failures not retried; exhaustion is a clear TransportError.
+- Frontend: "Choose deployment method" + summary + confirmation checkbox removed. Compact deploy bar: branch (repo default), server (READY auto-selected), Deploy now (Native implicit), Docker Coming Soon. Backend validation + duplicate gate unchanged.
+- Proof: tests/test_ssh_timeout_deploy_bar.py (5); 440 Python + 80 Doctor passing; node --check clean; ID cross-check zero missing.

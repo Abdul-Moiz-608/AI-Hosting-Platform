@@ -238,7 +238,7 @@ def write_runtime_env(
         f"chmod {mode:04o} {quote(env_path)} && "
         f"stat -c '%a %U %s' {quote(env_path)} 2>/dev/null || "
         f"stat -f '%Lp %Su %z' {quote(env_path)}",
-        timeout=30,
+        timeout=120,
     )
     observed = confirm.stdout.strip().split()
     observed_mode = observed[0] if observed else ""

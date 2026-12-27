@@ -143,7 +143,7 @@ class Settings(BaseSettings):
     # The bootstrap script installs the key for $SUDO_USER, which differs per
     # provider image, so the session is attempted against each name in order.
     execution_ssh_users: str = "root,ubuntu,debian,admin,ec2-user,opc,azureuser"
-    execution_ssh_connect_timeout_seconds: int = 20
+    execution_ssh_connect_timeout_seconds: int = 60
     execution_capability_timeout_seconds: int = 120
     # AI Doctor auto-remediation of capability blockers (missing pip/venv/
     # tools): bounded install timeout and bounded rounds, then it blocks

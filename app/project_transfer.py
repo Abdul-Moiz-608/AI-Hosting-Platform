@@ -393,7 +393,7 @@ def _read_marker(session: Session, release_directory: str) -> dict[str, Any] | N
     marker, transfer normally" from "could not check, transfer normally"
     for its warning message.
     """
-    result = session.run(f"cat {quote(_marker_path(release_directory))} 2>/dev/null", timeout=30)
+    result = session.run(f"cat {quote(_marker_path(release_directory))} 2>/dev/null", timeout=120)
     if not result.ok or not (result.stdout or "").strip():
         return None
     try:
