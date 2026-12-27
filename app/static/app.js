@@ -1034,6 +1034,7 @@ async function loadServers() {
             </div>
             ${hostCounts[`${String(s.host || '').trim().toLowerCase()}:${s.ssh_port}`] > 1
               ? `<div class="server-duplicate-note"><i data-lucide="copy"></i><span>Duplicate registration — this host is registered more than once. Reconnect the one you want to keep, then Remove the extra.</span></div>` : ''}
+            ${s.live_url ? `<div class="server-live-link"><span class="live-dot"></span><a href="${escapeHtml(s.live_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(s.live_url)}</a></div>` : ''}
             <div class="server-card-actions">
               ${ready ? `<button class="button button-ghost button-sm" type="button" data-server-action="disconnect" data-server-id="${s.id}"><i data-lucide="unplug"></i><span>Disconnect</span></button>` : ''}
               <button class="button button-ghost button-sm" type="button" data-server-action="reconnect" data-server-id="${s.id}" data-server-status="${escapeHtml(status)}" title="Issue a fresh bootstrap command for this server"><i data-lucide="plug-zap"></i><span>Reconnect</span></button>
@@ -3497,11 +3498,44 @@ function applyEvent(event) {
   }
 }
 
+
+/* ── Live link card (deployment success) ─────────────────────── */
+function renderLiveCard(run) {
+  const card = document.querySelector('#live-card');
+  if (!card) return;
+  const liveUrl = run && run.status === 'SUCCEEDED' ? (run.live_url || run.direct_url) : null;
+  if (!liveUrl) { card.classList.add('d-none'); return; }
+  const urlEl = document.querySelector('#live-card-url');
+  const openEl = document.querySelector('#live-card-open');
+  const secondary = document.querySelector('#live-card-secondary');
+  if (urlEl) { urlEl.href = liveUrl; urlEl.textContent = liveUrl; }
+  if (openEl) openEl.href = liveUrl;
+  const extras = [];
+  if (run.direct_url && run.direct_url !== liveUrl) extras.push(`Direct: ${run.direct_url}`);
+  if (run.health_url) extras.push(`Health: ${run.health_url}`);
+  if (secondary) {
+    secondary.textContent = extras.join('  ·  ');
+    secondary.classList.toggle('d-none', !extras.length);
+  }
+  card.dataset.liveUrl = liveUrl;
+  card.classList.remove('d-none');
+  refreshIcons();
+}
+document.addEventListener('click', async (event) => {
+  const copyBtn = event.target.closest('#live-card-copy');
+  if (!copyBtn) return;
+  const url = document.querySelector('#live-card')?.dataset.liveUrl;
+  if (!url) return;
+  try { await navigator.clipboard.writeText(url); showToast('Live link copied', 'copy'); }
+  catch { showToast(url, 'link'); }
+});
+
 /* ── Run state rendering (used for both restore and completion) ── */
 function renderRun(run) {
   if (!run) return false;
   activeRunId = run.run_id;
   showExecution();
+  renderLiveCard(run);
   /* Polling fallback for doctor state: an explicitly active repair on
      the payload (or one already showing from events) keeps the run
      "running" and suppresses the failure panel, even if the run

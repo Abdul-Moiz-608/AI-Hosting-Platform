@@ -145,6 +145,35 @@ def _health_path(detection: dict[str, Any],
     return _health_candidates(detection, existing_allocation)[0]
 
 
+def build_live_urls(host: str | None, resources: dict[str, Any] | None) -> dict[str, Any]:
+    """Public live URLs for a successful deployment.
+
+    Direct IP/host:port is always the reliable link. A reverse-proxy
+    domain is primary only when it is a real public domain (the default
+    ``*.apps.local`` name does not resolve publicly, so it is never
+    shown as the live link). Localhost/tunnel hosts are never used.
+    """
+    resources = resources or {}
+    host = str(host or "").strip().strip("[]")
+    port = resources.get("host_port")
+    if not host or host in {"localhost", "127.0.0.1", "::1"} or not isinstance(port, int) or not 1 <= port <= 65535:
+        return {"live_url": None, "direct_url": None, "public_url": None,
+                "health_url": None, "host": host or None, "port": port if isinstance(port,int) else None,
+                "health_path": _safe_health_path(resources.get("health_check_path")) or "/"}
+    display_host = f"[{host}]" if ":" in host else host
+    direct = f"http://{display_host}" + ("" if port == 80 else f":{port}")
+    proxy_host = str(resources.get("reverse_proxy_host") or "").strip().strip(".")
+    public = None
+    if proxy_host and "." in proxy_host and not proxy_host.endswith((".local", ".localhost", ".internal")):
+        public = f"https://{proxy_host}"
+    health_path = _safe_health_path(resources.get("health_check_path")) or "/"
+    primary = public or direct
+    health_url = primary + health_path if health_path != "/" else None
+    return {"live_url": primary, "direct_url": direct, "public_url": public,
+            "health_url": health_url, "host": host, "port": port,
+            "health_path": health_path}
+
+
 def assign_resources(
     repository_url: str,
     detection: dict[str, Any],

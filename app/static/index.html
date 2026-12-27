@@ -690,6 +690,21 @@
               <span id="doctor-repair-attempt" class="doctor-repair-attempt d-none"></span>
             </div>
 
+
+            <!-- Live link: shown on deployment success -->
+            <div id="live-card" class="live-card d-none" role="status" aria-live="polite">
+              <div class="live-card-icon"><i data-lucide="rocket"></i></div>
+              <div class="live-card-body">
+                <strong>Your project is live</strong>
+                <a id="live-card-url" class="live-card-url" href="#" target="_blank" rel="noopener noreferrer"></a>
+                <p id="live-card-secondary" class="live-card-secondary d-none"></p>
+              </div>
+              <div class="live-card-actions">
+                <a id="live-card-open" class="button button-primary button-sm" href="#" target="_blank" rel="noopener noreferrer"><i data-lucide="external-link"></i><span>Open</span></a>
+                <button id="live-card-copy" class="button button-ghost button-sm" type="button"><i data-lucide="copy"></i><span>Copy link</span></button>
+              </div>
+            </div>
+
             <!-- Gated stages, in execution order -->
             <ol id="exec-stages" class="exec-stages">
               <li class="exec-stage" data-stage="SSH">

@@ -624,3 +624,13 @@ local HTTP servers; real systemd E2E in this VM: service with no `/`
 but `/api/health` auto-discovered and healthy (live HTTP 200), service
 with only `/items` deployed with no-health-route warning (live HTTP
 200), test services cleaned up. Full suite counts in commit report.
+
+## Live link on deployment success (2026-12-27)
+
+Deployment success now surfaces the live URL (`http://<server-ip>:<host-port>`,
+public domain primary when a real domain is configured, health-path link when
+root 404s) in the run payload, done event, success card (Open/Copy), and
+server card. Computed from persisted server + plan, so an already-successful
+deployment shows its link without redeploying. Verified: 6 new tests in
+`tests/test_live_url.py`, API E2E with a succeeded run returning the live URL
+and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.

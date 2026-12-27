@@ -28,6 +28,7 @@ from sqlalchemy.exc import SQLAlchemyError
 try:
     from .capability_remediation import repair_validation_environment, scan_and_remediate
     from .capability_scanner import scan
+    from .deployment_resources import build_live_urls
     from .database import SessionLocal
     from .environment_stage import (
         describe_environment, diagnose_health, runtime_summary, validate_environment,
@@ -46,6 +47,7 @@ try:
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from capability_remediation import repair_validation_environment, scan_and_remediate
     from capability_scanner import scan
+    from deployment_resources import build_live_urls
     from database import SessionLocal
     from environment_stage import (
         describe_environment, diagnose_health, runtime_summary, validate_environment,
@@ -155,7 +157,7 @@ def latest_run_for_job(db, job_id: str) -> DeploymentRun | None:
     )
 
 
-def serialize_run(run: DeploymentRun) -> dict:
+def serialize_run(run: DeploymentRun, server: Server | None = None, plan: dict | None = None) -> dict:
     execution = run.execution if isinstance(run.execution, dict) else {}
     diagnostics = execution.get("diagnostics")
     if not diagnostics:
@@ -163,7 +165,14 @@ def serialize_run(run: DeploymentRun) -> dict:
         failed = next((step for step in steps
                        if isinstance(step, dict) and step.get("outcome") == "FAILED"), None)
         diagnostics = (failed or {}).get("diagnostics")
+    live = (build_live_urls(server.host if server else None,
+                            (plan or {}).get("resources") if isinstance(plan, dict) else None)
+            if run.status == RunStatus.SUCCEEDED.value else
+            {"live_url": None, "direct_url": None, "public_url": None,
+             "health_url": None, "host": server.host if server else None,
+             "port": None, "health_path": None})
     return {
+        **live,
         "run_id": run.id,
         "job_id": run.job_id,
         "server_id": run.server_id,
@@ -571,13 +580,16 @@ def execute_run(run_id: str) -> None:
 
         _save(db, run, phase=RunPhase.DONE.value, status=RunStatus.SUCCEEDED.value,
               finished_at=datetime.utcnow(), error=None)
+        live = build_live_urls(server.host, plan.get("resources"))
         emit(run_id, "done", (
             f"Deployment complete: {execution.completed_steps}/{execution.total_steps} steps finished. "
-            f"{transfer.total_files} project files are live from "
+            + (f"Your project is live at {live['live_url']}. " if live["live_url"] else "")
+            + f"{transfer.total_files} project files are live from "
             f"{(plan.get('resources') or {}).get('current_symlink') or 'the release directory'}."
             + (f" Runtime: {', '.join(f'{k} {v}' for k, v in sorted(execution.detected_runtime_version.items()))}."
                if execution.detected_runtime_version else "")
         ), phase=RunPhase.DONE.value, data={
+            **live,
             "host_port": (plan.get("resources") or {}).get("host_port"),
             "reverse_proxy_host": (plan.get("resources") or {}).get("reverse_proxy_host"),
             "detected_runtime_version": execution.detected_runtime_version,

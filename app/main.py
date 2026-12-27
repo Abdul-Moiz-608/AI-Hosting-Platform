@@ -30,6 +30,7 @@ try:
     from .tunnels import PinggyTunnel, PublicUrlHealth, TunnelError, TunnelManager, build_fallback_tunnel, check_public_url_health_with_retries
     from .provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from .provider_detection import detect_provider
+    from .deployment_resources import build_live_urls
     from .execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
     from .execution_transport import HostKeyMismatch, TransportError
     from .environment_stage import validate_environment
@@ -48,6 +49,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from tunnels import PinggyTunnel, PublicUrlHealth, TunnelError, TunnelManager, build_fallback_tunnel, check_public_url_health_with_retries
     from provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from provider_detection import detect_provider
+    from deployment_resources import build_live_urls
     from execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
     from execution_transport import HostKeyMismatch, TransportError
     from environment_stage import validate_environment
@@ -457,7 +459,26 @@ def normalized_strategy(strategy: str | None) -> str | None:
     return choice
 
 
-def serialize(server: Server) -> dict:
+
+def _live_for_run(db: Session, run) -> dict:
+    server = db.get(Server, run.server_id) if run else None
+    record = db.get(DeploymentPlanRecord, run.plan_id) if run and run.plan_id else None
+    return serialize_run(run, server, record.plan if record else None)
+
+
+def _live_for_server(db: Session, server: Server) -> dict | None:
+    run = (db.query(DeploymentRun)
+           .filter(DeploymentRun.server_id == server.id,
+                   DeploymentRun.status == "SUCCEEDED")
+           .order_by(DeploymentRun.created_at.desc()).first())
+    if not run:
+        return None
+    record = db.get(DeploymentPlanRecord, run.plan_id) if run.plan_id else None
+    live = build_live_urls(server.host, (record.plan or {}).get("resources") if record else None)
+    return live if live.get("live_url") else None
+
+
+def serialize(server: Server, live: dict | None = None) -> dict:
     tunnel = tunnel_status_payload()
     bootstrap = None
     if server.status == "AWAITING_BOOTSTRAP":
@@ -481,7 +502,11 @@ def serialize(server: Server) -> dict:
             ),
             "tunnel": tunnel,
         }
-    return {"id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "provider_label": PROVIDER_LABELS.get(server.resolved_provider or server.declared_provider or "", "Other / BYO VPS"), "created_at": server.created_at.isoformat(), "tunnel": tunnel, "bootstrap": bootstrap}
+    live = live or {}
+    return {"live_url": live.get("live_url"), "direct_url": live.get("direct_url"),
+            "public_url": live.get("public_url"), "health_url": live.get("health_url"),
+            "live_port": live.get("port"), "health_path": live.get("health_path"),
+            "id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "provider_label": PROVIDER_LABELS.get(server.resolved_provider or server.declared_provider or "", "Other / BYO VPS"), "created_at": server.created_at.isoformat(), "tunnel": tunnel, "bootstrap": bootstrap}
 
 
 def last_contact_at(server: Server) -> datetime | None:
@@ -900,7 +925,7 @@ def deployment_job_status(job_id: str, db: Session = Depends(get_db)):
         # The doctor can create the execution run after Gate 1 approval. Return
         # its identity here so a browser that did not click the manual execute
         # button can still attach to the live event stream.
-        "run": serialize_run(latest_run) if latest_run else None,
+        "run": _live_for_run(db, latest_run) if latest_run else None,
     }
 
 
@@ -1278,7 +1303,7 @@ def _start_run(db: Session, job_id: str, server_id: str | None) -> dict:
 
     start_in_background(run.id)
     logger.info("Deployment run %s started for job %s on server %s", run.id, job.id, server.id)
-    return serialize_run(run)
+    return _live_for_run(db, run)
 
 
 @app.post("/api/deployment-jobs/{job_id}/execute", status_code=202)
@@ -1358,7 +1383,7 @@ def deployment_run_status(run_id: str, after: int = 0, db: Session = Depends(get
     run = db.get(DeploymentRun, run_id)
     if not run:
         raise HTTPException(404, "Deployment run not found")
-    return {**serialize_run(run), "events": events_for_run(run_id, after)}
+    return {**_live_for_run(db, run), "events": events_for_run(run_id, after)}
 
 
 @app.get("/api/deployment-jobs/{job_id}/run")
@@ -1367,7 +1392,7 @@ def deployment_run_for_job(job_id: str, db: Session = Depends(get_db)):
     run = latest_run_for_job(db, job_id)
     if not run:
         raise HTTPException(404, "No deployment run exists for this job yet.")
-    return {**serialize_run(run), "events": events_for_run(run.id, 0)}
+    return {**_live_for_run(db, run), "events": events_for_run(run.id, 0)}
 
 
 @app.get("/api/deployment-runs/{run_id}/events")
@@ -1515,7 +1540,7 @@ def stop_tunnel():
 
 @app.get("/api/servers")
 def list_servers(db: Session = Depends(get_db)):
-    return [serialize(server) for server in db.query(Server).order_by(Server.created_at.desc()).all()]
+    return [serialize(server, _live_for_server(db, server)) for server in db.query(Server).order_by(Server.created_at.desc()).all()]
 
 
 def bootstrap_payload(server: Server, token: str, base_url: str, *, reused: bool = False) -> dict:

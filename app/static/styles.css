@@ -3115,3 +3115,15 @@ body.is-locked .topbar,body.is-locked .site-footer{display:none}
   background:color-mix(in srgb,var(--warning) 9%,transparent);color:var(--muted);
   font-size:.72rem;line-height:1.5}
 .server-duplicate-note svg{width:14px;height:14px;flex-shrink:0;margin-top:1px;color:var(--warning)}
+
+/* Live link success card */
+.live-card{display:flex;gap:16px;align-items:center;margin:18px 0;padding:20px;border-radius:18px;border:1px solid color-mix(in srgb,var(--success) 45%,transparent);background:linear-gradient(135deg,color-mix(in srgb,var(--success) 14%,transparent),color-mix(in srgb,var(--accent,#7c5cff) 12%,transparent));animation:liveCardIn .6s cubic-bezier(.2,.9,.25,1.2)}
+@keyframes liveCardIn{from{opacity:0;transform:translateY(14px) scale(.98)}to{opacity:1;transform:none}}
+.live-card-icon{font-size:28px;color:var(--success)}
+.live-card-body{flex:1;min-width:0}
+.live-card-body strong{font-size:1.15rem;display:block}
+.live-card-url{font-size:1.05rem;font-weight:700;word-break:break-all;color:var(--success)}
+.live-card-secondary{margin:6px 0 0;opacity:.8;font-size:.85rem;word-break:break-all}
+.live-card-actions{display:flex;gap:10px;flex-wrap:wrap}
+.server-live-link{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:600;word-break:break-all}
+@media (prefers-reduced-motion:reduce){.live-card{animation:none}}
