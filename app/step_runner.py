@@ -37,6 +37,7 @@ try:
     )
     from .doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
+        is_evidence_line, meaningful_error_line,
     )
     from .execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
@@ -61,6 +62,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     )
     from doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
+        is_evidence_line, meaningful_error_line,
     )
     from execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
@@ -417,6 +419,66 @@ def _java_dependencies() -> str:
     )
 
 
+def _node_memory_precheck() -> str:
+    """Memory pre-check that runs before every Node dependency install.
+
+    A small VPS (e.g. 1 GB Linode, no swap) OOM-kills ``npm ci`` mid-step:
+    the detached step simply vanishes with an empty log. So, before
+    installing: read MemTotal/SwapTotal from /proc/meminfo; on <2 GB RAM
+    with no swap, attempt the same approved swap creation as the ADD_SWAP
+    remediation (/swapfile.launchforge, 2G, fallocate/dd, mkswap, swapon)
+    inline — failure is non-fatal but logged clearly. Size the Node heap
+    to the box (50% of RAM, clamped 384-2048 MB) unless NODE_OPTIONS is
+    already set, instead of a fixed 1024 MB that alone can OOM a 1 GB
+    server. Point npm at a shared cache so retries/other apps reuse
+    downloads, and silence audit/fund/progress noise while keeping npm
+    error output visible (loglevel stays default). User code and the
+    lockfile are never mutated.
+    """
+    return (
+        "lf_mem_kb=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null); "
+        "lf_swap_kb=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null); "
+        "case \"$lf_mem_kb\" in ''|*[!0-9]*) lf_mem_kb=0;; esac; "
+        "case \"$lf_swap_kb\" in ''|*[!0-9]*) lf_swap_kb=0;; esac; "
+        "lf_ram_mb=$((lf_mem_kb / 1024)); lf_heap=0; lf_node_options_set=0; "
+        "echo \"[launchforge] install memory pre-check: RAM=${lf_ram_mb}MB "
+        "swap=$((lf_swap_kb / 1024))MB\"; "
+        "if [ \"$lf_mem_kb\" -gt 0 ] && [ \"$lf_mem_kb\" -lt 2097152 ] "
+        "&& [ \"$lf_swap_kb\" -eq 0 ]; then "
+        "echo '[launchforge] low RAM and no swap: attempting approved 2G swap "
+        "file /swapfile.launchforge before install'; "
+        "( if swapon --show=NAME --noheadings 2>/dev/null | grep -q .; then "
+        "echo '[launchforge] swap is already active'; exit 0; fi; "
+        "if [ ! -f /swapfile.launchforge ]; then "
+        "fallocate -l 2G /swapfile.launchforge 2>/dev/null || "
+        "dd if=/dev/zero of=/swapfile.launchforge bs=1M count=2048 status=none || "
+        "exit 1; fi; "
+        "chmod 600 /swapfile.launchforge && "
+        "mkswap /swapfile.launchforge >/dev/null 2>&1 && "
+        "swapon /swapfile.launchforge ) "
+        "&& echo '[launchforge] swap space ensured for install' "
+        "|| echo '[launchforge] WARNING: could not create swap (disk full or "
+        "swap forbidden on this server); continuing without swap - the install "
+        "may be OOM-killed on low RAM' >&2; "
+        "fi; "
+        "if [ \"$lf_ram_mb\" -gt 0 ]; then "
+        "lf_heap=$((lf_ram_mb / 2)); "
+        "[ \"$lf_heap\" -lt 384 ] && lf_heap=384; "
+        "[ \"$lf_heap\" -gt 2048 ] && lf_heap=2048; "
+        "if [ -z \"${NODE_OPTIONS:-}\" ]; then "
+        "export NODE_OPTIONS=\"--max-old-space-size=$lf_heap\"; "
+        "lf_node_options_set=1; "
+        "echo \"[launchforge] NODE_OPTIONS sized to RAM: "
+        "--max-old-space-size=$lf_heap\"; fi; fi; "
+        "if mkdir -p /opt/launchforge/.npm-cache 2>/dev/null; then "
+        "export npm_config_cache=/opt/launchforge/.npm-cache; "
+        "else echo '[launchforge] WARNING: could not create shared npm cache "
+        "/opt/launchforge/.npm-cache; using the default npm cache' >&2; fi; "
+        "export npm_config_audit=false npm_config_fund=false "
+        "npm_config_progress=false; "
+    )
+
+
 def _node_install(include_dev: bool) -> str:
     """Install from whichever lockfile the repository actually committed.
 
@@ -443,7 +505,7 @@ def _node_install(include_dev: bool) -> str:
     # approved flags only. User code/lockfile are never mutated
     # (--package-lock=false). Heartbeat lines keep long installs visibly
     # alive so they are not treated as stalled.
-    marker = (
+    marker = _node_memory_precheck() + (
         "lf_mode=$(cat .launchforge-install-mode 2>/dev/null || cat ../.launchforge-install-mode 2>/dev/null || echo ''); "
         "case \"$lf_mode\" in "
         "legacy-peer-deps) echo '[launchforge] Doctor install mode: legacy-peer-deps'; "
@@ -455,8 +517,13 @@ def _node_install(include_dev: bool) -> str:
         "registry-retry) echo '[launchforge] Doctor install mode: registry-retry'; "
         "export npm_config_fetch_retries=5 npm_config_fetch_retry_mintimeout=20000 "
         "npm_config_registry=https://registry.npmmirror.com;; "
+        # low-memory caps the heap at min(1024, RAM-sized heap): a fixed
+        # 1024 alone can OOM a 1 GB box. A user-preset NODE_OPTIONS (not
+        # set by the pre-check) is left untouched.
         "low-memory) echo '[launchforge] Doctor install mode: low-memory'; "
-        "export NODE_OPTIONS=--max-old-space-size=1024 npm_config_maxsockets=2;; "
+        "if [ \"${lf_node_options_set:-0}\" = 1 ] && [ \"${lf_heap:-0}\" -gt 1024 ]; then "
+        "export NODE_OPTIONS=--max-old-space-size=1024; lf_heap=1024; fi; "
+        "export npm_config_maxsockets=2;; "
         "clean-cache) echo '[launchforge] Doctor install mode: clean-cache';; "
         "esac; "
         "( while true; do sleep 60; echo '[launchforge] install heartbeat: still working'; done ) & "
@@ -1342,8 +1409,17 @@ def _last_output_line(result: CommandResult) -> str:
     never the reason a step failed; returning one hid the root cause.
     """
     for text in (result.stderr, result.stdout):
+        # A meaningful error line (npm ERR!/pip ERROR/OOM) wins; resource
+        # snapshot rows, heartbeats and [launchforge] notices never do.
+        exact = meaningful_error_line(text or "")
+        if exact:
+            return exact
         lines = [line.strip() for line in (text or "").splitlines()
-                 if line.strip() and not _HEADER_OR_CONFIG.match(line.strip())]
+                 if line.strip() and not _HEADER_OR_CONFIG.match(line.strip())
+                 and not line.strip().startswith("[launchforge]")]
+        # Drop snapshot-looking rows via the same evidence filter: if the
+        # only lines left are context, there is no exact error to show.
+        lines = [line for line in lines if is_evidence_line(line)]
         if lines:
             return lines[-1][:300]
     return ""
@@ -1854,8 +1930,13 @@ def run_plan(
                 diagnostics = build_step_diagnostics(
                     plan, step_id, step_output, sections, tried_fixes)
             if diagnostics is not None:
-                exact = (diagnostics["root_cause_lines"][-1]
-                         if diagnostics["root_cause_lines"] else "")
+                # Exact error: a meaningful error line (npm ERR!/pip
+                # ERROR/OOM-killed) or the explicit empty-log statement
+                # from diagnostics — never a resource-snapshot row.
+                exact = meaningful_error_line(
+                    "\n".join(diagnostics["root_cause_lines"]))
+                if not exact and diagnostics["root_cause_lines"]:
+                    exact = diagnostics["root_cause_lines"][-1]
                 note = (f"{title} failed (exit code {command_result.exit_code}): "
                         f"{diagnostics['root_cause']}")
                 if exact and exact not in note:

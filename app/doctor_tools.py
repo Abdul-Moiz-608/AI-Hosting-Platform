@@ -107,6 +107,7 @@ _SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+$")
 _SECTION_LIMITS = {
     "journal_excerpt": 6000, "service_status": 3000, "unit_file": 3000,
     "port_status": 2000, "directory_listing": 3000, "app_log_tail": 3000,
+    "resources": 2000, "step_log_tail": 6000,
 }
 
 
@@ -292,17 +293,87 @@ _HEADER_LINE = re.compile(r"^=+\s.*\s=+$")
 _CONFIG_LINE = re.compile(r"^(ExecStart|WorkingDirectory|Environment|User|Group|Restart|"
                           r"Description|After|Wants|Type|EnvironmentFile)=")
 
+# Lines that are evidence *context*, never the exact error. A resource
+# snapshot sits at the end of the combined diagnostics text, so without
+# this filter its last row (e.g. "/dev/sda 79G 3.8G 71G 6% /") was shown
+# to the user as the "Exact error" of a vanished install step. The raw
+# snapshot still travels in the separate ``resources`` diagnostics field.
+_NON_EVIDENCE_LINE = re.compile(
+    r"^(?:"
+    # df header + filesystem table rows (any mount source)
+    r"Filesystem\s+.*(?:Size|1K-blocks|Used).*|"
+    r"\S+\s+[\d.]+[KMGTPE]?\s+[\d.]+[KMGTPE]?\s+[\d.]+[KMGTPE]?\s+\d+%\s+\S+|"
+    r"/dev/\S+\s+.*\d+%\s+\S+|"
+    # free header/rows
+    r"(?:total\s+used\s+free\b.*|Mem:\s+[\d\s]+|Swap:\s+[\d\s]+|"
+    r"-/\+ buffers/cache:.*)|"
+    # swapon header/rows
+    r"(?:NAME\s+TYPE\s+SIZE\s+USED\s+PRIO|"
+    r"\S+\s+(?:file|partition)\s+[\d.]+[KMGT]\s+[\d.]+[KMGTB]?\s+-?\d+)|"
+    # /proc/loadavg row
+    r"\d+\.\d+\s+\d+\.\d+\s+\d+\.\d+\s+\d+/\d+\s+\d+|"
+    # ls -l rows and their total line
+    r"(?:[dlcbps-][rwxStTs-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\b.*|total\s+\d+)|"
+    # LaunchForge's own notices/heartbeats are progress, not errors
+    r"\[launchforge\].*|"
+    r".*\binstall heartbeat\b.*"
+    r")$", re.I)
+
+# Lines that name the actual failure of an install/long step. When one of
+# these exists it is the exact error, ahead of generic error-looking lines
+# and ahead of any snapshot/context line.
+_PREFERRED_ERROR_LINE = re.compile(
+    r"npm (?:ERR!|error\b)|gyp ERR!|yarn error\b|pnpm (?:ERR!|error\b)|"
+    r"^\s*ERROR[:\s]|pip.*\bERROR\b|"
+    r"out of memory|oom[- ]?kill|killed process|memory cgroup out of memory|"
+    r"cannot allocate memory|ENOMEM\b|JavaScript heap out of memory", re.I)
+
+EMPTY_STEP_LOG_LINE = (
+    "The step log was empty: the process produced no error output before "
+    "it stopped (it may have been killed, e.g. by the OOM killer on a "
+    "low-memory server)."
+)
+
+
+def is_evidence_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not _HEADER_LINE.match(stripped) \
+        and not _CONFIG_LINE.match(stripped) \
+        and not _NON_EVIDENCE_LINE.match(stripped) \
+        and not re.match(
+            r"^(Result|ExecMainStatus|ExecMainCode|ActiveState|SubState|LoadState)=",
+            stripped)
+
+
+def meaningful_error_line(text: str) -> str:
+    """The single best exact-error line in ``text``, or "" if none exists.
+
+    Preferred install/OOM error lines win; resource-snapshot, heartbeat
+    and [launchforge] notice lines never qualify.
+    """
+    lines = [line.strip() for line in (text or "").splitlines()
+             if is_evidence_line(line)]
+    preferred = [line for line in lines if _PREFERRED_ERROR_LINE.search(line)]
+    if preferred:
+        return _redact_text(preferred[-1])[:300]
+    errors = [line for line in lines if _ERROR_LINE.search(line)]
+    if errors:
+        return _redact_text(errors[-1])[:300]
+    return ""
+
 
 def root_cause_lines(text: str, limit: int = 15) -> list[str]:
     """The exact error lines a classification rests on, redacted.
 
     A Python traceback is preserved as a block (its tail names the file,
     line and exception); otherwise the most recent error-looking lines win.
-    Section headers and unit-file config lines are never root causes.
+    Section headers, unit-file config lines, resource-snapshot rows,
+    heartbeats and [launchforge] notices are never root causes. Preferred
+    install/OOM error lines (npm ERR!, pip ERROR, killed process) are
+    placed last so ``[-1]`` is the exact error shown to the user.
     """
     lines = [line.rstrip() for line in (text or "").splitlines()
-             if line.strip() and not _HEADER_LINE.match(line.strip())
-             and not re.match(r"^(Result|ExecMainStatus|ExecMainCode|ActiveState|SubState|LoadState)=", line.strip())]
+             if is_evidence_line(line)]
     traceback_at = [i for i, line in enumerate(lines)
                     if "Traceback (most recent call last)" in line]
     chosen: list[str] = []
@@ -311,24 +382,21 @@ def root_cause_lines(text: str, limit: int = 15) -> list[str]:
         # it is other evidence sections, not part of the traceback.
         block = []
         for line in lines[traceback_at[-1]:traceback_at[-1] + 30]:
-            if _CONFIG_LINE.match(line.strip()):
-                continue
             block.append(line)
             if len(block) > 1 and re.search(
                     r"(?:Error|Exception|Interrupt|Exit|Failure)(?::|$)", line):
                 break
         chosen = block[-limit:]
-    errors = [line for line in lines
-              if _ERROR_LINE.search(line) and not _HEADER_LINE.match(line.strip())
-              and not _CONFIG_LINE.match(line.strip())]
+    errors = [line for line in lines if _ERROR_LINE.search(line)]
+    preferred = [line for line in lines if _PREFERRED_ERROR_LINE.search(line)]
     for line in errors[-limit:]:
+        if line not in chosen and line not in preferred:
+            chosen.append(line)
+    for line in preferred[-limit:]:
         if line not in chosen:
             chosen.append(line)
     if not chosen:
-        meaningful = [line for line in lines
-                      if not _HEADER_LINE.match(line.strip())
-                      and not _CONFIG_LINE.match(line.strip())]
-        chosen = meaningful[-3:]
+        chosen = lines[-3:]
     return [_redact_text(line.strip())[:300] for line in chosen[-limit:]]
 
 
@@ -380,6 +448,26 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
                          else properties.get("WorkingDirectory", ""))
 
     lines = root_cause_lines(combined)
+    # The step's own log tail and the resource snapshot travel as their
+    # own bounded fields: context for the dashboard/Doctor, never mixed
+    # into root_cause_lines where a df row once posed as the exact error.
+    step_log_raw = sections.get("step_log") or ""
+    step_log_tail = "\n".join(
+        line for line in step_log_raw.splitlines()
+        if not re.match(r"^[dlcbps-][rwxStTs-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\b",
+                        line.strip()))
+    step_log_empty = "step_log" in sections and not any(
+        is_evidence_line(line) for line in step_log_raw.splitlines())
+    if step_log_empty:
+        # Say so explicitly instead of inventing an error from context
+        # lines; a real preferred line (e.g. kernel OOM) stays last.
+        if meaningful_error_line(combined):
+            lines = [EMPTY_STEP_LOG_LINE] + [
+                line for line in lines if line != EMPTY_STEP_LOG_LINE]
+        else:
+            lines = [EMPTY_STEP_LOG_LINE]
+    elif not lines:
+        lines = [EMPTY_STEP_LOG_LINE]
     if diagnosis is not None:
         classification, owner = diagnosis.classification, diagnosis.owner
         confidence, signature = diagnosis.confidence, diagnosis.signature
@@ -433,6 +521,10 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
                                       _SECTION_LIMITS["directory_listing"]),
         "app_log_tail": _bounded(sections.get("app_logs") or "",
                                  _SECTION_LIMITS["app_log_tail"]),
+        "resources": _bounded(sections.get("resources") or "",
+                              _SECTION_LIMITS["resources"]),
+        "step_log_tail": _bounded(step_log_tail,
+                                  _SECTION_LIMITS["step_log_tail"]),
         "tried_fixes": tried,
         "remediation_id": remediation_id,
         "next_action": _redact_text(next_action)[:800],

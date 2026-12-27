@@ -196,6 +196,9 @@ stop_doctor() {
     echo "Stopping AI Doctor (pid $DOCTOR_PID)..."
     kill "$DOCTOR_PID" 2>/dev/null || true
     wait "$DOCTOR_PID" 2>/dev/null || true
+    if [ "$(cat data/doctor.pid 2>/dev/null || true)" = "$DOCTOR_PID" ]; then
+      rm -f data/doctor.pid
+    fi
   fi
   exit "$status"
 }
@@ -203,15 +206,63 @@ trap stop_doctor EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-doctor_healthy() { # GET /health is unauthenticated on the Doctor service
+# Expected Doctor build stamp (keep in sync with DOCTOR_BUILD_STAMP in
+# ai-deployment-doctor/src/integration/http.ts and start.ps1). A healthy
+# Doctor reporting a missing/stale stamp is an old process: restart it
+# via data/doctor.pid instead of leaving it serving forever.
+EXPECTED_DOCTOR_BUILD="2026-12-27-long-step-1"
+DOCTOR_PID_FILE="data/doctor.pid"
+
+doctor_health_body() { # GET /health is unauthenticated on the Doctor
   if command -v curl >/dev/null; then
-    curl -fsS --max-time 2 "$DOCTOR_URL/health" >/dev/null 2>&1
+    curl -fsS --max-time 2 "$DOCTOR_URL/health" 2>/dev/null || true
   else
     ./.venv/bin/python -c "
 import sys, urllib.request
-urllib.request.urlopen(sys.argv[1] + '/health', timeout=2)
-" "$DOCTOR_URL" >/dev/null 2>&1
+print(urllib.request.urlopen(sys.argv[1] + '/health', timeout=2).read().decode())
+" "$DOCTOR_URL" 2>/dev/null || true
   fi
+}
+doctor_healthy() {
+  case "$(doctor_health_body)" in *'"status":"ok"'*|*'"status": "ok"'*) return 0 ;; *) return 1 ;; esac
+}
+doctor_running_build() {
+  doctor_health_body | sed -n 's/.*"build"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
+stop_stale_doctor() {
+  # Kill only the PID we recorded at start, and only if its command line
+  # still looks like the Doctor (guards against PID reuse). Succeeds
+  # when the Doctor port is free afterwards.
+  [ -f "$DOCTOR_PID_FILE" ] || return 1
+  local recorded_pid cmdline waited=0
+  recorded_pid=$(tr -dc '0-9' < "$DOCTOR_PID_FILE" 2>/dev/null || true)
+  [ -n "$recorded_pid" ] || return 1
+  if ! kill -0 "$recorded_pid" 2>/dev/null; then
+    doctor_healthy && return 1 || return 0
+  fi
+  if [ -r "/proc/$recorded_pid/cmdline" ]; then
+    cmdline=$(tr '\0' ' ' < "/proc/$recorded_pid/cmdline" 2>/dev/null || true)
+  else
+    cmdline=$(ps -p "$recorded_pid" -o command= 2>/dev/null || true)
+  fi
+  case "$cmdline" in
+    *ai-deployment-doctor*) ;;
+    *)
+      echo "AI Doctor: recorded pid $recorded_pid is not the Doctor anymore - not killing it."
+      return 1
+      ;;
+  esac
+  echo "AI Doctor: stopping stale Doctor (pid $recorded_pid)..."
+  kill "$recorded_pid" 2>/dev/null || true
+  while [ "$waited" -lt 17 ]; do # ~5s
+    if ! doctor_healthy; then
+      rm -f "$DOCTOR_PID_FILE"
+      return 0
+    fi
+    sleep 0.3
+    waited=$((waited + 1))
+  done
+  return 1
 }
 
 start_doctor() {
@@ -224,8 +275,23 @@ start_doctor() {
       ;;
   esac
   if doctor_healthy; then
-    echo "AI Doctor already running at $DOCTOR_URL - leaving it as is."
-    return 0
+    local running_build
+    running_build=$(doctor_running_build)
+    if [ "$running_build" = "$EXPECTED_DOCTOR_BUILD" ]; then
+      echo "AI Doctor already running at $DOCTOR_URL (build $EXPECTED_DOCTOR_BUILD) - leaving it as is."
+      return 0
+    fi
+    echo "AI Doctor already running at $DOCTOR_URL but its build is stale: ${running_build:-(none reported - old Doctor)}, expected $EXPECTED_DOCTOR_BUILD."
+    if stop_stale_doctor; then
+      echo "Stale AI Doctor stopped; starting the current Doctor..."
+      # fall through to the normal start path below
+    else
+      echo "Could not restart the stale AI Doctor automatically (no usable data/doctor.pid)."
+      echo "  Fix (one step): run  lsof -i :$DOCTOR_PORT   (or: ss -ltnp | grep :$DOCTOR_PORT),"
+      echo "  then  kill <PID>   and rerun ./start.sh."
+      echo "  Continuing with the stale Doctor for this session; LaunchForge will still start."
+      return 0
+    fi
   fi
   if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
     echo "AI Doctor unavailable: Node.js/npm not found on PATH."
@@ -263,6 +329,9 @@ start_doctor() {
   DOCTOR_HOST="$DOCTOR_HOST" DOCTOR_PORT="$DOCTOR_PORT" DOCTOR_SHARED_TOKEN="$DOCTOR_TOKEN" \
     node ai-deployment-doctor/dist/index.js > data/doctor.log 2>&1 &
   DOCTOR_PID=$!
+  # Recorded so a later start.sh can restart exactly this process if it
+  # turns out to be a stale Doctor build.
+  printf '%s\n' "$DOCTOR_PID" > data/doctor.pid 2>/dev/null || true
 
   local waited=0
   while [ "$waited" -lt 30 ]; do # ~15s bounded health wait
@@ -274,6 +343,7 @@ start_doctor() {
       echo "AI Doctor unavailable: the Doctor process exited during startup. Last log lines:"
       tail -n 20 data/doctor.log 2>/dev/null | sed 's/^/  /' || true
       echo "  Common cause: port $DOCTOR_PORT already in use - free it or change DOCTOR_URL in .env, then rerun ./start.sh."
+      rm -f data/doctor.pid
       DOCTOR_PID=""
       return 0
     fi
@@ -285,6 +355,7 @@ start_doctor() {
   echo "  Check that port $DOCTOR_PORT is free and DOCTOR_URL in .env is correct, then rerun ./start.sh."
   kill "$DOCTOR_PID" 2>/dev/null || true
   wait "$DOCTOR_PID" 2>/dev/null || true
+  rm -f data/doctor.pid
   DOCTOR_PID=""
 }
 start_doctor

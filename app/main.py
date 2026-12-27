@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import ipaddress
 import logging
+import re
 import socket
 import threading
 
@@ -448,6 +449,28 @@ class PlanRequest(BaseModel):
 
 class StrategyChangeRequest(BaseModel):
     strategy: str = Field(min_length=1, max_length=32)
+
+
+# A stale Doctor process (started before the unglue fixes) can still send
+# detail text with a .env key glued onto the model name, e.g.
+# "openai/gpt-oss-120bDOCTOR_URL=http://127.0.0.1:8010". Sanitize on
+# receipt/display unconditionally so it can never be stored or shown,
+# whatever process produced it. The transition must be a value character
+# (lowercase/digit/./_/-//) directly followed by an underscored CAPS key,
+# so a standalone "DOCTOR_URL=http://..." mention is left untouched.
+_GLUED_DETAIL_KEY = re.compile(
+    r"([A-Za-z0-9._/-]*[a-z0-9./-])"
+    r"(?:DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_API_KEY|GROQ_API_KEY_FALLBACK|"
+    r"GROQ_MODEL|LLM_API_KEY_2|LLM_BASE_URL_2|LLM_MODEL_2|ADMIN_TOKEN|"
+    r"VAULT_MASTER_KEY|DATABASE_URL|REDIS_URL|[A-Z][A-Z0-9]*_[A-Z0-9_]+)"
+    r"=\S+")
+
+
+def sanitize_doctor_detail(detail: str | None) -> str | None:
+    """Cut glued ``KEY=value`` tails out of Doctor detail text."""
+    if not detail:
+        return detail
+    return _GLUED_DETAIL_KEY.sub(r"\1", str(detail))
 
 
 class DoctorStatusRequest(BaseModel):
@@ -977,7 +1000,7 @@ def deployment_job_status(job_id: str, db: Session = Depends(get_db)):
         "plan": plan_record.plan if plan_record else None,
         "doctor": {
             "status": job.doctor_status,
-            "detail": job.doctor_detail,
+            "detail": sanitize_doctor_detail(job.doctor_detail),
             "mode": ((job.doctor_report or {}).get("mode")
                      if isinstance(job.doctor_report, dict) else None) or doctor_mode(settings),
             "updated_at": job.doctor_updated_at.isoformat() if job.doctor_updated_at else None,
@@ -1000,6 +1023,7 @@ def update_doctor_status(job_id: str, payload: DoctorStatusRequest, db: Session 
     allowed = {"STARTED", "CONTEXT_BUILT", "AUDITING", "CLEAN", "KNOWN_ISSUE", "DIAGNOSING", "POLICY_DECISION", "PRE_VALIDATING", "REMEDIATING", "POST_VALIDATING", "DEPLOYMENT_RESUMED", "CANARY_CHECK", "PROMOTING", "RECOVERING", "COLLECTING_EVIDENCE", "USER_ACTION_REQUIRED", "ESCALATED", "VERIFIED", "ROLLED_BACK", "COMPLETED", "WAITING_FOR_NEXT_STEP", "FAILED", "UNAVAILABLE"}
     if payload.status not in allowed:
         raise HTTPException(422, "Unknown AI Doctor status")
+    payload.detail = sanitize_doctor_detail(payload.detail)
     _latest = latest_run_for_job(db, job.id)
     if _latest and _latest.status == "SUCCEEDED" and payload.status in {"ESCALATED", "FAILED", "USER_ACTION_REQUIRED"}:
         payload.status = "COMPLETED"
@@ -1045,7 +1069,7 @@ def update_doctor_result(job_id: str, payload: dict, db: Session = Depends(get_d
     job.doctor_report = redact(payload)
     job.doctor_outcome = outcome
     job.doctor_status = str(payload.get("status") or ("COMPLETED" if outcome == "SUCCESS" else "ESCALATED"))[:32]
-    job.doctor_detail = str(((payload.get("report") or {}).get("nextAction") or payload.get("error") or "AI Doctor completed."))[:4000]
+    job.doctor_detail = sanitize_doctor_detail(str(((payload.get("report") or {}).get("nextAction") or payload.get("error") or "AI Doctor completed."))[:4000])
     job.doctor_updated_at = datetime.utcnow()
     db.commit()
     result_run = db.get(DeploymentRun, payload.get("deploymentRunId")) if payload.get("deploymentRunId") else None

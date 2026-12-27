@@ -26,6 +26,7 @@ Two properties every command in this module inherits:
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import posixpath
@@ -57,6 +58,19 @@ MAX_CAPTURED_CHARS = 20_000
 MAX_STREAMED_CHARS = 4_000_000
 # Marker the progress probe prints before the new log bytes.
 _STATE_MARKER = "LAUNCHFORGE_STATE"
+# A detached step is only declared vanished after this many consecutive
+# probes find its whole process group dead *and* at least this long has
+# passed since launch. One dead probe proves nothing: the pgid file may
+# not exist yet, the leader may have exited while a child (npm, pip)
+# still works, or the probe itself may have raced a transient error.
+# Declaring vanished early used to group-kill that surviving child and
+# relaunch from scratch, burning the resume budget in ~40s.
+_VANISHED_DEAD_PROBES = 3
+_VANISHED_GRACE_SECONDS = 15.0
+# How many consecutive ultimately-failed probes (SSH observer loss) are
+# waited out before giving up *observing*. The work is never killed for
+# observer loss; a later retry reattaches to it via its launch token.
+_OBSERVER_RETRIES = 8
 
 
 class TransportError(RuntimeError):
@@ -227,12 +241,18 @@ class Session:
 
     # ── Detached execution ────────────────────────────────────────────────
 
-    def _paths(self, work_dir: str, tag: str) -> tuple[str, str, str]:
+    def _paths(self, work_dir: str, tag: str) -> tuple[str, str, str, str]:
         return (
             posixpath.join(work_dir, f".launchforge-{tag}.log"),
             posixpath.join(work_dir, f".launchforge-{tag}.exit"),
             posixpath.join(work_dir, f".launchforge-{tag}.pgid"),
+            posixpath.join(work_dir, f".launchforge-{tag}.token"),
         )
+
+    @staticmethod
+    def _launch_token(command: str) -> str:
+        """Identity of one detached command, for reattach matching."""
+        return hashlib.sha256(command.encode("utf-8")).hexdigest()
 
     def _launch(self, command: str, work_dir: str, tag: str, privileged: bool) -> CommandResult:
         """Start the detached worker, clearing any previous run's sentinels.
@@ -242,12 +262,23 @@ class Session:
         application build - would be the only commands in the platform whose
         pipeline failures were silently discarded, which is exactly where a
         masked failure does the most damage.
+
+        The command itself runs in a subshell, so an ``exit`` (or ``exec``)
+        inside it cannot skip the exit sentinel: the outer shell always
+        regains control, captures the subshell's code, and publishes it
+        atomically (write ``.exit.tmp``, then ``mv``) so a probe never reads
+        a half-written code. A ``trap ... EXIT`` set by the command (the
+        install heartbeat) fires when the subshell exits, exactly as it
+        would at the end of a plain shell.
         """
-        log_path, code_path, pgid_path = self._paths(work_dir, tag)
+        log_path, code_path, pgid_path, token_path = self._paths(work_dir, tag)
         body = (
             "set -o pipefail; "
             f"printf '%s' \"$$\" > {quote(pgid_path)}; "
-            f"{command}; printf '%s' \"$?\" > {quote(code_path)}"
+            f"( set -o pipefail; {command} ); "
+            "launchforge_code=$?; "
+            f"printf '%s' \"$launchforge_code\" > {quote(code_path + '.tmp')}; "
+            f"mv -f {quote(code_path + '.tmp')} {quote(code_path)}"
         )
         # Brace-group the backgrounding: `A && B && setsid ... & echo`
         # backgrounds the whole AND-list, whose subshell keeps the SSH
@@ -256,36 +287,28 @@ class Session:
         # (real E2E: Node runtime provisioning). Grouped, only the
         # setsid worker is backgrounded, with all fds redirected, and
         # the launcher returns immediately.
+        # The launch token is written *before* the worker starts, so a
+        # probe can never see live work whose token is not yet on disk
+        # and mistake it for a different command's leftovers.
         launcher = (
             f"mkdir -p {quote(work_dir)} && "
-            f"rm -f {quote(code_path)} {quote(log_path)} {quote(pgid_path)} && "
+            f"rm -f {quote(code_path)} {quote(code_path + '.tmp')} {quote(log_path)} "
+            f"{quote(pgid_path)} {quote(token_path)} && "
+            f"printf '%s' {quote(self._launch_token(command))} > {quote(token_path)} && "
             f"{{ setsid nohup bash -c {quote(body)} "
             f"> {quote(log_path)} 2>&1 < /dev/null & }} && echo started"
         )
         return self.run(launcher, timeout=60, privileged=privileged)
 
-    def _probe(self, work_dir: str, tag: str, offset: int, privileged: bool) -> tuple[str, int, bool, str]:
-        """One round trip returning ``(state, log_size, alive, new_output)``.
+    @staticmethod
+    def _parse_probe_output(stdout: str, offset: int) -> tuple[str, int, bool, str, int, str]:
+        """Parse one probe reply: ``(state, size, alive, payload, cpu, token)``.
 
-        The state line is printed first and the new log bytes follow it, so one
-        command carries both the control information and the incremental output.
+        Backward compatible: a v1 state line (marker, state, size, alive)
+        still parses, with cpu ticks 0 and no token.
         """
-        log_path, code_path, pgid_path = self._paths(work_dir, tag)
-        probe = (
-            f"if [ -f {quote(code_path)} ]; then launchforge_state=$(cat {quote(code_path)} 2>/dev/null); "
-            f"else launchforge_state=RUNNING; fi; "
-            f"launchforge_size=$(wc -c < {quote(log_path)} 2>/dev/null || echo 0); "
-            f"launchforge_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
-            f"if [ -n \"$launchforge_pid\" ] && kill -0 \"$launchforge_pid\" 2>/dev/null; then launchforge_alive=1; "
-            f"else launchforge_alive=0; fi; "
-            f"printf '%s %s %s %s\\n' {quote(_STATE_MARKER)} \"$launchforge_state\" \"$launchforge_size\" \"$launchforge_alive\"; "
-            # tail -c +N is a plain read, not a pipeline: nothing can mask an error
-            # and nothing truncates the stream on the host.
-            f"tail -c +{max(1, offset + 1)} {quote(log_path)} 2>/dev/null || true"
-        )
-        result = self.run_resilient(probe, timeout=60, privileged=privileged)
-        state, size, alive, payload = "RUNNING", offset, False, ""
-        lines = result.stdout.splitlines()
+        state, size, alive, payload, cpu_ticks, token = "RUNNING", offset, False, "", 0, "-"
+        lines = stdout.splitlines()
         for index, line in enumerate(lines):
             if not line.startswith(_STATE_MARKER):
                 continue
@@ -294,22 +317,120 @@ class Session:
                 state = parts[1]
                 size = int(parts[2]) if parts[2].isdigit() else offset
                 alive = parts[3] == "1"
+            if len(parts) >= 5 and parts[4].isdigit():
+                cpu_ticks = int(parts[4])
+            if len(parts) >= 6:
+                token = parts[5]
             payload = "\n".join(lines[index + 1:])
             break
-        return state, size, alive, payload
+        return state, size, alive, payload, cpu_ticks, token
+
+    def _probe(self, work_dir: str, tag: str, offset: int,
+               privileged: bool) -> tuple[str, int, bool, str, int, str]:
+        """One round trip: ``(state, log_size, alive, new_output, cpu, token)``.
+
+        The state line is printed first and the new log bytes follow it, so one
+        command carries both the control information and the incremental output.
+
+        ``alive`` means *any* member of the worker's process group is alive,
+        not just the leader: the leader shell can exit (or be killed) while
+        npm/pip children keep working, and treating that as vanished used to
+        group-kill the surviving install. ``cpu`` is the group's summed
+        utime+stime ticks from ``/proc/*/stat``, so a busy-but-quiet install
+        is distinguishable from a hung one. Zombie members do not count as
+        alive. Where ``/proc`` is unavailable the group signal
+        ``kill -0 -pgid`` is the fallback.
+        """
+        log_path, code_path, pgid_path, token_path = self._paths(work_dir, tag)
+        probe = (
+            f"if [ -f {quote(code_path)} ]; then launchforge_state=$(cat {quote(code_path)} 2>/dev/null); "
+            "else launchforge_state=RUNNING; fi; "
+            "[ -n \"$launchforge_state\" ] || launchforge_state=RUNNING; "
+            f"launchforge_size=$(wc -c < {quote(log_path)} 2>/dev/null || echo 0); "
+            "set -- $launchforge_size; launchforge_size=${1:-0}; "
+            "case \"$launchforge_size\" in ''|*[!0-9]*) launchforge_size=0;; esac; "
+            f"launchforge_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
+            "case \"$launchforge_pid\" in ''|*[!0-9]*) launchforge_pid='';; esac; "
+            f"launchforge_token=$(cat {quote(token_path)} 2>/dev/null || echo '-'); "
+            "[ -n \"$launchforge_token\" ] || launchforge_token='-'; "
+            "launchforge_alive=0; launchforge_cpu=0; launchforge_seen=0; "
+            "if [ -n \"$launchforge_pid\" ]; then "
+            "for launchforge_stat in /proc/[0-9]*/stat; do "
+            "[ -r \"$launchforge_stat\" ] || continue; "
+            # Builtin read: no fork per process in the scan.
+            "IFS= read -r launchforge_line 2>/dev/null < \"$launchforge_stat\" || continue; "
+            # comm is parenthesised and may contain spaces/parens; fields
+            # after the last ") " are: state ppid pgrp ... utime stime
+            # (overall fields 14/15, i.e. ${12}/${13} after comm).
+            "launchforge_rest=${launchforge_line##*) }; "
+            "set -- $launchforge_rest; "
+            "if [ \"$3\" = \"$launchforge_pid\" ]; then "
+            "launchforge_seen=1; "
+            "case \"$1\" in Z|X|x) ;; *) launchforge_alive=1;; esac; "
+            "launchforge_cpu=$((launchforge_cpu + ${12} + ${13})); "
+            "fi; done; "
+            "if [ \"$launchforge_seen\" = 0 ] && kill -0 -\"$launchforge_pid\" 2>/dev/null; "
+            "then launchforge_alive=1; fi; "
+            "fi; "
+            f"printf '%s %s %s %s %s %s\\n' {quote(_STATE_MARKER)} \"$launchforge_state\" "
+            "\"$launchforge_size\" \"$launchforge_alive\" \"$launchforge_cpu\" \"$launchforge_token\"; "
+            # tail -c +N is a plain read, not a pipeline: nothing can mask an error
+            # and nothing truncates the stream on the host.
+            f"tail -c +{max(1, offset + 1)} {quote(log_path)} 2>/dev/null || true"
+        )
+        result = self.run_resilient(probe, timeout=60, privileged=privileged)
+        return self._parse_probe_output(result.stdout, offset)
+
+    def _probe_with_observer_retry(
+        self, work_dir: str, tag: str, offset: int, privileged: bool, *,
+        poll_seconds: float, observer_retries: int,
+        on_observer_loss: Callable[[], None] | None = None,
+    ) -> tuple[str, int, bool, str, int, str]:
+        """Probe, treating probe failure as observer loss, never as death.
+
+        ``run_resilient`` already re-opens SSH inside one probe; if it
+        ultimately raises, the detached work is almost certainly still
+        running on the host. Wait and retry a bounded number of times
+        instead of counting the failure as a dead probe or killing work
+        we merely cannot see. On exhaustion raise :class:`TransportError`
+        leaving the work untouched: a later retry reattaches via token.
+        """
+        failures = 0
+        while True:
+            try:
+                return self._probe(work_dir, tag, offset, privileged)
+            except Exception as exc:
+                failures += 1
+                if failures > max(0, observer_retries):
+                    raise TransportError(
+                        f"Lost contact with {self.host} while observing detached step "
+                        f"'{tag}'; the work was left running on the host and a retry "
+                        f"will reattach to it. Last probe error: {exc}"
+                    ) from exc
+                logger.info(
+                    "Probe of detached step %s failed (%s); waiting to re-observe, "
+                    "work left running", tag, exc)
+                if failures == 1 and on_observer_loss is not None:
+                    on_observer_loss()
+                time.sleep(max(0.5, poll_seconds))
 
     def kill_detached(self, work_dir: str, tag: str, privileged: bool = True) -> None:
         """Terminate a detached step's whole process group. Never leaves an orphan."""
-        _, _, pgid_path = self._paths(work_dir, tag)
+        _, _, pgid_path, _ = self._paths(work_dir, tag)
         command = (
             f"launchforge_pid=$(cat {quote(pgid_path)} 2>/dev/null || echo ''); "
-            f"if [ -n \"$launchforge_pid\" ]; then "
+            "case \"$launchforge_pid\" in ''|*[!0-9]*) launchforge_pid='';; esac; "
+            "if [ -n \"$launchforge_pid\" ]; then "
             # The worker was started with setsid, so its pid is its process-group
-            # id: the negative signal reaches every child it spawned.
-            f"kill -TERM -\"$launchforge_pid\" 2>/dev/null || kill -TERM \"$launchforge_pid\" 2>/dev/null || true; "
-            f"sleep 3; "
-            f"kill -KILL -\"$launchforge_pid\" 2>/dev/null || kill -KILL \"$launchforge_pid\" 2>/dev/null || true; "
-            f"fi; echo terminated"
+            # id: the negative signal reaches every child it spawned. No
+            # single-pid fallback: if the group is gone the worker is gone,
+            # and signalling the bare pid could hit a reused pid.
+            "kill -TERM -\"$launchforge_pid\" 2>/dev/null || true; "
+            "launchforge_wait=0; "
+            "while [ \"$launchforge_wait\" -lt 30 ] && kill -0 -\"$launchforge_pid\" 2>/dev/null; "
+            "do sleep 0.1; launchforge_wait=$((launchforge_wait + 1)); done; "
+            "kill -KILL -\"$launchforge_pid\" 2>/dev/null || true; "
+            "fi; echo terminated"
         )
         try:
             self.run_resilient(command, timeout=60, privileged=privileged, attempts=2)
@@ -328,6 +449,9 @@ class Session:
         stall_seconds: int = 0,
         resume_attempts: int = 0,
         cancelled: Callable[[], bool] | None = None,
+        vanished_grace_seconds: float = _VANISHED_GRACE_SECONDS,
+        vanished_dead_probes: int = _VANISHED_DEAD_PROBES,
+        observer_retries: int = _OBSERVER_RETRIES,
     ) -> CommandResult:
         """Run a long step so it survives a dropped SSH session.
 
@@ -337,19 +461,31 @@ class Session:
         sees the install advance package by package instead of waiting for a
         single block of output at the end.
 
+        Before launching, any existing worker for this tag is probed: if its
+        process group is alive and its launch token matches this command, we
+        *reattach* to that work (collecting its log from the start) instead of
+        killing and relaunching it - an SSH drop or Doctor retry must not
+        restart a healthy install. Live work with a mismatched token is a
+        different command's leftover and is killed before a fresh launch.
+
         ``timeout`` of ``0`` or less means *no deployment-level deadline*: a slow
         mirror or a very large lockfile is not a deployment failure. The work is
         still supervised, so nothing is orphaned:
 
-          * ``stall_seconds`` bounds *silence*, not duration. A step that produces
-            no output at all for that long is treated as stuck and resumed.
+          * ``stall_seconds`` bounds *silence*, not duration. A step with no
+            log growth *and* no CPU-tick advance for that long is treated as
+            stuck and resumed; a busy-but-quiet install survives.
+          * A step is *vanished* only after ``vanished_dead_probes``
+            consecutive probes find its whole process group dead and at
+            least ``vanished_grace_seconds`` have passed since launch.
+            Probe failures are observer loss, never death.
           * ``resume_attempts`` bounds how many times a stalled or vanished step is
             restarted. Every detached step in the library is idempotent, so a
             restart is safe.
           * ``cancelled`` is polled every round trip; when it returns True the
             remote process group is killed and the result records the cancellation.
         """
-        log_path, _, _ = self._paths(work_dir, tag)
+        log_path, _, _, _ = self._paths(work_dir, tag)
         started = time.monotonic()
         started_at = datetime.utcnow().isoformat()
         notify = on_progress or (lambda _text: None)
@@ -367,25 +503,66 @@ class Session:
                 stalled=stalled, resumed=resumed, log_path=log_path,
             )
 
+        def add_notice(text: str) -> None:
+            nonlocal collected_chars
+            collected.append(text)
+            collected_chars += len(text)
+            notify(text)
+
+        def observer_notice() -> None:
+            add_notice(
+                "\n[launchforge] lost contact with the host while observing the "
+                "step — the work keeps running there; waiting to re-observe it.\n"
+            )
+
+        first_attempt = True
         while True:
-            try:
-                launch = self._launch(command, work_dir, tag, privileged)
-            except CommandTimeout:
-                # The launcher channel timed out but the detached worker
-                # may well have started; the probe/sentinel below is the
-                # judge. Failing here would orphan running work.
-                logger.warning(
-                    "Detached launch for %s timed out on the launcher channel; "
-                    "probing for the worker instead of failing the step", tag)
-                launch = None
-            if launch is not None and not launch.ok:
-                return CommandResult(
-                    exit_code=launch.exit_code, stdout=launch.stdout, stderr=launch.stderr,
-                    detached=True, command=command, started_at=started_at, log_path=log_path,
+            reattached = False
+            if first_attempt:
+                # Reattach check, before any rm/kill/launch. Observer loss
+                # here must not fall through to a duplicate launch.
+                _state, _size, alive, _payload, _cpu, token = (
+                    self._probe_with_observer_retry(
+                        work_dir, tag, 0, privileged, poll_seconds=poll_seconds,
+                        observer_retries=observer_retries,
+                        on_observer_loss=observer_notice)
                 )
+                if alive and token == self._launch_token(command):
+                    reattached = True
+                    add_notice(
+                        "\n[launchforge] this step is already running on the host — "
+                        "reattached to it instead of restarting it.\n"
+                    )
+                elif alive:
+                    logger.info(
+                        "Detached step %s has live work from a different command; "
+                        "terminating it before a fresh launch", tag)
+                    self.kill_detached(work_dir, tag, privileged)
+            first_attempt = False
+
+            if not reattached:
+                try:
+                    launch = self._launch(command, work_dir, tag, privileged)
+                except (CommandTimeout, TransportError):
+                    # The launcher channel died but the detached worker may
+                    # well have started; the probe/sentinel below is the
+                    # judge. Failing here would orphan running work, and
+                    # the vanished grace covers a worker that never started.
+                    logger.warning(
+                        "Detached launch for %s failed on the launcher channel; "
+                        "probing for the worker instead of failing the step", tag)
+                    launch = None
+                if launch is not None and not launch.ok:
+                    return CommandResult(
+                        exit_code=launch.exit_code, stdout=launch.stdout, stderr=launch.stderr,
+                        detached=True, command=command, started_at=started_at, log_path=log_path,
+                    )
 
             offset = 0
-            last_growth = time.monotonic()
+            attempt_started = time.monotonic()
+            last_progress = attempt_started
+            last_cpu: int | None = None
+            consecutive_dead = 0
             outcome: str | None = None  # "done" | "stalled" | "vanished" | "timeout" | "cancelled"
             exit_code = 1
 
@@ -398,17 +575,30 @@ class Session:
                     outcome = "timeout"
                     break
                 time.sleep(max(0.5, poll_seconds))
-                state, size, alive, payload = self._probe(work_dir, tag, offset, privileged)
-                if payload and size > offset:
-                    chunk = payload
-                    if collected_chars + len(chunk) > MAX_STREAMED_CHARS:
-                        chunk = chunk[: max(0, MAX_STREAMED_CHARS - collected_chars)]
-                    if chunk:
-                        collected.append(chunk)
-                        collected_chars += len(chunk)
-                        notify(chunk)
+                state, size, alive, payload, cpu_ticks, _token = (
+                    self._probe_with_observer_retry(
+                        work_dir, tag, offset, privileged, poll_seconds=poll_seconds,
+                        observer_retries=observer_retries,
+                        on_observer_loss=observer_notice)
+                )
+                now = time.monotonic()
+                if size > offset:
+                    if payload:
+                        chunk = payload
+                        if collected_chars + len(chunk) > MAX_STREAMED_CHARS:
+                            chunk = chunk[: max(0, MAX_STREAMED_CHARS - collected_chars)]
+                        if chunk:
+                            collected.append(chunk)
+                            collected_chars += len(chunk)
+                            notify(chunk)
                     offset = size
-                    last_growth = time.monotonic()
+                    last_progress = now
+                # CPU activity is progress too: a silent install that is
+                # burning CPU (linking, compiling, unpacking) is not
+                # stalled. A drop means a busy child exited - also progress.
+                if last_cpu is not None and cpu_ticks != last_cpu:
+                    last_progress = now
+                last_cpu = cpu_ticks
 
                 if state != "RUNNING":
                     try:
@@ -417,12 +607,19 @@ class Session:
                         exit_code = 1
                     outcome = "done"
                     break
-                if not alive:
-                    # No sentinel and no process: the work died without recording an
-                    # exit code - a reboot, an OOM kill, or the host dropping it.
-                    outcome = "vanished"
-                    break
-                if stall_seconds > 0 and time.monotonic() - last_growth > stall_seconds:
+                if alive:
+                    consecutive_dead = 0
+                else:
+                    consecutive_dead += 1
+                    if (consecutive_dead >= max(1, vanished_dead_probes)
+                            and now - attempt_started >= max(0.0, vanished_grace_seconds)):
+                        # Whole group dead, repeatedly, well past launch:
+                        # the work died without recording an exit code - a
+                        # reboot, an OOM kill, or the host dropping it.
+                        outcome = "vanished"
+                        break
+                if (alive and stall_seconds > 0
+                        and now - last_progress > stall_seconds):
                     outcome = "stalled"
                     break
 
@@ -439,11 +636,14 @@ class Session:
                 )
 
             # Stalled or vanished. Both are resumable: every detached step in the
-            # library is safe to re-run verbatim.
+            # library is safe to re-run verbatim. Only a stalled step is
+            # killed - it is alive; a vanished group is already dead, and
+            # signalling its pgid could only hit a reused id.
             if attempts_left <= 0:
-                self.kill_detached(work_dir, tag, privileged)
+                if outcome == "stalled":
+                    self.kill_detached(work_dir, tag, privileged)
                 reason = (
-                    f"produced no output for {stall_seconds}s, so it was treated as stuck"
+                    f"produced no output and used no CPU for {stall_seconds}s, so it was treated as stuck"
                     if outcome == "stalled" else
                     "stopped on the host without recording an exit code"
                 )
@@ -460,7 +660,8 @@ class Session:
                 )
             attempts_left -= 1
             resumed += 1
-            self.kill_detached(work_dir, tag, privileged)
+            if outcome == "stalled":
+                self.kill_detached(work_dir, tag, privileged)
             notice = (
                 f"\n[launchforge] no progress for {stall_seconds}s — resuming the step "
                 f"(attempt {resumed + 1}).\n"
@@ -468,9 +669,7 @@ class Session:
                 f"\n[launchforge] the step stopped without an exit code — resuming it "
                 f"(attempt {resumed + 1}).\n"
             )
-            collected.append(notice)
-            collected_chars += len(notice)
-            notify(notice)
+            add_notice(notice)
 
     def _wrap(self, command: str, privileged: bool) -> str:
         """Apply the strict shell and, when required, non-interactive sudo."""

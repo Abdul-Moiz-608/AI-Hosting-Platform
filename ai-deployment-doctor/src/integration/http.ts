@@ -6,6 +6,12 @@ import { DoctorService, type DoctorRequest } from "../doctor/service.js";
 import { DoctorLlmClient } from "../diagnosis/kimi-client.js";
 import type { DoctorExecutor } from "../types.js";
 
+// Build stamp reported by /health. Bump this together with the expected
+// stamp in start.ps1 and start.sh whenever Doctor behaviour changes: the
+// start scripts restart an already-running Doctor whose stamp is missing
+// or stale instead of leaving an old process serving forever.
+export const DOCTOR_BUILD_STAMP = "2026-12-27-long-step-1";
+
 const jobs = new Map<string, Promise<unknown>>();
 const results = new Map<string, unknown>();
 const requests = new Map<string, DoctorRequest>();
@@ -36,7 +42,7 @@ export function createDoctorServer(doctor?: DoctorService, executor?: DoctorExec
   return createServer(async (req, res) => {
     try {
       const path = new URL(req.url ?? "/", "http://localhost").pathname;
-      if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok", mode: new DoctorLlmClient().mode() });
+      if (req.method === "GET" && path === "/health") return json(res, 200, { status: "ok", mode: new DoctorLlmClient().mode(), build: DOCTOR_BUILD_STAMP, version: DOCTOR_BUILD_STAMP });
       if (process.env.DOCTOR_SHARED_TOKEN && req.headers["x-doctor-token"] !== process.env.DOCTOR_SHARED_TOKEN) return json(res, 401, { error: "doctor token required" });
       if (req.method === "POST" && path === "/doctor/jobs") {
         const request = await body(req) as DoctorRequest;

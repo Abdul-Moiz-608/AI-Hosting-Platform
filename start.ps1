@@ -270,12 +270,50 @@ try {
   $doctorHost = "127.0.0.1"; $doctorPort = 8010; $doctorUrl = "http://127.0.0.1:8010"
 }
 
-function Test-DoctorHealthy {
+# Expected Doctor build stamp (keep in sync with DOCTOR_BUILD_STAMP in
+# ai-deployment-doctor/src/integration/http.ts and start.sh). A Doctor
+# that is healthy but reports a missing/stale stamp is an old process
+# from before an update: restart it via data\doctor.pid instead of
+# leaving it serving forever.
+$expectedDoctorBuild = "2026-12-27-long-step-1"
+$doctorPidFile = Join-Path $PSScriptRoot "data\doctor.pid"
+
+function Get-DoctorHealth {
   try {
     # GET /health is unauthenticated on the Doctor service.
-    $null = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "$doctorUrl/health"
-    return $true
-  } catch { return $false }
+    $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "$doctorUrl/health"
+    return ($response.Content | ConvertFrom-Json)
+  } catch { return $null }
+}
+function Test-DoctorHealthy {
+  $health = Get-DoctorHealth
+  return ($null -ne $health -and $health.status -eq "ok")
+}
+function Stop-StaleDoctor {
+  # Kill only the PID we recorded at start, and only if it is still a
+  # node process (guards against PID reuse). Returns $true when the
+  # Doctor port is free afterwards.
+  if (-not (Test-Path $doctorPidFile)) { return $false }
+  $recordedPid = 0
+  try { $recordedPid = [int]((Get-Content $doctorPidFile -Raw).Trim()) } catch { return $false }
+  if ($recordedPid -le 0) { return $false }
+  $proc = Get-Process -Id $recordedPid -ErrorAction SilentlyContinue
+  if (-not $proc) { return (-not (Test-DoctorHealthy)) }
+  if ($proc.ProcessName -ne "node") {
+    Write-Host "AI Doctor: recorded pid $recordedPid is now '$($proc.ProcessName)', not node - not killing it." -ForegroundColor Yellow
+    return $false
+  }
+  Write-Host "AI Doctor: stopping stale Doctor (pid $recordedPid)..." -ForegroundColor Yellow
+  Stop-Process -Id $recordedPid -Force -ErrorAction SilentlyContinue
+  $deadline = (Get-Date).AddSeconds(5)
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Test-DoctorHealthy)) {
+      Remove-Item $doctorPidFile -Force -ErrorAction SilentlyContinue
+      return $true
+    }
+    Start-Sleep -Milliseconds 300
+  }
+  return $false
 }
 
 $doctorProcess = $null
@@ -285,9 +323,24 @@ function Start-Doctor {
     Write-Host "           Make sure a Doctor is running at $doctorUrl, or set DOCTOR_URL=http://127.0.0.1:8010 in .env and rerun .\start.ps1." -ForegroundColor Yellow
     return
   }
-  if (Test-DoctorHealthy) {
-    Write-Host "AI Doctor already running at $doctorUrl - leaving it as is." -ForegroundColor Green
-    return
+  $health = Get-DoctorHealth
+  if ($null -ne $health -and $health.status -eq "ok") {
+    if ($health.build -eq $expectedDoctorBuild) {
+      Write-Host "AI Doctor already running at $doctorUrl (build $expectedDoctorBuild) - leaving it as is." -ForegroundColor Green
+      return
+    }
+    $runningBuild = if ($health.build) { $health.build } else { "(none reported - old Doctor)" }
+    Write-Host "AI Doctor already running at $doctorUrl but its build is stale: $runningBuild, expected $expectedDoctorBuild." -ForegroundColor Yellow
+    if (Stop-StaleDoctor) {
+      Write-Host "Stale AI Doctor stopped; starting the current Doctor..." -ForegroundColor Yellow
+      # fall through to the normal start path below
+    } else {
+      Write-Host "Could not restart the stale AI Doctor automatically (no usable data\doctor.pid)." -ForegroundColor Yellow
+      Write-Host "  Fix (one step): run  Get-NetTCPConnection -LocalPort $doctorPort -State Listen | Select-Object OwningProcess" -ForegroundColor Yellow
+      Write-Host "  then  Stop-Process -Id <OwningProcess> -Force   and rerun .\start.ps1." -ForegroundColor Yellow
+      Write-Host "  Continuing with the stale Doctor for this session; LaunchForge will still start." -ForegroundColor Yellow
+      return
+    }
   }
   if (-not (Get-Command node -ErrorAction SilentlyContinue) -or -not (Get-Command npm -ErrorAction SilentlyContinue)) {
     Write-Host "AI Doctor unavailable: Node.js/npm not found on PATH." -ForegroundColor Yellow
@@ -348,6 +401,11 @@ function Start-Doctor {
   } finally {
     Remove-Item Env:DOCTOR_HOST, Env:DOCTOR_PORT -ErrorAction SilentlyContinue
   }
+  if ($script:doctorProcess) {
+    # Recorded so a later start.ps1 can restart exactly this process if
+    # it turns out to be a stale Doctor build.
+    Set-Content -Path $doctorPidFile -Value $script:doctorProcess.Id -Encoding ASCII
+  }
 
   $deadline = (Get-Date).AddSeconds(15) # bounded health wait
   while ((Get-Date) -lt $deadline) {
@@ -360,6 +418,7 @@ function Start-Doctor {
       Get-Content "data\doctor.err.log" -Tail 20 -ErrorAction SilentlyContinue |
         ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
       Write-Host "  Common cause: port $doctorPort already in use - free it or change DOCTOR_URL in .env, then rerun .\start.ps1." -ForegroundColor Yellow
+      Remove-Item $doctorPidFile -Force -ErrorAction SilentlyContinue
       $script:doctorProcess = $null
       return
     }
@@ -370,6 +429,7 @@ function Start-Doctor {
     ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
   Write-Host "  Check that port $doctorPort is free and DOCTOR_URL in .env is correct, then rerun .\start.ps1." -ForegroundColor Yellow
   Stop-Process -Id $script:doctorProcess.Id -Force -ErrorAction SilentlyContinue
+  Remove-Item $doctorPidFile -Force -ErrorAction SilentlyContinue
   $script:doctorProcess = $null
 }
 Start-Doctor
@@ -381,5 +441,6 @@ try {
   if ($doctorProcess -and -not $doctorProcess.HasExited) {
     Write-Host "Stopping AI Doctor (pid $($doctorProcess.Id))..." -ForegroundColor Cyan
     Stop-Process -Id $doctorProcess.Id -Force -ErrorAction SilentlyContinue
+    Remove-Item $doctorPidFile -Force -ErrorAction SilentlyContinue
   }
 }

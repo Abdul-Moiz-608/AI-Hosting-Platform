@@ -246,6 +246,11 @@ class StepDiagnostics(BaseModel):
     port_status: str = ""
     directory_listing: str = ""
     app_log_tail: str = ""
+    # Bounded resource snapshot (free/swapon/df) as context only; its rows
+    # are never root-cause/exact-error lines.
+    resources: str = ""
+    # Bounded tail of the failed step's own log file (ls header stripped).
+    step_log_tail: str = ""
     # Approved remediations already attempted for this step, in order:
     # {"remediation_id", "classification", "result": FIXED|FAILED, "detail"}.
     tried_fixes: list[dict] = Field(default_factory=list)

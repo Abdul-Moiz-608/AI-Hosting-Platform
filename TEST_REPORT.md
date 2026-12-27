@@ -698,3 +698,27 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
   deployment completes) + ai-deployment-doctor/tests/provider-pool.test.ts
   (rotation, 429 failover+cooldown, mocked endpoints). Suites: 404 Python
   + 80 Doctor passing.
+
+## 2026-12-27 Long-step vanishing install (killed/stalled, resumed 3x)
+- Root cause: detached-step probe checked only the leader PID; first dead
+  probe declared "vanished", then the resume path group-killed any surviving
+  npm/pip child and relaunched from scratch, burning the resume budget in
+  ~40s. No reattach existed after SSH drop/Doctor retry. Exact error was a
+  df resource line; glued DOCTOR_URL persisted because a stale Doctor
+  process from before the pull was left running forever.
+- Transport: probe v2 (process-group alive via /proc, group CPU ticks,
+  launch token); vanished only after >=3 dead probes + >=15s grace; probe
+  failures are observer loss, never kill work; reattach to still-running
+  same-command work (token match) instead of relaunch; stall only on no
+  log growth AND no CPU advance; command in subshell + atomic exit sentinel.
+- Evidence: resource/heartbeat/ls lines can never be exact error; npm ERR!/
+  pip ERROR/OOM lines preferred; resources + step_log_tail separate fields;
+  empty log stated explicitly.
+- Memory: pre-install RAM/swap check, auto 2G swap if RAM<2GB and no swap,
+  NODE_OPTIONS sized to RAM (low-memory caps at min(1024, sized)), shared
+  npm cache /opt/launchforge/.npm-cache, audit/fund/progress off.
+- Glued DOCTOR_URL: detail sanitized on receipt/display in Python; Doctor
+  /health build stamp; start.ps1/start.sh restart stale Doctor via PID file.
+- Proof: tests/test_detached_reattach.py (13) + tests/test_long_step_evidence_memory.py
+  (11); slow-install E2E >2min with simulated SSH observer drop completes
+  without resume. Suites: 428 Python + 80 Doctor passing.
