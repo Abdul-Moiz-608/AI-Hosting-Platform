@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shlex
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -81,6 +82,11 @@ class TemplateContext:
         # resolves the artifact on the server at start time.
         detected = (detection.get("start_cmd") or "").strip()
         self.start_cmd_rejected = is_unsafe_start_command(detected)
+        # Brace $PORT/$HOST in the generated artifacts: systemd substitutes
+        # them only as whole words, so a detected "caddy ... --listen :$PORT"
+        # or "uvicorn --port=$PORT" would reach the app literally. The
+        # user's own files are never rewritten - only generated artifacts.
+        detected = re.sub(r"\$(PORT|HOST)\b", r"${\1}", detected)
         self.start_cmd = detected if (detected and not self.start_cmd_rejected) else self._safe_start()
 
     @property

@@ -623,6 +623,41 @@
               </div>
             </div>
 
+            <!-- Doctor in-run repair: deployment has NOT failed while this shows.
+                 Fixing -> Verifying -> Fixed, then it dismisses itself and the
+                 deployment continues. Only a final escalation replaces it with
+                 the failure panel below. -->
+            <div id="doctor-repair" class="doctor-repair d-none" role="status" aria-live="polite" data-phase="fixing">
+              <div class="doctor-repair-orb" aria-hidden="true">
+                <span class="doctor-repair-ring"></span>
+                <span class="doctor-repair-ring ring-b"></span>
+                <span class="doctor-repair-sat sat-a"></span>
+                <span class="doctor-repair-sat sat-b"></span>
+                <span class="doctor-repair-core"><i data-lucide="stethoscope"></i></span>
+              </div>
+              <div class="doctor-repair-body">
+                <div class="doctor-repair-kicker"><span class="doctor-repair-live" aria-hidden="true"></span>AI Doctor · deployment continues</div>
+                <strong id="doctor-repair-title">Doctor is fixing…</strong>
+                <p id="doctor-repair-detail">An error was detected. Deployment is paused at this step while the Doctor applies an approved fix — it has not failed.</p>
+                <dl class="doctor-repair-facts">
+                  <div id="doctor-repair-root-wrap" class="d-none">
+                    <dt>Root cause</dt>
+                    <dd id="doctor-repair-root-cause"></dd>
+                  </div>
+                  <div id="doctor-repair-fix-wrap" class="d-none">
+                    <dt id="doctor-repair-fix-label">Approved fix</dt>
+                    <dd id="doctor-repair-fix"></dd>
+                  </div>
+                </dl>
+                <ol class="doctor-repair-phases" aria-label="Doctor repair progress">
+                  <li data-repair-phase="fixing"><i data-lucide="wrench"></i><span>Fixing</span></li>
+                  <li data-repair-phase="verifying"><i data-lucide="shield-check"></i><span>Verifying</span></li>
+                  <li data-repair-phase="fixed"><i data-lucide="check"></i><span>Fixed — continuing</span></li>
+                </ol>
+              </div>
+              <span id="doctor-repair-attempt" class="doctor-repair-attempt d-none"></span>
+            </div>
+
             <!-- Gated stages, in execution order -->
             <ol id="exec-stages" class="exec-stages">
               <li class="exec-stage" data-stage="SSH">

@@ -120,6 +120,14 @@ same information. If the panel only shows a generic message, expand the
 transparency log — and hard-refresh (Ctrl+F5) after updating LaunchForge
 so the browser is not running a cached old `app.js`.
 
+Fixable failures no longer stop the deployment: the Doctor pauses the
+step, shows **Doctor is fixing… / Verifying… / Fixed — continuing
+deployment**, applies an approved fix (for example rewriting an
+unexpanded `$PORT` in the installed service unit), verifies the service,
+and continues the same run. Deployment stops only for serious issues such
+as a crash in your own code, a dependency conflict, or a port held by an
+unknown process.
+
 The Doctor card states its mode honestly: **Deterministic** (known-failure
 classification and safe fixes) runs with **no AI key at all** — a Kimi or
 Groq key is optional and only adds AI diagnosis for unknown failures. The

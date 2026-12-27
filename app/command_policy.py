@@ -302,6 +302,90 @@ def _repair_launcher(params: dict[str, Any], plan: dict[str, Any]) -> str:
     )
 
 
+def placeholder_normalization_shell(unit_expr: str, port: int = 0,
+                                    launcher_expr: str = "") -> str:
+    """Idempotent shell that normalizes $PORT/$HOST placeholders in a
+    LaunchForge-generated systemd unit (and generated launcher).
+
+    systemd substitutes ``$PORT`` only as a whole word, so embedded forms
+    (``:$PORT``, ``0.0.0.0:$PORT``, ``--port=$PORT``) reach the app
+    literally and it rejects its listen address. Every unbraced form is
+    rewritten to ``${PORT}``/``${HOST}`` (already-braced forms are
+    untouched: the pattern cannot match ``${PORT}``), and the unit is
+    pinned to ``Environment=PORT=<assigned>`` / ``Environment=HOST=0.0.0.0``
+    so substitution always has a value even on plans generated before the
+    template carried those lines. ``unit_expr``/``launcher_expr`` are
+    already shell expressions (a quoted path or a ``"$var"``); only
+    generated files are ever passed here, never user code.
+    """
+    parts = [
+        f"sed -i '/^ExecStart/s/\\$PORT/${{PORT}}/g; /^ExecStart/s/\\$HOST/${{HOST}}/g' {unit_expr}",
+    ]
+    if port:
+        parts.append(
+            f"sed -i -e '/^Environment=PORT=/d' -e '/^Environment=HOST=/d' {unit_expr} && "
+            f"sed -i '0,/^ExecStart=/s|^ExecStart=|Environment=PORT={int(port)}\\n"
+            f"Environment=HOST=0.0.0.0\\nExecStart=|' {unit_expr}"
+        )
+    if launcher_expr:
+        # The generated launcher is a shell script: $PORT would expand
+        # there, but only if PORT is in the environment. Bracing is
+        # semantically identical and makes the placeholder unambiguous.
+        parts.append(
+            f"if [ -f {launcher_expr} ]; then "
+            f"sed -i 's/\\$PORT/${{PORT}}/g; s/\\$HOST/${{HOST}}/g' {launcher_expr}; fi"
+        )
+    return " && ".join(parts)
+
+
+def _normalize_unit_placeholders(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Unexpanded $PORT/$HOST in the start command: rewrite the installed
+    unit (and the generated launcher / unit artifact, so a later reinstall
+    cannot reintroduce it), pin Environment=PORT to the assigned port,
+    daemon-reload and restart only this deployment's own service.
+
+    A restart that still fails does not fail the remediation: the step
+    retry is the verification, and its fresh journal is re-classified for
+    the next bounded Doctor round instead of ending the deployment here.
+    """
+    service, release, slug = params["service"], params.get("release") or "", params["slug"]
+    port = int(params["port"])
+    unit = quote(f"/etc/systemd/system/{service}.service")
+    launcher = quote(release + "/deploy/start.sh") if release else ""
+    parts = [
+        f"if [ ! -f {unit} ]; then "
+        f"echo 'LAUNCHFORGE_UNIT_MISSING: installed unit {service}.service not found' >&2; "
+        "exit 1; fi",
+        placeholder_normalization_shell(unit, port, launcher),
+    ]
+    if release:
+        candidates = " ".join(
+            quote(f"{release}/deploy/{name}.service")
+            for name in dict.fromkeys((slug, service, "app")))
+        parts.append(
+            f"for artifact in {candidates}; do "
+            "if [ -f \"$artifact\" ]; then "
+            + placeholder_normalization_shell('"$artifact"', port)
+            + "; fi; done"
+        )
+    parts.append(
+        f"if grep -E '^ExecStart.*\\$(PORT|HOST)([^A-Za-z0-9_]|$)' {unit} >/dev/null 2>&1; then "
+        "echo 'unexpanded $PORT/$HOST placeholder still present in ExecStart after normalization' >&2; "
+        "exit 1; fi"
+    )
+    parts.append(
+        "{ systemctl daemon-reload || "
+        "{ echo 'systemctl daemon-reload failed after placeholder normalization' >&2; exit 1; }; "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} 2>&1 || true; "
+        f"echo \"service state after placeholder normalization: "
+        f"$(systemctl is-active {quote(service)} 2>/dev/null || echo unknown)\"; "
+        f"echo '[launchforge] AI Doctor: $PORT/$HOST placeholders normalized to "
+        f"${{PORT}}/${{HOST}} with Environment=PORT={port}; service restarted'; }}"
+    )
+    return " && ".join(parts)
+
+
 def _reset_failed_service(params: dict[str, Any], plan: dict[str, Any]) -> str:
     """Start-limit-hit / stale unit state: reload unit definitions and clear
     the failed state so the step retry can actually start the service."""
@@ -321,6 +405,11 @@ def _reinstall_service_unit(params: dict[str, Any], plan: dict[str, Any]) -> str
     the release (fixed candidate paths only) and reload systemd."""
     release, service, slug = params["release"], params["service"], params["slug"]
     candidates = " ".join(quote(f"deploy/{name}.service") for name in dict.fromkeys((slug, service, "app")))
+    installed = quote("/etc/systemd/system/" + service + ".service")
+    port = (plan.get("resources") or {}).get("host_port")
+    normalize = placeholder_normalization_shell(
+        installed, int(port) if isinstance(port, int) else 0,
+        quote(release + "/deploy/start.sh"))
     return (
         f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
         f"unit=''; for candidate in {candidates}; do "
@@ -328,7 +417,9 @@ def _reinstall_service_unit(params: dict[str, Any], plan: dict[str, Any]) -> str
         "if [ -z \"$unit\" ]; then "
         "echo 'LAUNCHFORGE_UNIT_MISSING: no generated systemd unit artifact in the release deploy/ directory' >&2; "
         "exit 1; fi; "
-        f"install -m 644 \"$unit\" {quote('/etc/systemd/system/' + service + '.service')} && "
+        # An artifact from an older plan may still carry :$PORT; reinstalling
+        # it verbatim would reintroduce the exact failure being repaired.
+        f"install -m 644 \"$unit\" {installed} && {normalize} && "
         "systemctl daemon-reload && "
         f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
         f"echo '[launchforge] AI Doctor: systemd unit {service} reinstalled from the release artifact'"
@@ -476,7 +567,7 @@ def _rollback_to_previous_release(params: dict[str, Any], plan: dict[str, Any]) 
         f"unit_norm=$(mktemp) && cp \"$unit\" \"$unit_norm\" && "
         f"sed -i -E \"s|^WorkingDirectory=.*|WorkingDirectory=$previous|; "
         f"s/^User=.*/User={user}/; s/^Group=.*/Group={user}/\" \"$unit_norm\" && "
-        f"sed -i '/^ExecStart=/s/\\$PORT/${{PORT}}/g' \"$unit_norm\"; "
+        + placeholder_normalization_shell('"$unit_norm"', port) + "; "
         f"exec_bin=$(grep -m1 '^ExecStart=' \"$unit_norm\" | sed 's/^ExecStart=//' | awk '{{print $2}}'); "
         f"if [ -n \"$exec_bin\" ] && [ -x \"$previous/.venv/bin/$exec_bin\" ]; then "
         f"sed -i \"s|^ExecStart=/usr/bin/env $exec_bin |ExecStart=$previous/.venv/bin/$exec_bin |\" \"$unit_norm\"; fi; "
@@ -541,6 +632,13 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         "Reinstall the generated systemd unit artifact from the release (unit not found)",
                         True, {"release": "path", "service": "service", "slug": "slug"},
                         _reinstall_service_unit),
+        RemediationSpec("NORMALIZE_UNIT_PLACEHOLDERS",
+                        "Rewrite unexpanded $PORT/$HOST in the installed unit and generated "
+                        "launcher to ${PORT}/${HOST}, pin Environment=PORT to the assigned "
+                        "port, daemon-reload and restart the owned service",
+                        True, {"service": "service", "release": "optional_path",
+                               "slug": "slug", "port": "port"},
+                        _normalize_unit_placeholders),
         RemediationSpec("REINSTALL_PYTHON_DEPENDENCIES",
                         "Reinstall declared Python dependencies into the release venv (No module named)",
                         True, {"release": "path"}, _reinstall_python_dependencies),
@@ -727,6 +825,20 @@ _ENV_VAR = re.compile(
 _LISTENING_PORT = re.compile(
     r"(?:Uvicorn running on|listening on|server (?:started|listening)|"
     r"started server process|Application startup complete)[^\n]*?:(\d{2,5})\b", re.I)
+# Unexpanded placeholder evidence. systemd substitutes $PORT only as a
+# whole word, so an *embedded* form in ExecStart (":$PORT", "0.0.0.0:$PORT",
+# "--port=$PORT", "$HOST:$PORT") reaches the app literally. A whole-word
+# "--port $PORT" is valid systemd and is not evidence on its own. The
+# error-context form covers apps that name the literal placeholder in
+# their rejection ("invalid listener address :$PORT", "'$PORT' is not a
+# valid integer", ERR_SOCKET_BAD_PORT ... $PORT).
+_PLACEHOLDER_EXECSTART = re.compile(
+    r"(?m)^ExecStart[^\n]*?(?:[^\s=]\$(PORT|HOST)\b|=\$(PORT|HOST)\b"
+    r"|\$(PORT|HOST)[^\sA-Za-z0-9_])")
+_PLACEHOLDER_ERROR = re.compile(
+    r"(?i)(?:invalid|not a valid|unexpanded|bad port|for input string|"
+    r"number ?format|failed to parse|could not parse)[^\n]*\$(PORT|HOST)\b"
+    r"|\$(PORT|HOST)\b[^\n]*(?:invalid|not a valid|unexpanded|bad port)")
 
 
 def _service_user(plan: dict[str, Any], resources: dict[str, Any]) -> str:
@@ -776,6 +888,45 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
             classification, owner, confidence, remediation_id, params or {},
             user_action=next_action if owner == "USER" else "",
             root_cause=root_cause, signature=signature, next_action=next_action)
+
+    # ── Unexpanded $PORT/$HOST placeholder (fixable in-run) ───────────────
+    # Checked first for service steps: the collected unit file is direct
+    # evidence, and this LaunchForge-generated defect must be repaired and
+    # the same step retried in this run - never reported as "update and
+    # retry". It outranks a traceback in the same journal because the app
+    # may have crashed *on* the literal placeholder; if a genuine code
+    # error remains after normalization, the retry surfaces it and stops.
+    if step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT"}:
+        placeholder = _PLACEHOLDER_EXECSTART.search(text) or _PLACEHOLDER_ERROR.search(text)
+        if placeholder:
+            name = next((g for g in placeholder.groups() if g), "PORT")
+            port = host_port or (
+                resources.get("app_port") if isinstance(resources.get("app_port"), int) else 0)
+            signature = ("execstart-unexpanded-port" if name == "PORT"
+                         else "execstart-unexpanded-host")
+            root_cause = (
+                f"The service start command contained an unexpanded ${name} placeholder "
+                f"(systemd only substitutes ${name} as a whole word, so embedded forms "
+                f"like :${name} or --port=${name} reach the application literally), "
+                "so the server rejected its listen address.")
+            if service and _SAFE_SERVICE.match(service) and port:
+                return diag("SYSTEMD", "LAUNCHFORGE", 0.95,
+                            "NORMALIZE_UNIT_PLACEHOLDERS",
+                            {"service": service, "release": safe_release,
+                             "slug": slug, "port": int(port)},
+                            root_cause=root_cause, signature=signature,
+                            next_action=(
+                                "AI Doctor rewrites $PORT/$HOST to ${PORT}/${HOST} in the "
+                                "installed unit and generated launcher, pins "
+                                f"Environment=PORT={int(port)}, restarts the service and "
+                                "retries this step in the same run; no project change "
+                                "is needed."))
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.9, None,
+                        root_cause=root_cause, signature=signature,
+                        next_action=(
+                            "Redeploy so the generated unit is normalized "
+                            "($PORT rewritten to ${PORT}) and installed, then retry; "
+                            "no project change is needed."))
 
     # ── systemd exec / identity / namespace / chdir (journal signatures) ──
     if "203/exec" in low or "failed to execute" in low and "status=" in low:
@@ -971,19 +1122,6 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     root_cause="The declared dependencies cannot be resolved as committed.",
                     signature="dependency-resolution",
                     next_action="Fix the manifest/lockfile in the project and commit it, then retry.")
-
-    # ── ExecStart port placeholder ────────────────────────────────────────
-    # systemd substitutes $PORT only as a whole word; an embedded `:$PORT`
-    # reaches caddy/php literally. Unit normalization now rewrites it to
-    # ${PORT}, so the fix is update + retry, not a Caddyfile repair.
-    if "invalid listener address" in low and "$port" in low:
-        return diag("SYSTEMD", "LAUNCHFORGE", 0.95, None,
-                    root_cause=("The service start command contained an unexpanded $PORT placeholder "
-                                "(systemd only substitutes $PORT as a whole word), so the server "
-                                "rejected its listen address."),
-                    signature="execstart-unexpanded-port",
-                    next_action=("Update LaunchForge (unit normalization rewrites $PORT to ${PORT}) "
-                                 "and retry the deployment; no project change is needed."))
 
     # ── Caddy / proxy configuration ───────────────────────────────────────
     if any(m in low for m in ("adapting config using caddyfile", "parsing caddyfile",

@@ -528,3 +528,25 @@ artifact preview section. No backend files changed. Validation:
 `node --check` on `app.js`/`fx.js`, ID cross-check (0 missing),
 local serve smoke (HTML/CSS/JS 200s), grep for removed sections,
 backend hash comparison, pytest run — see coordinator report.
+
+## Doctor in-run repair (2026-12-27)
+
+Incident: Verify application health failed on unexpanded `:$PORT` in an
+already-installed unit; Doctor only started after the deployment failed.
+Root causes: classification had no remediation ID; normalization only ran
+inside INSTALL_SERVICE_UNIT (resume/retry skips install); health check
+polled ~62s without checking systemd state.
+
+Fix: `NORMALIZE_UNIT_PLACEHOLDERS` approved remediation; any step/health
+failure classified fixable now pauses the step, emits
+doctor.fixing/verifying/fixed, applies the approved fix, retries the same
+step and continues the same run (3 rounds/step, 8/run). Serious/unfixable
+(user traceback, dependency conflict, unknown port holder, credentials)
+still stops with the diagnostics panel. Health check early-exits on
+failed/crash-loop units. Frontend shows animated Doctor fixing/verifying/
+fixed banner; deployment does not show failed during repair.
+
+Proof: 329 Python tests + 76 Doctor tests passing; real systemd+Caddy
+legacy-unit reproduction in this VM — unit with `:$PORT` failed, rendered
+remediation normalized unit + launcher, pinned Environment=PORT, restarted
+service to active, HTTP 200. Not yet proven: his Linode retry from his PC.

@@ -632,7 +632,8 @@ def _step_message(kind: str, step_id: str, data: dict) -> str:
             else f"timeout {data.get('timeout_seconds')}s"
         )
         return f"{data.get('title') or step_id} started ({budget}, risk {data.get('risk')})."
-    if kind in {"step.remediation", "doctor.audit", "step.diagnostics"}:
+    if kind in {"step.remediation", "doctor.audit", "step.diagnostics",
+                "doctor.fixing", "doctor.verifying", "doctor.fixed"}:
         return str(data.get("message") or kind)
     if kind == "step.retry":
         return f"{step_id} attempt {data.get('attempt')} failed on {data.get('reason')}; retrying."

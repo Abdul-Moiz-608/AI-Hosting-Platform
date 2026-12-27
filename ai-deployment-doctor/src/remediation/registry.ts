@@ -97,7 +97,8 @@ export const REMEDIATION_REGISTRY: ReadonlyMap<string, RemediationDefinition> = 
   ["REPAIR_CADDY_CONFIG", safe("REPAIR_CADDY_CONFIG", "Repair Caddy config", "Format, validate and reload the generated Caddyfile.")],
   ["REPAIR_ENV_FILE", safe("REPAIR_ENV_FILE", "Repair env file", "Recreate the runtime environment file with mode 600.")],
   ["REPAIR_DNS", safe("REPAIR_DNS", "Repair DNS", "Configure DNS resolvers when none are configured.")],
-  ["OPEN_FIREWALL_PORT", safe("OPEN_FIREWALL_PORT", "Open firewall port", "Open the published port in the active ufw/firewalld firewall.")]
+  ["OPEN_FIREWALL_PORT", safe("OPEN_FIREWALL_PORT", "Open firewall port", "Open the published port in the active ufw/firewalld firewall.")],
+  ["NORMALIZE_UNIT_PLACEHOLDERS", safe("NORMALIZE_UNIT_PLACEHOLDERS", "Normalize unit placeholders", "Rewrite unexpanded $PORT/$HOST in the installed unit and generated launcher to ${PORT}/${HOST}, pin Environment=PORT, daemon-reload and restart the owned service.")]
 ]);
 
 export const APPROVED_REMEDIATION_IDS = [...REMEDIATION_REGISTRY.keys()];

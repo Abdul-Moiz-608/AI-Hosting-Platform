@@ -1,6 +1,27 @@
+import re
 from functools import lru_cache
 from pathlib import Path
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _unglue_env_value(value: object) -> object:
+    """Repair a value glued to the next .env key.
+
+    A .env without a trailing newline plus an older start script appending
+    ``DOCTOR_URL=...`` produced ``GROQ_MODEL=openai/gpt-oss-120bDOCTOR_URL=
+    http://127.0.0.1:8010`` on one line, which then showed verbatim in the
+    Doctor status. Model names/URLs never contain ``KEY=``, so cut the
+    value at a glued key assignment instead of propagating the corruption.
+    """
+    if not isinstance(value, str):
+        return value
+    cleaned = value.strip().strip('"').strip("'")
+    glued = re.search(r"[A-Z][A-Z0-9_]{2,}=", cleaned)
+    if glued:
+        cleaned = cleaned[:glued.start()].strip()
+    return cleaned
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -157,6 +178,12 @@ class Settings(BaseSettings):
     environment_runtime_file_mode: int = 0o600
     # Log lines kept for health-check failure diagnosis.
     execution_diagnostic_log_lines: int = 40
+
+    @field_validator("groq_model", "groq_fallback_model", "kimi_model",
+                     "kimi_fallback_model", "doctor_url", mode="after")
+    @classmethod
+    def _repair_glued_env_values(cls, value: str) -> str:
+        return str(_unglue_env_value(value) or "")
 
 
 @lru_cache

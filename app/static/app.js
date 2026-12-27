@@ -195,6 +195,23 @@ function extractDiagnostics(...sources) {
   return diag;
 }
 
+/* Doctor in-run repair: while the Doctor repairs, deployment has NOT
+   failed. doctor.fixing/verifying/fixed (SSE or transparency-log replay)
+   and doctor state on polling payloads drive one banner; a failure panel
+   is deferred until a final escalation confirms it. State lives here so
+   renderDoctorStatus can sync it before Part E below has executed. */
+const doctorRepair = {
+  active: false, phase: '', rootCause: '', fix: '', stepId: '', stepTitle: '',
+  stage: '', attempt: '', dismissTimer: null, pendingTimer: null,
+  pendingFailure: null, lastFailedStep: null,
+};
+/* Grace for a doctor.fixing to follow a step/error failure before the
+   failure panel is shown; terminal run status confirms sooner. */
+const DOCTOR_REPAIR_GRACE_MS = 5000;
+/* While a repair is confirmed active, a stray error is held this long
+   awaiting doctor.fixed / escalation (backend remediation budget). */
+const DOCTOR_REPAIR_HOLD_MS = 15 * 60 * 1000;
+
 const BARE_EXIT_CODE = /^(?:[^:]{0,40}?:\s*)?(?:(?:failed|exited|exit|returned?|terminated)(?:\s+with)?\s+)?(?:exit(?:\s+(?:code|status))?|return\s*code|code|rc|status)\s*[:=]?\s*-?\d+\.?$/i;
 
 /* Honest Doctor mode. Deterministic diagnosis needs no AI key; an LLM
@@ -1140,6 +1157,9 @@ function renderDoctorStatus(doctor, { log = true } = {}) {
   if (!document.querySelector('#execution')?.classList.contains('d-none')) {
     setCurrentActivity(`AI Doctor · ${DOCTOR_STATUS_LABELS[doctor.status] || doctor.status}${doctor.detail ? ` · ${doctor.detail}` : ''}`, 'doctor');
   }
+  /* Polling fallback: REMEDIATING/POST_VALIDATING/ESCALATED etc. on the
+     job payload reflect in the repair banner even if SSE was missed. */
+  syncDoctorRepairFromDoctor(doctor);
   refreshIcons();
 }
 
@@ -1960,7 +1980,384 @@ function setCurrentActivity(message, source = 'deployment') {
   host.querySelector('svg')?.classList.toggle('is-static', source !== 'deployment');
 }
 
+/* ── Doctor in-run repair banner ───────────────────────────────
+   Fixing -> Verifying -> Fixed (auto-dismiss, deployment continues).
+   Progress stages/steps stay in their running state throughout; the
+   failure panel only appears on final escalation (doctor.escalated,
+   an explicitly final error, grace expiry with no repair, or a
+   terminal run status with no active repair on the payload). */
+const DOCTOR_PHASE_TITLES = {
+  fixing: 'Doctor is fixing…',
+  verifying: 'Doctor is verifying…',
+  fixed: 'Fixed — continuing deployment',
+};
+const DOCTOR_PHASE_DETAILS = {
+  fixing: 'An error was detected. Deployment is paused at this step while the Doctor applies an approved fix — it has not failed.',
+  verifying: 'The fix is applied. The Doctor is re-checking this step before deployment continues.',
+  fixed: 'The Doctor verified the fix. Deployment is continuing from where it stopped.',
+};
+const DOCTOR_PHASE_STAGE_NOTES = {
+  fixing: 'Doctor is fixing…',
+  verifying: 'Doctor is verifying the fix…',
+  fixed: 'Fixed — continuing deployment',
+};
+
+function normalizeDoctorPhase(value) {
+  const v = String(value || '').trim().toUpperCase().replace(/[\s.-]+/g, '_');
+  if (!v) return '';
+  if (['FIXING', 'REPAIRING', 'REMEDIATING', 'RECOVERING', 'REPAIR', 'REPAIR_START',
+       'DIAGNOSING', 'KNOWN_ISSUE', 'APPLYING_FIX'].includes(v)) return 'fixing';
+  if (['VERIFYING', 'VERIFICATION', 'POST_VALIDATING', 'VALIDATING', 'CANARY_CHECK',
+       'RETRYING', 'RE_CHECKING', 'RECHECKING'].includes(v)) return 'verifying';
+  if (['FIXED', 'RECOVERED', 'RESOLVED', 'DEPLOYMENT_RESUMED', 'RESUMED',
+       'VERIFIED', 'REPAIR_END'].includes(v)) return 'fixed';
+  if (['ESCALATED', 'ESCALATION', 'USER_ACTION_REQUIRED', 'FAILED', 'FAILURE'].includes(v)) return 'escalated';
+  return '';
+}
+
+function normalizeRepairStage(value) {
+  const v = String(value || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (['SSH'].includes(v)) return 'SSH';
+  if (['CAPABILITY', 'CAPABILITY_SCAN', 'SERVER', 'ENVIRONMENT'].includes(v)) return 'CAPABILITY';
+  if (['TRANSFER', 'PROJECT_TRANSFER'].includes(v)) return 'TRANSFER';
+  if (['VALIDATION', 'PREFLIGHT', 'PRE_VALIDATION', 'POST_VALIDATION'].includes(v)) return 'VALIDATION';
+  if (['EXECUTION', 'BUILD', 'STEP', 'STEPS', 'DEPLOY', 'DEPLOYMENT'].includes(v)) return 'EXECUTION';
+  return '';
+}
+
+/* Root cause + remediation name from any doctor event / payload shape
+   (flat, nested under data/doctor/repair/diagnostics, snake or camel). */
+function doctorRepairInfoFrom(source, fallbackMessage = '') {
+  const roots = [source, source?.data, source?.doctor, source?.repair,
+    source?.doctor_repair, source?.doctorRepair].filter(o => o && typeof o === 'object');
+  const merged = {};
+  for (const root of roots) {
+    for (const nested of [root.diagnostics, root.diagnosis, root.failure, root.report]) {
+      if (nested && typeof nested === 'object') Object.assign(merged, nested);
+    }
+    Object.assign(merged, root);
+  }
+  const diag = extractDiagnostics(merged);
+  const remediation = (merged.remediation && typeof merged.remediation === 'object')
+    ? merged.remediation : {};
+  const fix = diagText(
+    merged.remediation_name, merged.remediationName, remediation.name,
+    merged.fix_name, merged.fixName, merged.fix_applied, merged.fixApplied,
+    merged.applied_fix, merged.approved_fix, merged.approvedFix,
+    merged.remediation_id, merged.remediationId, remediation.id,
+    merged.action_id, merged.actionId,
+    typeof merged.remediation === 'string' ? merged.remediation : '',
+    typeof merged.fix === 'string' ? merged.fix : '',
+  );
+  const attemptNo = merged.attempt ?? merged.attempt_number ?? merged.attemptNumber ?? merged.round;
+  const attemptMax = merged.max_attempts ?? merged.maxAttempts ?? merged.max_rounds;
+  return {
+    rootCause: diag.rootCause || '',
+    /* A tried-fix is only "the fix" once verifying/fixed; explicit
+       remediation fields above are the fixing-phase source. */
+    fix: fix || '',
+    triedFix: diag.triedFixes[diag.triedFixes.length - 1] || '',
+    detail: diagText(merged.detail, merged.summary, fallbackMessage),
+    stepId: diagText(merged.step_id, merged.stepId, source?.step_id),
+    stepTitle: diagText(merged.step_title, merged.stepTitle, merged.title),
+    stage: normalizeRepairStage(diagText(merged.stage, merged.phase_stage, merged.gate)),
+    attempt: attemptNo ? `Attempt ${attemptNo}${attemptMax ? ` of ${attemptMax}` : ''}` : '',
+    diag,
+  };
+}
+
+/* Doctor state carried on a polling payload (run / job / doctor object):
+   doctor_repair{phase|state}, doctor{status|repair_state}, repair{...},
+   or repair-specific fields on the root. Run status itself is never read
+   as a doctor phase. Returns {phase, info} or null. */
+function parseDoctorRepairPayload(source) {
+  if (!source || typeof source !== 'object') return null;
+  const candidates = [
+    source.doctor_repair, source.doctorRepair, source.repair,
+    source.execution?.doctor_repair, source.execution?.doctorRepair,
+    source.execution?.repair, source.doctor, source.execution?.doctor,
+  ].filter(o => o && typeof o === 'object');
+  for (const candidate of candidates) {
+    const phase = normalizeDoctorPhase(
+      candidate.phase ?? candidate.repair_phase ?? candidate.repairPhase ??
+      candidate.state ?? candidate.repair_state ?? candidate.repairState ??
+      candidate.status);
+    if (phase) return { phase, info: doctorRepairInfoFrom(candidate), explicit: true };
+    if (candidate.active === true || candidate.repairing === true || candidate.fixing === true) {
+      return { phase: 'fixing', info: doctorRepairInfoFrom(candidate), explicit: true };
+    }
+  }
+  const rootPhase = normalizeDoctorPhase(
+    source.repair_state ?? source.repairState ?? source.doctor_state ??
+    source.doctorState ?? source.doctor_phase ?? source.doctorPhase ?? source.repair_phase);
+  if (rootPhase) return { phase: rootPhase, info: doctorRepairInfoFrom(source), explicit: true };
+  if (source.doctor_repairing === true || source.repair_in_progress === true ||
+      source.repairing === true) {
+    return { phase: 'fixing', info: doctorRepairInfoFrom(source), explicit: true };
+  }
+  return null;
+}
+
+function cancelPendingFailure() {
+  if (doctorRepair.pendingTimer) { clearTimeout(doctorRepair.pendingTimer); doctorRepair.pendingTimer = null; }
+  doctorRepair.pendingFailure = null;
+}
+
+function hideDoctorRepair() {
+  if (doctorRepair.dismissTimer) { clearTimeout(doctorRepair.dismissTimer); doctorRepair.dismissTimer = null; }
+  doctorRepair.active = false;
+  doctorRepair.phase = '';
+  document.querySelector('#doctor-repair')?.classList.add('d-none');
+}
+
+function clearDoctorRepairState() {
+  cancelPendingFailure();
+  hideDoctorRepair();
+  doctorRepair.rootCause = ''; doctorRepair.fix = '';
+  doctorRepair.stepId = ''; doctorRepair.stepTitle = '';
+  doctorRepair.stage = ''; doctorRepair.attempt = '';
+  doctorRepair.lastFailedStep = null;
+}
+
+function inferRepairStage() {
+  if (doctorRepair.stage) return doctorRepair.stage;
+  const active = document.querySelector('.exec-stage.is-active');
+  if (active) return active.dataset.stage;
+  const failed = document.querySelector('.exec-stage.is-failed');
+  if (failed) return failed.dataset.stage;
+  return doctorRepair.stepId ? 'EXECUTION' : '';
+}
+
+function showDoctorRepair(phase, info = {}) {
+  if (!DOCTOR_PHASE_TITLES[phase]) return;
+  const wasActive = doctorRepair.active;
+  /* A confirmed repair cancels any deferred failure panel. */
+  cancelPendingFailure();
+  if (doctorRepair.dismissTimer) { clearTimeout(doctorRepair.dismissTimer); doctorRepair.dismissTimer = null; }
+  doctorRepair.active = true;
+  doctorRepair.phase = phase;
+  if (info.rootCause) doctorRepair.rootCause = info.rootCause;
+  const fix = info.fix || (phase !== 'fixing' ? info.triedFix : '');
+  if (fix) doctorRepair.fix = fix;
+  if (info.stepId) doctorRepair.stepId = info.stepId;
+  if (info.stepTitle) doctorRepair.stepTitle = info.stepTitle;
+  if (info.stage) doctorRepair.stage = info.stage;
+  if (info.attempt) doctorRepair.attempt = info.attempt;
+  if (!doctorRepair.stepId && doctorRepair.lastFailedStep) {
+    doctorRepair.stepId = doctorRepair.lastFailedStep.stepId;
+    doctorRepair.stepTitle = doctorRepair.stepTitle || doctorRepair.lastFailedStep.title;
+    if (!doctorRepair.rootCause) {
+      doctorRepair.rootCause = doctorRepair.lastFailedStep.diag?.rootCause || '';
+    }
+  }
+
+  const banner = document.querySelector('#doctor-repair');
+  if (banner) {
+    banner.dataset.phase = phase;
+    banner.classList.remove('d-none');
+    document.querySelector('#doctor-repair-title').textContent = DOCTOR_PHASE_TITLES[phase];
+    const detail = info.detail && info.detail !== DOCTOR_PHASE_TITLES[phase]
+      ? info.detail : DOCTOR_PHASE_DETAILS[phase];
+    document.querySelector('#doctor-repair-detail').textContent = detail;
+    const rootWrap = document.querySelector('#doctor-repair-root-wrap');
+    rootWrap.classList.toggle('d-none', !doctorRepair.rootCause);
+    if (doctorRepair.rootCause) {
+      document.querySelector('#doctor-repair-root-cause').textContent = doctorRepair.rootCause;
+    }
+    const fixWrap = document.querySelector('#doctor-repair-fix-wrap');
+    fixWrap.classList.toggle('d-none', !doctorRepair.fix);
+    if (doctorRepair.fix) {
+      document.querySelector('#doctor-repair-fix-label').textContent =
+        phase === 'fixed' ? 'Fix applied' : 'Approved fix';
+      document.querySelector('#doctor-repair-fix').textContent = doctorRepair.fix;
+    }
+    const attempt = document.querySelector('#doctor-repair-attempt');
+    attempt.classList.toggle('d-none', !doctorRepair.attempt);
+    attempt.textContent = doctorRepair.attempt;
+    const order = ['fixing', 'verifying', 'fixed'];
+    banner.querySelectorAll('[data-repair-phase]').forEach(item => {
+      const idx = order.indexOf(item.dataset.repairPhase);
+      item.classList.toggle('is-current', item.dataset.repairPhase === phase);
+      item.classList.toggle('is-done', idx < order.indexOf(phase));
+      if (item.dataset.repairPhase === phase) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    });
+  }
+  /* The failure panel must not sit under a live repair. */
+  document.querySelector('#exec-blocked')?.classList.add('d-none');
+
+  /* Stages/steps stay running, never failed, while the Doctor works. */
+  const stage = inferRepairStage();
+  if (stage) {
+    doctorRepair.stage = stage;
+    /* A stage that already completed (capability/validation re-scan
+       passed, deployment done) stays done under the Fixed banner. */
+    const row = document.querySelector(`.exec-stage[data-stage="${stage}"]`);
+    if (!(phase === 'fixed' && row?.classList.contains('is-done'))) {
+      setStage(stage, 'is-active', DOCTOR_PHASE_STAGE_NOTES[phase]);
+    }
+  }
+  if (doctorRepair.stepId) {
+    if (phase === 'fixed') {
+      upsertStep(doctorRepair.stepId, doctorRepair.stepTitle, 'SUCCEEDED',
+        'Fixed by Doctor — continuing deployment', 'repaired', null, { fromDoctor: true });
+    } else {
+      upsertStep(doctorRepair.stepId, doctorRepair.stepTitle, 'RUNNING',
+        doctorRepair.rootCause
+          ? `${DOCTOR_PHASE_TITLES[phase]} Root cause: ${doctorRepair.rootCause}`
+          : DOCTOR_PHASE_TITLES[phase],
+        'Doctor repairing', null, { fromDoctor: true });
+    }
+  }
+  const status = document.querySelector('#exec-status');
+  if (status) {
+    status.className = 'badge-modern';
+    status.textContent = phase === 'fixed' ? 'Running' : 'Doctor repairing…';
+  }
+  document.querySelector('#exec-retry')?.classList.add('d-none');
+  document.querySelector('#exec-start')?.classList.add('d-none');
+  document.querySelector('#exec-preflight')?.classList.add('d-none');
+  document.querySelector('#exec-cancel')?.classList.remove('d-none');
+  setCurrentActivity(
+    `${DOCTOR_PHASE_TITLES[phase]}${doctorRepair.rootCause ? ` · ${doctorRepair.rootCause}` : ''}`,
+    'doctor');
+  refreshIcons();
+  if (!wasActive && banner && !document.querySelector('#execution')?.classList.contains('d-none')) {
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    banner.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+  }
+  if (phase === 'fixed') {
+    /* Success state, then auto-dismiss as deployment continues. */
+    doctorRepair.dismissTimer = setTimeout(() => {
+      hideDoctorRepair();
+      doctorRepair.stepId = ''; doctorRepair.stepTitle = '';
+      doctorRepair.rootCause = ''; doctorRepair.fix = ''; doctorRepair.attempt = '';
+    }, 4500);
+  }
+}
+
+/* Confirm a deferred failure: only now does the failure panel show. */
+function confirmPendingFailure() {
+  const pending = doctorRepair.pendingFailure;
+  if (!pending) return false;
+  cancelPendingFailure();
+  hideDoctorRepair();
+  const failed = doctorRepair.lastFailedStep;
+  if (failed) {
+    upsertStep(failed.stepId, failed.title, 'FAILED',
+      failed.diag?.rootCause || failed.note, failed.extra, failed.diag, { final: true });
+  }
+  if (pending.stage) {
+    setStage(pending.stage, 'is-failed',
+      pending.diag?.rootCause || 'Failed — see the failure panel');
+  }
+  renderBlocked(pending.title, pending.message || '', pending.items || [], pending.diag);
+  setCurrentActivity(
+    `Deployment failed · ${pending.diag?.rootCause || pending.message || 'See the failure panel below.'}`,
+    'deployment');
+  if (pending.onConfirm) pending.onConfirm();
+  return true;
+}
+
+/* Hold a failure back while a Doctor repair may still save the run.
+   Final escalations confirm immediately; a confirmed repair holds it
+   until fixed/escalated; otherwise a short grace lets doctor.fixing
+   (or a terminal run status) arrive first. */
+function deferFailure(failure) {
+  if (failure.final) {
+    doctorRepair.pendingFailure = failure;
+    confirmPendingFailure();
+    return true;
+  }
+  const existing = doctorRepair.pendingFailure;
+  doctorRepair.pendingFailure = { ...existing, ...failure,
+    onConfirm: failure.onConfirm || existing?.onConfirm };
+  if (!doctorRepair.pendingTimer) {
+    const hold = doctorRepair.active ? DOCTOR_REPAIR_HOLD_MS : DOCTOR_REPAIR_GRACE_MS;
+    doctorRepair.pendingTimer = setTimeout(() => {
+      doctorRepair.pendingTimer = null;
+      confirmPendingFailure();
+    }, hold);
+  }
+  if (!doctorRepair.active) {
+    setCurrentActivity('Error detected — checking whether the Doctor can fix this…', 'doctor');
+  }
+  return true;
+}
+
+/* Final escalation: banner goes, existing root-cause panel shows. */
+function escalateDoctorRepair(info = {}, fallbackFailure = null) {
+  const diag = info.diag?.hasAny !== undefined ? info.diag : extractDiagnostics(info);
+  if (doctorRepair.pendingFailure) {
+    if (diag.hasAny && !doctorRepair.pendingFailure.diag?.hasAny) {
+      doctorRepair.pendingFailure.diag = diag;
+    }
+    confirmPendingFailure();
+  } else if (fallbackFailure) {
+    doctorRepair.pendingFailure = { ...fallbackFailure, diag: fallbackFailure.diag || diag, final: true };
+    confirmPendingFailure();
+  } else {
+    hideDoctorRepair();
+  }
+  const status = document.querySelector('#exec-status');
+  if (status && !doctorRepair.active) {
+    status.className = 'fail-badge';
+    status.textContent = 'Failed';
+  }
+  document.querySelector('#exec-retry')?.classList.remove('d-none');
+  document.querySelector('#exec-cancel')?.classList.add('d-none');
+}
+
+/* Polling doctor object -> banner. Diagnosing alone does not claim a
+   fix is underway; remediating/recovering does. Fixed/resumed only
+   completes a banner already showing (normal verification is not a
+   repair). Escalation only takes over a live repair/deferred failure;
+   pre-deploy escalations keep their existing diagnostics panel. */
+function syncDoctorRepairFromDoctor(doctor) {
+  if (!doctor || document.querySelector('#execution')?.classList.contains('d-none')) return;
+  const parsed = parseDoctorRepairPayload({ doctor });
+  if (!parsed) return;
+  const status = String(doctor.status || '').toUpperCase();
+  if (parsed.phase === 'fixing') {
+    if (['DIAGNOSING', 'KNOWN_ISSUE'].includes(status) &&
+        !doctorRepair.active && !doctorRepair.pendingFailure) return;
+    showDoctorRepair('fixing', parsed.info);
+  } else if (parsed.phase === 'verifying') {
+    if (doctorRepair.active || doctorRepair.pendingFailure ||
+        ['POST_VALIDATING', 'CANARY_CHECK'].includes(status)) {
+      showDoctorRepair('verifying', parsed.info);
+    }
+  } else if (parsed.phase === 'fixed') {
+    if (doctorRepair.active || doctorRepair.pendingFailure) showDoctorRepair('fixed', parsed.info);
+  } else if (parsed.phase === 'escalated') {
+    if (doctorRepair.active || doctorRepair.pendingFailure) {
+      escalateDoctorRepair(parsed.info, {
+        title: 'Deployment failed — Doctor escalated',
+        message: diagText(doctor.detail, parsed.info.rootCause),
+        items: [], diag: parsed.info.diag, stage: doctorRepair.stage || 'EXECUTION',
+      });
+    }
+  }
+}
+
+/* Run payload -> banner; returns true only for an explicitly active
+   repair, which is what may suppress a terminal-looking run status. */
+function syncDoctorRepairFromRun(run) {
+  const parsed = parseDoctorRepairPayload(run);
+  if (!parsed) return false;
+  if (parsed.phase === 'fixing' || parsed.phase === 'verifying') {
+    showDoctorRepair(parsed.phase, parsed.info);
+    return true;
+  }
+  if (parsed.phase === 'fixed' && (doctorRepair.active || doctorRepair.pendingFailure)) {
+    showDoctorRepair('fixed', parsed.info);
+    return true;
+  }
+  return false;
+}
+
 function resetExecutionView({ preserveLog = false } = {}) {
+  clearDoctorRepairState();
   STAGE_ORDER.forEach(stage => setStage(stage, null, 'Waiting'));
   document.querySelector('#exec-blocked').classList.add('d-none');
   document.querySelector('#exec-blocked-list').innerHTML = '';
@@ -1984,6 +2381,20 @@ function resetExecutionView({ preserveLog = false } = {}) {
 }
 
 function setRunStatus(status) {
+  /* Mid-repair the run is still running, whatever a stale status says;
+     final paths clear the repair before calling this. */
+  if (doctorRepair.active && doctorRepair.phase !== 'fixed' &&
+      ['FAILED', 'BLOCKED'].includes(status)) {
+    status = 'RUNNING';
+    const style = { cls: 'badge-modern', text: 'Doctor repairing…' };
+    execStatus.className = style.cls;
+    execStatus.textContent = style.text;
+    execStartBtn.classList.add('d-none');
+    execRetryBtn.classList.add('d-none');
+    execCancelBtn?.classList.remove('d-none');
+    execPreflightBtn?.classList.add('d-none');
+    return false;
+  }
   const style = RUN_STATUS_STYLE[status] || { cls: 'badge-modern', text: status || 'Not started' };
   execStatus.className = style.cls;
   execStatus.textContent = style.text;
@@ -2059,13 +2470,35 @@ const STEP_STYLE = {
   FAILED:    { cls: 'is-failed',  icon: 'x' },
   SKIPPED:   { cls: 'is-skipped', icon: 'minus' },
   RUNNING:   { cls: 'is-active',  icon: 'loader' },
+  CHECKING:  { cls: 'is-warn',    icon: 'stethoscope' },
 };
 
-function upsertStep(stepId, title, outcome, note, extra, diagnostics) {
+function upsertStep(stepId, title, outcome, note, extra, diagnostics, opts = {}) {
   const diag = diagnostics?.hasAny !== undefined ? diagnostics : extractDiagnostics(diagnostics);
   const host = document.querySelector('#exec-steps');
   document.querySelector('#exec-steps-block').classList.remove('d-none');
-  const style = STEP_STYLE[outcome] || STEP_STYLE.RUNNING;
+  /* A failed step is not a failed deployment until escalation: while
+     the Doctor repairs (or may still repair) it stays running/checking
+     with its root cause, never red. opts.final marks the real end. */
+  let effectiveOutcome = outcome;
+  let effectiveNote = note;
+  let effectiveExtra = extra;
+  if (outcome === 'FAILED' && !opts.final) {
+    doctorRepair.lastFailedStep = { stepId, title, note, extra, diag };
+    if (!doctorRepair.stepId) doctorRepair.stepId = stepId;
+    if (title && doctorRepair.stepId === stepId) doctorRepair.stepTitle = title;
+    if (doctorRepair.active && doctorRepair.phase !== 'fixed') {
+      effectiveOutcome = 'RUNNING';
+      effectiveNote = `${DOCTOR_PHASE_TITLES[doctorRepair.phase] || 'Doctor is fixing…'}` +
+        `${diag.rootCause || note ? ` Root cause: ${diag.rootCause || note}` : ''}`;
+      effectiveExtra = 'Doctor repairing';
+    } else {
+      effectiveOutcome = 'CHECKING';
+      effectiveNote = diag.rootCause || note;
+      effectiveExtra = 'Checking for a Doctor fix';
+    }
+  }
+  const style = STEP_STYLE[effectiveOutcome] || STEP_STYLE.RUNNING;
   const existing = host.querySelector(`[data-step-id="${stepId}"]`);
   const html = `
     <li class="exec-step ${style.cls}" data-step-id="${escapeHtml(stepId)}">
@@ -2073,13 +2506,13 @@ function upsertStep(stepId, title, outcome, note, extra, diagnostics) {
       <div class="exec-step-body">
         <div class="exec-step-top">
           <span class="exec-step-title">${escapeHtml(title || stepId)}</span>
-          ${extra ? `<span class="exec-step-meta">${escapeHtml(extra)}</span>` : ''}
+          ${effectiveExtra ? `<span class="exec-step-meta">${escapeHtml(effectiveExtra)}</span>` : ''}
         </div>
         ${(() => {
-          const text = (outcome === 'FAILED' && (diag.rootCause || note)) || note;
-          return text ? `<p class="exec-step-note${outcome === 'FAILED' ? ' is-root-cause' : ''}">${escapeHtml(text)}</p>` : '';
+          const text = (effectiveOutcome === 'FAILED' && (diag.rootCause || effectiveNote)) || effectiveNote;
+          return text ? `<p class="exec-step-note${['FAILED', 'CHECKING'].includes(effectiveOutcome) ? ' is-root-cause' : ''}">${escapeHtml(text)}</p>` : '';
         })()}
-        ${outcome === 'FAILED' ? diagnosticsHtml({ ...diag, rootCause: '' }) : ''}
+        ${effectiveOutcome === 'FAILED' ? diagnosticsHtml({ ...diag, rootCause: '' }) : ''}
       </div>
     </li>`;
   if (existing) existing.outerHTML = html;
@@ -2087,6 +2520,12 @@ function upsertStep(stepId, title, outcome, note, extra, diagnostics) {
   document.querySelector('#exec-steps-badge').textContent =
     `${host.querySelectorAll('.exec-step.is-done, .exec-step.is-skipped').length}/${host.children.length}`;
   refreshIcons();
+  /* The repaired step succeeding is proof of the fix even if the
+     doctor.fixed event was missed. */
+  if (outcome === 'SUCCEEDED' && !opts.fromDoctor && doctorRepair.active &&
+      doctorRepair.phase !== 'fixed' && doctorRepair.stepId === stepId) {
+    showDoctorRepair('fixed', { stepId, stepTitle: title });
+  }
 }
 
 /* ── Transparency log ── */
@@ -2157,14 +2596,35 @@ function applyEvent(event) {
       break;
     case 'capability.remediation.start':
       setStage('CAPABILITY', 'is-active', 'AI Doctor fixing server…');
-      setCurrentActivity(event.message || 'AI Doctor is fixing a server requirement', 'doctor');
+      showDoctorRepair('fixing', { ...doctorRepairInfoFrom(event, event.message), stage: 'CAPABILITY' });
       break;
     case 'capability.remediation.end':
-      setStage('CAPABILITY', event.level === 'ERROR' ? 'is-warn' : 'is-active',
-        event.level === 'ERROR' ? 'Auto-fix failed — see log' : 'Fixed — re-scanning');
+      if (event.level === 'ERROR') {
+        /* Not a final failure yet: the Doctor may try the next fix;
+           capability.end / blocked / escalation decides. */
+        setStage('CAPABILITY', 'is-active', 'Auto-fix did not take — Doctor checking…');
+        if (doctorRepair.active) {
+          showDoctorRepair('fixing', { ...doctorRepairInfoFrom(event, event.message), stage: 'CAPABILITY' });
+        }
+      } else {
+        setStage('CAPABILITY', 'is-active', 'Fixed — re-scanning');
+        showDoctorRepair('verifying', { ...doctorRepairInfoFrom(event, event.message), stage: 'CAPABILITY' });
+      }
       break;
     case 'capability.end':
-      setStage('CAPABILITY', event.level === 'ERROR' ? 'is-failed' : 'is-done', event.message);
+      if (event.level === 'ERROR') {
+        const diag = extractDiagnostics(event.data, event);
+        setStage('CAPABILITY', 'is-active', 'Checking for a Doctor fix…');
+        deferFailure({
+          title: 'Server environment needs attention',
+          message: event.message || '', items: [], diag, stage: 'CAPABILITY',
+        });
+      } else {
+        setStage('CAPABILITY', 'is-done', event.message);
+        if (doctorRepair.active && doctorRepair.stage === 'CAPABILITY') {
+          showDoctorRepair('fixed', { ...doctorRepairInfoFrom(event), stage: 'CAPABILITY' });
+        }
+      }
       break;
     case 'transfer.start':
       setStage('TRANSFER', 'is-active', 'Transferring');
@@ -2185,22 +2645,48 @@ function applyEvent(event) {
       break;
     case 'validation.remediation.start':
       setStage('VALIDATION', 'is-active', 'AI Doctor fixing server environment…');
-      setCurrentActivity(event.message || 'AI Doctor is repairing the server environment', 'doctor');
+      showDoctorRepair('fixing', { ...doctorRepairInfoFrom(event, event.message), stage: 'VALIDATION' });
       break;
     case 'validation.remediation.end':
       setStage('VALIDATION', 'is-active', 'Fixed — retrying preflight');
+      showDoctorRepair('verifying', { ...doctorRepairInfoFrom(event, event.message), stage: 'VALIDATION' });
       break;
     case 'validation.end':
-      setStage('VALIDATION', event.level === 'ERROR' ? 'is-failed' : 'is-done',
-        event.level === 'ERROR' ? 'Preflight validation failed' : 'Preflight validation passed');
+      if (event.level === 'ERROR') {
+        const diag = extractDiagnostics(event.data, event);
+        setStage('VALIDATION', 'is-active', 'Checking for a Doctor fix…');
+        deferFailure({
+          title: 'Preflight validation failed',
+          message: event.message || '', items: [], diag, stage: 'VALIDATION',
+        });
+      } else {
+        setStage('VALIDATION', 'is-done', 'Preflight validation passed');
+        if (doctorRepair.active && doctorRepair.stage === 'VALIDATION') {
+          showDoctorRepair('fixed', { ...doctorRepairInfoFrom(event), stage: 'VALIDATION' });
+        }
+      }
       break;
     case 'execution.start':
       setStage('EXECUTION', 'is-active', 'Running steps');
       break;
     case 'step.start':
+    case 'step.retry': {
+      cancelPendingFailure();
+      const retryingRepair = doctorRepair.active && doctorRepair.phase === 'fixing' &&
+        doctorRepair.stepId && doctorRepair.stepId === event.step_id;
       upsertStep(event.step_id, event.data?.title, 'RUNNING', '',
         event.data?.detached ? 'detached' : '');
+      if (retryingRepair) {
+        /* The step re-running after a fix is the verification. */
+        showDoctorRepair('verifying', {
+          ...doctorRepairInfoFrom(event, event.message),
+          stepId: event.step_id, stepTitle: event.data?.title, stage: 'EXECUTION',
+        });
+      } else if (event.type === 'step.retry') {
+        setCurrentActivity(event.message || `Retrying step: ${event.data?.title || event.step_id}`, 'doctor');
+      }
       break;
+    }
     case 'step.end': {
       const diag = extractDiagnostics(event.data, event);
       upsertStep(
@@ -2210,8 +2696,16 @@ function applyEvent(event) {
         diag,
       );
       if (event.data?.outcome === 'FAILED') {
-        renderBlocked(`Step failed: ${event.data?.title || event.step_id}`,
-          event.data?.note || event.message || '', [], diag);
+        /* Not failed yet: the Doctor gets its chance in-run. The panel
+           shows only on escalation / grace expiry / terminal status. */
+        setStage('EXECUTION', 'is-active',
+          doctorRepair.active ? DOCTOR_PHASE_STAGE_NOTES[doctorRepair.phase]
+            : 'Error detected — checking for a Doctor fix…');
+        deferFailure({
+          title: `Step failed: ${event.data?.title || event.step_id}`,
+          message: event.data?.note || event.message || '', items: [], diag,
+          stage: 'EXECUTION',
+        });
       }
       // The build happens once, here — never during preflight validation.
       if (BUILD_STEP_IDS.includes(event.step_id) && event.data?.outcome === 'SUCCEEDED') {
@@ -2220,7 +2714,11 @@ function applyEvent(event) {
       break;
     }
     case 'done':
+      cancelPendingFailure();
       setStage('EXECUTION', 'is-done', 'All steps complete');
+      if (doctorRepair.active && doctorRepair.phase !== 'fixed') {
+        showDoctorRepair('fixed', doctorRepairInfoFrom(event));
+      }
       setCurrentActivity('Deployment complete', 'deployment');
       break;
     case 'doctor.status': {
@@ -2237,23 +2735,111 @@ function applyEvent(event) {
       setCurrentActivity(`AI Doctor · ${DOCTOR_STATUS_LABELS[doctor.status] || doctor.status}${doctor.detail ? ` · ${doctor.detail}` : ''}`, 'doctor');
       break;
     }
-    case 'doctor.result':
+    case 'doctor.result': {
       setCurrentActivity(`AI Doctor · ${event.message || 'Final report ready'}`, 'doctor');
-      break;
-    case 'error': {
-      const diag = extractDiagnostics(event.data, event);
-      setCurrentActivity(`Deployment stopped · ${diag.rootCause || event.message || 'See the failure panel below.'}`, 'deployment');
-      renderBlocked('Deployment failed', event.message || '', [], diag);
+      const parsed = parseDoctorRepairPayload(event.data || {});
+      if (parsed?.phase === 'escalated' && (doctorRepair.active || doctorRepair.pendingFailure)) {
+        escalateDoctorRepair(parsed.info, {
+          title: 'Deployment failed — Doctor escalated',
+          message: event.message || '', items: [], diag: parsed.info.diag,
+          stage: doctorRepair.stage || 'EXECUTION',
+        });
+      } else if (parsed && parsed.phase !== 'escalated' &&
+                 (doctorRepair.active || doctorRepair.pendingFailure)) {
+        showDoctorRepair(parsed.phase, parsed.info);
+      }
       break;
     }
+    case 'doctor.fixing':
+    case 'doctor.repairing':
+    case 'doctor.repair.start':
+      showDoctorRepair('fixing', {
+        ...doctorRepairInfoFrom(event, event.message),
+        stepId: event.step_id || doctorRepairInfoFrom(event).stepId,
+      });
+      break;
+    case 'doctor.verifying':
+    case 'doctor.retrying':
+      showDoctorRepair('verifying', {
+        ...doctorRepairInfoFrom(event, event.message),
+        stepId: event.step_id || doctorRepairInfoFrom(event).stepId,
+      });
+      break;
+    case 'doctor.fixed':
+    case 'doctor.recovered':
+    case 'doctor.repair.end':
+      if (event.level === 'ERROR' || event.data?.succeeded === false) {
+        deferFailure({
+          title: 'Deployment failed', message: event.message || '', items: [],
+          diag: extractDiagnostics(event.data, event),
+          stage: doctorRepair.stage || 'EXECUTION',
+        });
+      } else {
+        showDoctorRepair('fixed', {
+          ...doctorRepairInfoFrom(event, event.message),
+          stepId: event.step_id || doctorRepairInfoFrom(event).stepId,
+        });
+      }
+      break;
+    case 'doctor.escalated':
+    case 'doctor.failed': {
+      const info = doctorRepairInfoFrom(event, event.message);
+      escalateDoctorRepair(info, {
+        title: 'Deployment failed — Doctor escalated',
+        message: event.message || '', items: [], diag: info.diag,
+        stage: info.stage || doctorRepair.stage || 'EXECUTION',
+      });
+      break;
+    }
+    case 'error':
     case 'blocked': {
       const diag = extractDiagnostics(event.data, event);
-      setCurrentActivity(`Deployment blocked · ${diag.rootCause || event.message || 'A deployment gate is closed.'}`, 'deployment');
-      if (diag.hasAny) renderBlocked('Deployment blocked', event.message || '', [], diag);
+      const data = event.data || {};
+      const repairHint = data.will_retry === true || data.retrying === true ||
+        data.doctor_repairing === true || data.repair_in_progress === true ||
+        data.final === false;
+      const final = !repairHint && (data.final === true || data.escalated === true ||
+        data.terminal === true || /escalat/i.test(String(data.status || '')));
+      if (repairHint && !doctorRepair.active) {
+        showDoctorRepair('fixing', doctorRepairInfoFrom(event, event.message));
+      }
+      if (event.type === 'blocked' && !diag.hasAny && !doctorRepair.active && !final) {
+        setCurrentActivity(`Deployment blocked · ${event.message || 'A deployment gate is closed.'}`, 'deployment');
+        break;
+      }
+      /* Held while the Doctor repairs; only a final escalation (or
+         grace expiry / terminal run status) shows the failure panel. */
+      deferFailure({
+        title: event.type === 'blocked' ? 'Deployment blocked' : 'Deployment failed',
+        message: event.message || '', items: [], diag,
+        stage: doctorRepair.stage || 'EXECUTION', final,
+        onConfirm: () => {
+          if (execStream) { execStream.close(); execStream = null; }
+          if (activeRunId) refreshRun(activeRunId);
+        },
+      });
       break;
     }
-    default:
+    default: {
+      /* Any other doctor.* transparency entry (replayed via polling
+         too): map by its phase word, ignore the rest. */
+      if (String(event.type || '').startsWith('doctor.')) {
+        const phase = normalizeDoctorPhase(String(event.type).slice('doctor.'.length));
+        const info = doctorRepairInfoFrom(event, event.message);
+        if (phase === 'fixing' || phase === 'verifying') {
+          showDoctorRepair(phase, { ...info, stepId: event.step_id || info.stepId });
+        } else if (phase === 'fixed' && (doctorRepair.active || doctorRepair.pendingFailure)) {
+          showDoctorRepair('fixed', { ...info, stepId: event.step_id || info.stepId });
+        } else if (phase === 'escalated' && (doctorRepair.active || doctorRepair.pendingFailure)) {
+          escalateDoctorRepair(info, {
+            title: 'Deployment failed — Doctor escalated',
+            message: event.message || '', items: [], diag: info.diag,
+            stage: info.stage || doctorRepair.stage || 'EXECUTION',
+          });
+        }
+      }
       break;
+    }
   }
 }
 
@@ -2262,14 +2848,45 @@ function renderRun(run) {
   if (!run) return false;
   activeRunId = run.run_id;
   showExecution();
-  const finished = setRunStatus(run.status);
+  /* Polling fallback for doctor state: an explicitly active repair on
+     the payload (or one already showing from events) keeps the run
+     "running" and suppresses the failure panel, even if the run
+     status momentarily reads FAILED/BLOCKED. A terminal status with
+     no active repair is the final escalation and shows the panel. */
+  const explicitRepair = syncDoctorRepairFromRun(run);
+  const terminal = ['FAILED', 'BLOCKED'].includes(run.status);
+  const repairing = explicitRepair ||
+    (doctorRepair.active && doctorRepair.phase !== 'fixed' &&
+     ['PENDING', 'RUNNING'].includes(run.status));
+  if (run.status === 'SUCCEEDED') {
+    cancelPendingFailure();
+    if (doctorRepair.active && doctorRepair.phase !== 'fixed') {
+      showDoctorRepair('fixed', doctorRepairInfoFrom(run));
+    }
+  } else if (terminal && !explicitRepair) {
+    /* Final: clear the banner/deferral before rendering failure. */
+    cancelPendingFailure();
+    hideDoctorRepair();
+  } else if (run.status === 'NEEDS_ENVIRONMENT') {
+    cancelPendingFailure();
+    hideDoctorRepair();
+  }
+  const finished = repairing && terminal
+    ? (setRunStatus('RUNNING'), false)
+    : setRunStatus(run.status);
+  if (repairing && doctorRepair.phase !== 'fixed') {
+    const status = document.querySelector('#exec-status');
+    if (status) { status.className = 'badge-modern'; status.textContent = 'Doctor repairing…'; }
+  }
 
   if (run.transfer) renderTransfer(run.transfer);
   (run.execution?.steps || []).forEach(step => upsertStep(
     step.step_id, step.title, step.outcome, step.note,
     step.duration_seconds ? `${step.duration_seconds}s` : '',
     extractDiagnostics(step),
+    { final: terminal && !explicitRepair },
   ));
+  if (repairing && terminal) return false;
 
   if (run.status === 'BLOCKED') {
     const capability = run.capability;
@@ -2320,7 +2937,8 @@ function startExecFallback(runId) {
   execFallbackTimer = setInterval(async () => {
     attempts += 1;
     const status = await refreshRun(runId);
-    if (attempts >= 360 || ['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(status)) {
+    if (attempts >= 360 || (['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(status) &&
+        !doctorRepair.active)) {
       stopExecFallback();
       if (attempts >= 360 && !status) {
         setCurrentActivity('Lost contact with LaunchForge — check it is still running in its terminal, then refresh this page.', 'deployment');
@@ -2339,10 +2957,21 @@ function subscribeRun(runId) {
     let event = null;
     try { event = JSON.parse(message.data); } catch (_) { return; }
     applyEvent(event);
-    if (['done', 'error', 'blocked'].includes(event.type)) {
+    if (event.type === 'done') {
       execStream.close();
       execStream = null;
       refreshRun(runId);
+    } else if (['error', 'blocked'].includes(event.type)) {
+      if (doctorRepair.active || doctorRepair.pendingFailure) {
+        /* Possibly mid-repair: keep the stream open for doctor.fixed
+           and reconcile by polling; a terminal run status with no
+           active repair closes it in refreshRun. */
+        refreshRun(runId);
+      } else {
+        execStream.close();
+        execStream = null;
+        refreshRun(runId);
+      }
     }
   };
 
@@ -2352,7 +2981,11 @@ function subscribeRun(runId) {
    'capability.end', 'transfer.start', 'transfer.fetch', 'transfer.pack', 'file.write',
    'transfer.done', 'transfer.reused', 'transfer.warning', 'validation.start', 'build/test', 'validation.end',
    'validation.remediation.start', 'validation.remediation.end',
-   'execution.start', 'step.start', 'step.retry', 'step.end', 'doctor.status', 'doctor.result', 'done', 'error', 'blocked',
+   'execution.start', 'step.start', 'step.retry', 'step.end',
+   'doctor.status', 'doctor.result', 'doctor.fixing', 'doctor.verifying', 'doctor.fixed',
+   'doctor.escalated', 'doctor.failed', 'doctor.diagnosing', 'doctor.repairing',
+   'doctor.recovered', 'doctor.retrying', 'doctor.repair.start', 'doctor.repair.end',
+   'done', 'error', 'blocked',
   ].forEach(name => execStream.addEventListener(name, handle));
   execStream.onmessage = handle;
   execStream.onerror = () => {
@@ -2373,13 +3006,21 @@ async function refreshRun(runId) {
     const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(runId)}?after=${execLastSeq}`, {}, 20000);
     if (!response.ok) return null;
     const run = await response.json();
+    /* Transparency-log entries (incl. doctor.*) replay through the
+       same applyEvent path as SSE, then the payload's doctor state
+       reconciles anything the stream missed. */
     (run.events || []).forEach(applyEvent);
     renderRun(run);
+    if (['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(run.status) &&
+        !doctorRepair.active && execStream) {
+      execStream.close();
+      execStream = null;
+    }
     const toastKey = `${runId}:${run.status}`;
     if (toastKey !== lastTerminalToast) {
       if (run.status === 'SUCCEEDED') showToast('Deployment complete', 'rocket');
-      if (run.status === 'FAILED')    showToast('Deployment failed — root cause and next action are in the panel below', 'circle-alert');
-      if (run.status === 'BLOCKED')   showToast('Deployment stopped before any change — see the reason below', 'octagon-alert');
+      if (run.status === 'FAILED' && !doctorRepair.active) showToast('Deployment failed — root cause and next action are in the panel below', 'circle-alert');
+      if (run.status === 'BLOCKED' && !doctorRepair.active) showToast('Deployment stopped before any change — see the reason below', 'octagon-alert');
       if (run.status === 'NEEDS_ENVIRONMENT') showToast('Required environment values are missing — enter them below to resume', 'key-round');
       if (['SUCCEEDED', 'FAILED', 'BLOCKED', 'NEEDS_ENVIRONMENT'].includes(run.status)) lastTerminalToast = toastKey;
     }
@@ -2590,6 +3231,8 @@ execCancelBtn?.addEventListener('click', async () => {
     const response = await fetchWithTimeout(`/api/deployment-runs/${encodeURIComponent(activeRunId)}/cancel`, { method: 'POST' }, 30000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not cancel the deployment.'));
+    clearDoctorRepairState();
+    setCurrentActivity('Cancellation requested — stopping the deployment safely…', 'deployment');
     showToast('Cancellation requested; the active server process will be stopped safely.', 'ban');
   } catch (error) {
     showToast(error.message, 'circle-alert');

@@ -32,7 +32,8 @@ try:
     from .config import get_settings
     from .deployment_resources import system_identity
     from .command_policy import (
-        PolicyViolation, audit_entry, classify_failure, render_command, validate_request,
+        PolicyViolation, audit_entry, classify_failure,
+        placeholder_normalization_shell, render_command, validate_request,
     )
     from .doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
@@ -55,7 +56,8 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
     from deployment_resources import system_identity
     from command_policy import (
-        PolicyViolation, audit_entry, classify_failure, render_command, validate_request,
+        PolicyViolation, audit_entry, classify_failure,
+        placeholder_normalization_shell, render_command, validate_request,
     )
     from doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, diagnostics_text,
@@ -779,8 +781,13 @@ def _install_service_unit(ctx: StepContext) -> str:
     # (8000/5000) while health checks probe the assigned host port, so
     # append the assigned port/host when none was specified.
     port = int(ctx.host_port or 0)
+    # Runs on every install/retry regardless of plan age: $PORT/$HOST are
+    # braced in the unit copy and the generated launcher, and
+    # Environment=PORT/HOST are pinned to the assigned values (older plans
+    # may lack them, leaving ${PORT} to expand empty).
     parts.append(
-        "sed -i '/^ExecStart=/s/\\$PORT/${PORT}/g' $unit && "
+        placeholder_normalization_shell(
+            '"$unit"', port, "deploy/start.sh" if launcher else "") + " && "
         "case \"$exec_bin\" in */*) ;; *) "
         "case \"$exec_resolved\" in /*) "
         "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin |ExecStart=$exec_resolved |\" $unit && "
@@ -844,7 +851,18 @@ def _start_service(ctx: StepContext) -> str:
     svc = quote(ctx.service)
     unit_file = quote(f"/etc/systemd/system/{ctx.service}.service")
     port = ctx.host_port or ctx.app_port
+    launcher = quote(ctx.release + "/deploy/start.sh") if ctx.release else ""
     return (
+        # Normalize the *installed* unit and generated launcher on every
+        # start, not only at install time: a resume/retry that skips
+        # INSTALL_SERVICE_UNIT (e.g. resuming from START_SERVICE or
+        # VERIFY_HEALTH after a failure) must not restart a unit installed
+        # by an older plan/code still carrying an embedded :$PORT. Only
+        # LaunchForge-generated files are touched; a missing unit is left
+        # for the restart/diagnostics below to classify (unit-not-found).
+        f"if [ -f {unit_file} ]; then "
+        + placeholder_normalization_shell(unit_file, int(port or 0), launcher)
+        + " && systemctl daemon-reload || true; fi; "
         # Enable, then restart: on a retry/redeploy the service may already
         # be running the previous release, and `enable --now` would leave
         # that old code serving. Restart converges to the new unit/release.
@@ -889,14 +907,35 @@ def _verify_health(ctx: StepContext) -> str:
         raise Skip("The plan published no host port, so there is no endpoint to probe.")
     url = f"http://127.0.0.1:{ctx.host_port}{ctx.health_path}"
     svc = quote(ctx.service) if ctx.service else ""
+    # Early exit on a dead service: polling the full 30 attempts (~62s+)
+    # when systemd already knows the unit failed/inactive, or is
+    # crash-looping in auto-restart, only delays the Doctor repair that
+    # follows. A genuinely slow-but-alive app (active/activating, no
+    # restarts) still gets the full budget.
+    dead_check = (
+        f"state=$(systemctl is-active {svc} 2>/dev/null || true); "
+        f"sub=$(systemctl show {svc} --no-pager --property=SubState --value 2>/dev/null || true); "
+        f"restarts=$(systemctl show {svc} --no-pager --property=NRestarts --value 2>/dev/null || echo 0); "
+        f"case \"$state\" in failed|inactive) "
+        f"echo \"LAUNCHFORGE_SERVICE_INACTIVE: {ctx.service} is $state after $attempt health "
+        f"attempt(s); not waiting out the health budget\"; dead=1; break ;; esac; "
+        f"if [ \"$sub\" = auto-restart ] && [ \"${{restarts:-0}}\" -ge 2 ] 2>/dev/null; then "
+        f"echo \"LAUNCHFORGE_SERVICE_CRASH_LOOP: {ctx.service} is crash-looping "
+        f"(auto-restart, $restarts restarts) after $attempt health attempt(s); "
+        f"not waiting out the health budget\"; dead=1; break; fi; "
+    ) if svc else ""
     return (
+        f"dead=0; attempt=0; "
         f"for attempt in $(seq 1 30); do "
         f"if curl -fsS -m 5 -o /dev/null {quote(url)}; then echo 'healthy after '$attempt' attempt(s)'; exit 0; fi; "
-        f"sleep 2; done; "
+        + dead_check
+        + f"sleep 2; done; "
         # Name what the endpoint actually did (connection refused vs HTTP
         # 404/500) and attach the service evidence, instead of a bare
         # "no healthy response". Journal last, everything on stdout.
-        f"echo 'no healthy response from {url} after 30 attempts'; "
+        f"if [ \"$dead\" = 1 ]; then echo 'service died during health check; "
+        f"journal evidence below drives the AI Doctor repair'; "
+        f"else echo 'no healthy response from {url} after 30 attempts'; fi; "
         f"echo '=== HEALTH PROBE ==='; "
         f"curl -sS -m 5 -i {quote(url)} 2>&1 | head -n 20; "
         f"echo '=== PORT {ctx.host_port} ==='; "
@@ -1060,6 +1099,15 @@ _RETRYABLE_STEPS = frozenset({
     "CHECK_SERVER", "CREATE_RELEASE", "PROVISION_RESOURCES", "PULL_IMAGES",
     "INSTALL_RUNTIME", "INSTALL_DEPENDENCIES", "BUILD_IMAGE",
 })
+
+# AI Doctor in-run repair bounds: a fixable step failure pauses the step,
+# applies an approved remediation and retries the *same* step in the same
+# deployment run - it does not end the deployment. Bounded per step and
+# across the whole run so a crash-looping app cannot loop forever; only
+# unfixable/serious causes (user-code traceback, dependency conflict,
+# unknown process on the port, credentials, hardware) stop the run.
+_MAX_DOCTOR_ROUNDS_PER_STEP = 3
+_MAX_DOCTOR_ROUNDS_PER_RUN = 8
 
 # Transient markers worth one more attempt: network and lock contention only.
 _TRANSIENT_MARKERS = (
@@ -1300,6 +1348,9 @@ def run_plan(
     # Runtime versions accumulate across steps: the provisioning step discovers
     # them and every later step reports the toolchain it actually ran against.
     versions: dict[str, str] = {}
+    # Overall AI Doctor repair budget for this run (per-step bound is
+    # _MAX_DOCTOR_ROUNDS_PER_STEP); shared across steps via nonlocal.
+    doctor_rounds_total = 0
 
     def finish(result: StepResult, step: dict) -> ExecutionReport | None:
         """Record one step's contract, and stop the run when it failed."""
@@ -1434,6 +1485,101 @@ def run_plan(
         remediation_rounds = 0
         tried_remediations: set[str] = set()
         tried_fixes: list[dict] = []
+
+        def attempt_doctor_repair(step_output: str, sections: dict) -> bool:
+            """Pause this step, diagnose from evidence, apply one approved
+            remediation. Returns True when the caller must retry the same
+            step (fix applied, or fix failed and the fresh failure must be
+            re-classified for the next bounded round); False when the
+            cause is unfixable/serious or the repair budget is exhausted,
+            so the step fails with its diagnostics panel."""
+            nonlocal remediation_rounds, doctor_rounds_total
+            if (remediation_rounds >= _MAX_DOCTOR_ROUNDS_PER_STEP
+                    or doctor_rounds_total >= _MAX_DOCTOR_ROUNDS_PER_RUN):
+                return False
+            diagnosis = classify_failure(
+                step_id, diagnostics_text(step_output, sections), plan)
+            if not diagnosis or not diagnosis.remediation_id:
+                # User-code traceback, dependency conflict, unknown process
+                # on the port, missing credentials, unknown cause: stop
+                # with the exact next action; never mutate, never kill.
+                return False
+            signature = (f"{diagnosis.remediation_id}:"
+                         f"{sorted(diagnosis.params.items())}")
+            if signature in tried_remediations:
+                return False
+            try:
+                spec, params = validate_request(diagnosis.request())
+            except PolicyViolation as violation:
+                tried_fixes.append({
+                    "remediation_id": diagnosis.remediation_id,
+                    "classification": diagnosis.classification,
+                    "result": "REFUSED", "detail": str(violation)[:500],
+                })
+                notify("doctor.audit", step_id, {
+                    "message": f"AI Doctor remediation refused by strict policy: {violation}",
+                    "classification": diagnosis.classification,
+                })
+                return False
+            tried_remediations.add(signature)
+            remediation_rounds += 1
+            doctor_rounds_total += 1
+            fixing = {
+                "message": (
+                    f"AI Doctor fixing: {diagnosis.root_cause or diagnosis.classification} "
+                    f"Applying approved fix {spec.id} "
+                    f"(round {remediation_rounds} of {_MAX_DOCTOR_ROUNDS_PER_STEP} "
+                    f"for this step), then retrying the step in the same run."
+                ),
+                "remediation_id": spec.id, "params": params,
+                "classification": diagnosis.classification,
+                "signature": diagnosis.signature,
+                "root_cause": diagnosis.root_cause,
+                "round": remediation_rounds,
+                "max_rounds": _MAX_DOCTOR_ROUNDS_PER_STEP,
+            }
+            notify("doctor.fixing", step_id, fixing)
+            # Legacy event name the dashboard already renders.
+            notify("step.remediation", step_id, fixing)
+            try:
+                fix_result = session.run(
+                    render_command(spec, params, plan),
+                    timeout=settings.execution_remediation_timeout_seconds,
+                )
+                fix_ok = bool(fix_result.ok)
+                fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-500:]
+            except Exception as exc:  # transport drop etc.
+                fix_ok, fix_detail = False, str(exc)
+            tried_fixes.append({
+                "remediation_id": spec.id,
+                "classification": diagnosis.classification,
+                "result": "FIXED" if fix_ok else "FAILED",
+                "detail": fix_detail,
+            })
+            notify("doctor.audit", step_id, {
+                "message": (
+                    f"AI Doctor fix {spec.id} "
+                    f"{'succeeded; retrying the step.' if fix_ok else 'failed: ' + fix_detail}"),
+                **audit_entry(
+                    spec, params, classification=diagnosis.classification,
+                    confidence=diagnosis.confidence,
+                    result="FIXED" if fix_ok else "FAILED"),
+            })
+            if fix_ok:
+                notify("doctor.verifying", step_id, {
+                    "message": (
+                        f"AI Doctor verifying: fix {spec.id} applied; "
+                        f"retrying '{title}' to verify in the same run."),
+                    "remediation_id": spec.id,
+                    "classification": diagnosis.classification,
+                    "round": remediation_rounds,
+                })
+            # Retry the same step either way: on success it verifies the
+            # fix; on failure its fresh evidence is re-classified (the
+            # tried signature cannot repeat) for the next bounded round
+            # instead of ending the deployment at the first failed fix.
+            return True
+
         while True:
             attempt += 1
             reporter = InstallProgressReporter() if step_id in _PROGRESS_STEPS else None
@@ -1486,6 +1632,14 @@ def run_plan(
                     "classification": diagnostics["classification"],
                     "next_action": diagnostics["next_action"],
                 })
+                # A timeout is a step failure like any other: if the
+                # collected evidence classifies as fixable (e.g. the unit
+                # carries an unexpanded $PORT and the health step timed
+                # out waiting on a dead service), repair and retry the
+                # same step instead of ending the deployment.
+                if attempt_doctor_repair(
+                        f"{exc}\nstep timed out after {timeout}s", sections):
+                    continue
                 outcome = StepResult(
                     step_id=step_id, title=title, outcome=StepOutcome.FAILED, risk=risk,
                     command=command, attempts=attempt, detached=detached,
@@ -1527,6 +1681,15 @@ def run_plan(
                 ))
                 break
             if command_result.ok:
+                if remediation_rounds:
+                    notify("doctor.fixed", step_id, {
+                        "message": (
+                            f"AI Doctor fixed '{title}' in {remediation_rounds} "
+                            f"repair round(s); the step verified and the "
+                            f"deployment continues in the same run."),
+                        "rounds": remediation_rounds,
+                        "tried_fixes": list(tried_fixes),
+                    })
                 note = progress_summary and f"Installed {progress_summary}."
                 outcome = StepResult(**base, outcome=StepOutcome.SUCCEEDED, note=note or "")
                 break
@@ -1547,7 +1710,8 @@ def run_plan(
             # logs) and classify from that evidence: the journal root cause
             # drives the approved fix, and the structured diagnostics are
             # surfaced in the step result/events for the dashboard. Bounded:
-            # max 2 remediation rounds, each distinct fix once. User-code
+            # max 3 remediation rounds per step (8 per run), each distinct
+            # fix once, retrying the same step in the same run. User-code
             # causes get their exact next action and are never mutated;
             # unknown processes are never killed.
             sections: dict = {}
@@ -1569,65 +1733,8 @@ def run_plan(
                     "next_action": diagnostics["next_action"],
                     "exit_code": command_result.exit_code,
                 })
-                if remediation_rounds < 2:
-                    diagnosis = classify_failure(
-                        step_id, diagnostics_text(step_output, sections), plan)
-                    signature = (
-                        f"{diagnosis.remediation_id}:{sorted(diagnosis.params.items())}"
-                        if diagnosis and diagnosis.remediation_id else ""
-                    )
-                    if diagnosis and diagnosis.remediation_id and signature not in tried_remediations:
-                        try:
-                            spec, params = validate_request(diagnosis.request())
-                        except PolicyViolation as violation:
-                            tried_fixes.append({
-                                "remediation_id": diagnosis.remediation_id,
-                                "classification": diagnosis.classification,
-                                "result": "REFUSED", "detail": str(violation)[:500],
-                            })
-                            notify("doctor.audit", step_id, {
-                                "message": f"AI Doctor remediation refused by strict policy: {violation}",
-                                "classification": diagnosis.classification,
-                            })
-                        else:
-                            tried_remediations.add(signature)
-                            remediation_rounds += 1
-                            notify("step.remediation", step_id, {
-                                "message": (
-                                    f"AI Doctor: {diagnosis.root_cause or diagnosis.classification} "
-                                    f"Applying approved fix {spec.id} "
-                                    f"(attempt {remediation_rounds} of 2), then retrying the step."
-                                ),
-                                "remediation_id": spec.id, "params": params,
-                                "classification": diagnosis.classification,
-                                "root_cause": diagnosis.root_cause,
-                            })
-                            try:
-                                fix_result = session.run(
-                                    render_command(spec, params, plan),
-                                    timeout=settings.execution_remediation_timeout_seconds,
-                                )
-                                fix_ok = bool(fix_result.ok)
-                                fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-500:]
-                            except Exception as exc:  # transport drop etc.
-                                fix_ok, fix_detail = False, str(exc)
-                            tried_fixes.append({
-                                "remediation_id": spec.id,
-                                "classification": diagnosis.classification,
-                                "result": "FIXED" if fix_ok else "FAILED",
-                                "detail": fix_detail,
-                            })
-                            notify("doctor.audit", step_id, {
-                                "message": (
-                                    f"AI Doctor fix {spec.id} "
-                                    f"{'succeeded; retrying the step.' if fix_ok else 'failed: ' + fix_detail}"),
-                                **audit_entry(
-                                    spec, params, classification=diagnosis.classification,
-                                    confidence=diagnosis.confidence,
-                                    result="FIXED" if fix_ok else "FAILED"),
-                            })
-                            if fix_ok:
-                                continue
+                if attempt_doctor_repair(step_output, sections):
+                    continue
                 # Rebuild with the fixes actually tried, so next_action is
                 # the exact manual action once approved fixes are exhausted.
                 diagnostics = build_step_diagnostics(

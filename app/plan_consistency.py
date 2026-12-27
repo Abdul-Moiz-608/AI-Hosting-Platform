@@ -111,6 +111,32 @@ def validate_plan_consistency(plan: dict[str, Any]) -> list[str]:
                     "Systemd ExecStart references the 'current' pointer, which does not exist "
                     "until ACTIVATE_RELEASE; it must reference the concrete release directory."
                 )
+            # systemd substitutes $PORT/$HOST only as a whole word; embedded
+            # forms (":$PORT", "0.0.0.0:$PORT", "--port=$PORT") reach the
+            # app literally and it rejects its listen address. Catch at
+            # planning; the step runner/Doctor also normalize on the server
+            # so plans generated before this check self-heal on retry.
+            embedded = re.search(
+                r"(?:[^\s=]\$(PORT|HOST)\b|=\$(PORT|HOST)\b|\$(PORT|HOST)[^\sA-Za-z0-9_])",
+                exec_start)
+            if embedded:
+                name = next(g for g in embedded.groups() if g)
+                errors.append(
+                    f"Systemd ExecStart contains an embedded unexpanded ${name} "
+                    f"placeholder; systemd only substitutes ${name} as a whole word, "
+                    f"so it must be written ${{{name}}}."
+                )
+            # A missing Environment=PORT is not a planning error: install/
+            # start normalization pins it on the server. A *mismatched* one
+            # is, because the app would bind a port health never probes.
+            host_port = resources.get("host_port")
+            env_port = re.search(r"(?m)^Environment=PORT=(\d+)\s*$", content)
+            if isinstance(host_port, int) and host_port and env_port:
+                if int(env_port.group(1)) != host_port:
+                    errors.append(
+                        f"Systemd Environment=PORT={env_port.group(1)} does not match "
+                        f"the assigned host port {host_port} the health check probes."
+                    )
             env_line = _directive(content, "EnvironmentFile")
             if env_line:
                 optional = env_line.startswith("-")
