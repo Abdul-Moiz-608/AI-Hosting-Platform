@@ -222,6 +222,10 @@
             <div class="eyebrow tiny">Public tunnel</div>
             <a id="tunnel-status" class="d-none tunnel-link" target="_blank" rel="noopener noreferrer"></a>
             <span id="tunnel-offline" class="tunnel-offline">Connecting…</span>
+            <span class="tunnel-controls">
+              <button id="tunnel-restart" class="button button-ghost button-sm" type="button" title="Verify the public tunnel, restarting it if it is dead"><i data-lucide="refresh-cw"></i><span>Restart</span></button>
+              <button id="tunnel-stop" class="button button-ghost button-sm server-action-danger" type="button" title="Stop the public tunnel"><i data-lucide="power"></i><span>Stop</span></button>
+            </span>
           </div>
         </div>
       </header>
@@ -237,7 +241,9 @@
               <label for="srv-host">Server IP or hostname</label>
               <div class="input-with-icon">
                 <i data-lucide="globe"></i>
-                <input id="srv-host" name="host" placeholder="203.0.113.10" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+                <input id="srv-host" name="host" placeholder="203.0.113.10" autocomplete="off" autocapitalize="off" spellcheck="false" required
+                       role="combobox" aria-expanded="false" aria-controls="host-history" aria-autocomplete="list">
+                <div id="host-history" class="host-history d-none" role="listbox" aria-label="Previously entered server hosts"></div>
               </div>
               <p class="input-hint"><i data-lucide="scan-search"></i> No provider to pick — we fingerprint the host automatically.</p>
             </div>
@@ -285,18 +291,44 @@
             <p>Run the one-time bootstrap command. It installs the SSH key on your VPS automatically — the token expires in 10 minutes.</p>
           </div>
         </div>
+        <div id="bootstrap-tunnel-alert" class="bootstrap-alert d-none" role="alert">
+          <i data-lucide="triangle-alert" aria-hidden="true"></i>
+          <div class="bootstrap-alert-copy">
+            <strong id="bootstrap-alert-title">Tunnel offline — regenerate the command</strong>
+            <p id="bootstrap-alert-detail">The command below may no longer reach LaunchForge. Generate a fresh one before running anything on your VPS.</p>
+          </div>
+          <button id="bootstrap-alert-regenerate" class="button button-primary bootstrap-regenerate" type="button">
+            <i data-lucide="refresh-cw"></i><span>Regenerate command</span>
+          </button>
+        </div>
         <div class="onboarding-grid">
           <div class="onboard-field">
-            <span class="field-label">Public API URL</span>
+            <span class="field-label">Public API URL in this command</span>
             <a id="public-url" target="_blank" rel="noopener noreferrer" class="onboard-link"></a>
           </div>
+          <div class="onboard-field">
+            <span class="field-label">Tunnel status</span>
+            <div class="bootstrap-status-row">
+              <span id="bootstrap-tunnel-status" class="tunnel-pill is-checking" aria-live="polite"><span class="tunnel-pill-dot" aria-hidden="true"></span><span>Checking…</span></span>
+              <span id="bootstrap-tunnel-detail" class="bootstrap-tunnel-detail">Verifying the tunnel this command points at…</span>
+            </div>
+          </div>
           <div class="onboard-field bootstrap-field">
-            <span class="field-label">Bootstrap command</span>
+            <div class="bootstrap-command-head">
+              <span class="field-label">Bootstrap command</span>
+              <span id="bootstrap-expiry" class="bootstrap-expiry" role="timer">Expires in 10:00</span>
+            </div>
             <div class="code-block-wrap">
-              <pre id="bootstrap-command" class="code-block"></pre>
-              <button class="copy button button-secondary copy-btn" data-copy="bootstrap-command">
-                <i data-lucide="copy"></i><span>Copy command</span>
-              </button>
+              <pre id="bootstrap-command" class="code-block" aria-describedby="bootstrap-tunnel-detail"></pre>
+              <div class="bootstrap-actions">
+                <button id="bootstrap-copy" class="copy button button-secondary copy-btn" type="button" data-copy="bootstrap-command">
+                  <i data-lucide="copy"></i><span>Copy command</span>
+                </button>
+                <button id="bootstrap-regenerate" class="button button-secondary bootstrap-regenerate" type="button">
+                  <i data-lucide="refresh-cw"></i><span>Regenerate command</span>
+                </button>
+                <span id="bootstrap-copy-feedback" class="bootstrap-copy-feedback" aria-live="polite"></span>
+              </div>
             </div>
           </div>
         </div>
@@ -791,8 +823,8 @@
             <h2><i data-lucide="wrench"></i> Troubleshooting</h2>
             <ul>
               <li><strong>Sign-in rejected:</strong> re-check <code>ADMIN_TOKEN</code> in the server <code>.env</code>; the token must match exactly. If no token is configured, leave the field empty.</li>
-              <li><strong>Bootstrap command expired:</strong> use <em>Reconnect</em> on the server card to generate a fresh one (10-minute window).</li>
-              <li><strong>Tunnel offline:</strong> LaunchForge tries several tunnel providers in order; check your internet connection and that your firewall/antivirus allows the SSH client, then retry connecting.</li>
+              <li><strong>Bootstrap command expired:</strong> the panel counts down the 10-minute window — click <em>Regenerate command</em> in the panel (or <em>Reconnect</em> on the server card) for a fresh one.</li>
+              <li><strong>Tunnel offline / 502 from the bootstrap URL:</strong> the panel polls tunnel health while you wait and warns you if the tunnel dies or reconnects at a new URL — click <em>Regenerate command</em> and run the new command instead of the stale one. If regenerating also fails, check your internet connection and that your firewall/antivirus allows the SSH client, then retry.</li>
               <li><strong>Repository not validating:</strong> use a full GitHub HTTPS or SSH URL (<code>https://github.com/owner/repo</code>); private repositories need the access the server is configured with.</li>
               <li><strong>Deployment stopped at a gate:</strong> read the failure panel — it names the root cause and exact next action. Fix that, then use <em>Retry deployment</em>; the transferred project is reused.</li>
               <li><strong>Environment values missing:</strong> complete Step 3; deployment pauses rather than guessing secrets.</li>

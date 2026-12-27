@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
 import asyncio
+import ipaddress
 import logging
 import socket
+import threading
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -19,13 +21,13 @@ import uvicorn
 
 try:
     from .config import get_settings
-    from .database import Base, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
+    from .database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
     from .models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
     from .github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, RepositoryNotFound, RepositoryUrlError, fetch_metadata, parse_repository_url
     from .deployment_queue import QueueUnavailable, enqueue_job
     from .deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from .security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
-    from .tunnels import PinggyTunnel, TunnelError, TunnelManager, build_fallback_tunnel
+    from .tunnels import PinggyTunnel, PublicUrlHealth, TunnelError, TunnelManager, build_fallback_tunnel, check_public_url_health_with_retries
     from .provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from .provider_detection import detect_provider
     from .execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
@@ -37,13 +39,13 @@ try:
     from .doctor_control import apply_remediation as control_apply_remediation, canary as control_canary, collect_evidence as control_collect_evidence, health as control_health, postvalidate as control_postvalidate, prevalidate as control_prevalidate, restart as control_restart, resume as control_resume, rollback as control_rollback
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
-    from database import Base, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
+    from database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
     from models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
     from github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, RepositoryNotFound, RepositoryUrlError, fetch_metadata, parse_repository_url
     from deployment_queue import QueueUnavailable, enqueue_job
     from deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
-    from tunnels import PinggyTunnel, TunnelError, TunnelManager, build_fallback_tunnel
+    from tunnels import PinggyTunnel, PublicUrlHealth, TunnelError, TunnelManager, build_fallback_tunnel, check_public_url_health_with_retries
     from provider_adapter import PROVIDER_LABELS, adapter_for, normalize_provider
     from provider_detection import detect_provider
     from execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
@@ -79,15 +81,262 @@ REACHABILITY_TIMEOUT_SECONDS = 3.0
 UNREACHABLE_MESSAGE = "IP address does not exist or is unreachable."
 
 
+# ── Tunnel health state ─────────────────────────────────────────────────────
+# A printed tunnel URL is not proof it still serves the API: free tunnels
+# rotate/die and answer 502/503 while SSH looks alive (the rebuilt-Linode
+# bootstrap failure). The public base URL is therefore verified through
+# /api/health before any bootstrap command is issued, monitored while a
+# server is AWAITING_BOOTSTRAP, and tracked here so the dashboard can
+# detect a change (version bump) and prompt regenerating the command —
+# an already-pasted command's base URL cannot change retroactively.
+_tunnel_state_lock = threading.Lock()
+# Serializes verify/start/restart so the background monitor, POST
+# /api/tunnel and server create/reconnect never race two tunnels.
+_tunnel_operation_lock = threading.RLock()
+_tunnel_state: dict = {
+    "status": "unknown",  # unknown | healthy | dead | error | stopped
+    "public_url": None,
+    "previous_public_url": None,
+    "provider": None,
+    "checked_at": None,
+    "http_status": None,
+    "detail": None,
+    "version": 0,
+    "requires_regenerate": False,
+}
+
+
+def _tunnel_health_timeout() -> float:
+    try:
+        return max(0.5, min(float(getattr(settings, "tunnel_health_check_timeout_seconds", 5.0)), 15.0))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def _tunnel_health_attempts() -> int:
+    try:
+        return max(1, min(int(getattr(settings, "tunnel_health_check_attempts", 3)), 5))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _has_awaiting_bootstrap() -> bool:
+    """True while any server still needs its bootstrap command to work."""
+    try:
+        with SessionLocal() as db:
+            return db.query(Server.id).filter(Server.status == "AWAITING_BOOTSTRAP").first() is not None
+    except Exception:  # DB not ready etc.: assume yes, verification is cheap
+        logger.warning("Could not check for servers awaiting bootstrap", exc_info=True)
+        return True
+
+
+def _record_tunnel_state(*, status: str, public_url: str | None,
+                         provider: str | None, detail: str | None = None,
+                         http_status: int | None = None,
+                         checked_at: datetime | None = None,
+                         awaiting_bootstrap: bool | None = None) -> dict:
+    """Update tracked tunnel state; bump version on any visible change."""
+    with _tunnel_state_lock:
+        old_url = _tunnel_state["public_url"]
+        changed = (
+            _tunnel_state["status"] != status
+            or old_url != public_url
+            or _tunnel_state["provider"] != provider
+        )
+        if old_url and old_url != public_url:
+            _tunnel_state["previous_public_url"] = old_url
+            # A command already shown to the user points at old_url and
+            # cannot be rewritten; if a server is still waiting on it the
+            # dashboard must prompt regenerating. With nobody awaiting,
+            # there is nothing to regenerate.
+            if awaiting_bootstrap is None:
+                awaiting_bootstrap = _has_awaiting_bootstrap()
+            if awaiting_bootstrap:
+                _tunnel_state["requires_regenerate"] = True
+        if status in {"dead", "error", "stopped"} and old_url:
+            if awaiting_bootstrap is None:
+                awaiting_bootstrap = _has_awaiting_bootstrap()
+            if awaiting_bootstrap:
+                _tunnel_state["requires_regenerate"] = True
+        _tunnel_state.update({
+            "status": status,
+            "public_url": public_url,
+            "provider": provider,
+            "detail": detail,
+            "http_status": http_status,
+            "checked_at": (checked_at or datetime.now(timezone.utc)).isoformat(),
+        })
+        if changed:
+            _tunnel_state["version"] += 1
+        return dict(_tunnel_state)
+
+
+def _clear_regenerate_if_single_awaiting(db: Session) -> None:
+    """Clear the regenerate prompt once a fresh command covers everyone.
+
+    With several servers awaiting bootstrap, issuing one fresh command
+    does not fix the others' dead-URL commands, so the flag stays until
+    the monitor sees nobody awaiting.
+    """
+    try:
+        awaiting = db.query(Server).filter(
+            Server.status == "AWAITING_BOOTSTRAP").count()
+    except Exception:
+        return
+    if awaiting <= 1:
+        with _tunnel_state_lock:
+            _tunnel_state["requires_regenerate"] = False
+
+
+def tunnel_status_payload(public_url: str | None = None,
+                          provider: str | None = None) -> dict:
+    """Flat tunnel fields for /api/tunnel, server and bootstrap payloads.
+
+    Never probes the network (the dashboard polls this); it reports the
+    last verification. ``public_url``/``provider`` overrides pin the
+    payload to a just-issued command's base URL.
+    """
+    with _tunnel_state_lock:
+        state = dict(_tunnel_state)
+    current_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID) or _configured_public_url()
+    url = public_url or current_url or state["public_url"]
+    if not url and state["status"] in {"dead", "error"}:
+        # Keep showing the dead URL that failed, not a blank, so the
+        # dashboard can explain what died and prompt regeneration.
+        url = state["previous_public_url"]
+    resolved_provider = provider or tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID)
+    if not resolved_provider and url and url == _configured_public_url():
+        resolved_provider = "configured"
+    if not resolved_provider and url in {state["public_url"], state["previous_public_url"]}:
+        resolved_provider = state["provider"]
+    # If the live URL differs from the last verified one, the old verdict
+    # does not apply to it — except a dead/error verdict, which must stay
+    # visible (not resurrect the dead configured URL as "unknown").
+    verdict_applies = (
+        url == state["public_url"]
+        or state["status"] in {"dead", "error"}
+    )
+    status = state["status"] if verdict_applies else "unknown"
+    return {
+        "public_url": url,
+        "provider": resolved_provider,
+        "status": status,
+        "healthy": status == "healthy",
+        "checked_at": state["checked_at"] if verdict_applies else None,
+        "http_status": state["http_status"] if verdict_applies else None,
+        "detail": state["detail"] if verdict_applies else None,
+        "version": state["version"],
+        "previous_public_url": state["previous_public_url"],
+        "requires_regenerate": bool(state["requires_regenerate"]),
+        "local_url": local_api_url(),
+    }
+
+
+class TunnelHealthMonitor:
+    """Periodic tunnel verification while a server awaits bootstrap.
+
+    Injectable callbacks/interval for tests; the thread is a daemon and
+    ``stop()`` joins it (bounded), so app lifespan owns its lifetime and
+    tests never leak it.
+    """
+
+    def __init__(self, *, interval_seconds: float, check_callback,
+                 awaiting_callback, initial_delay_seconds: float | None = None):
+        self.interval_seconds = float(interval_seconds)
+        self._check = check_callback
+        self._awaiting = awaiting_callback
+        self._initial_delay = (
+            min(5.0, self.interval_seconds)
+            if initial_delay_seconds is None else float(initial_delay_seconds)
+        )
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def tick(self) -> bool:
+        """One synchronous monitor pass; True when a check ran."""
+        if not self._awaiting():
+            with _tunnel_state_lock:
+                # Nobody is waiting on a command any more.
+                _tunnel_state["requires_regenerate"] = False
+            return False
+        try:
+            self._check()
+        except Exception:
+            logger.warning("Tunnel health monitor check failed", exc_info=True)
+        return True
+
+    def _run(self) -> None:
+        if self._stop_event.wait(self._initial_delay):
+            return
+        while not self._stop_event.is_set():
+            self.tick()
+            if self._stop_event.wait(self.interval_seconds):
+                return
+
+    def start(self) -> None:
+        if self.running or self.interval_seconds <= 0:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run, name="tunnel-health-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+
+tunnel_health_monitor: TunnelHealthMonitor | None = None
+
+
+def _monitor_tunnel_once() -> bool:
+    """Monitor pass: verify (and if dead, restart) the bootstrap tunnel."""
+    if not _has_awaiting_bootstrap():
+        with _tunnel_state_lock:
+            _tunnel_state["requires_regenerate"] = False
+        return False
+    try:
+        start_public_tunnel()
+    except TunnelError as exc:
+        # State already recorded by start_public_tunnel; next tick retries.
+        logger.warning("Tunnel restart while awaiting bootstrap failed: %s", exc)
+    return True
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global tunnel_health_monitor
     # Run tunnel start in a thread pool so Uvicorn can start listening immediately
     if settings.tunnel_auto_start:
         loop = asyncio.get_running_loop()
         loop.run_in_executor(None, _safe_start_tunnel)
+    # Watch the tunnel while any server awaits bootstrap so a dead/rotated
+    # URL is restarted (and flagged for command regeneration) before the
+    # user pastes a command that would only get 502 on the VPS.
+    if getattr(settings, "tunnel_health_monitor_enabled", True):
+        try:
+            interval = float(getattr(settings, "tunnel_health_check_interval_seconds", 20.0))
+        except (TypeError, ValueError):
+            interval = 20.0
+        if interval > 0:
+            tunnel_health_monitor = TunnelHealthMonitor(
+                interval_seconds=max(1.0, interval),
+                check_callback=_monitor_tunnel_once,
+                awaiting_callback=_has_awaiting_bootstrap,
+            )
+            tunnel_health_monitor.start()
     try:
         yield
     finally:
+        if tunnel_health_monitor is not None:
+            tunnel_health_monitor.stop()
+            tunnel_health_monitor = None
         tunnel_manager.stop_all()
 
 
@@ -209,7 +458,30 @@ def normalized_strategy(strategy: str | None) -> str | None:
 
 
 def serialize(server: Server) -> dict:
-    return {"id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "provider_label": PROVIDER_LABELS.get(server.resolved_provider or server.declared_provider or "", "Other / BYO VPS"), "created_at": server.created_at.isoformat()}
+    tunnel = tunnel_status_payload()
+    bootstrap = None
+    if server.status == "AWAITING_BOOTSTRAP":
+        expires_at = server.token_expires_at
+        seconds_left = (
+            max(0, int((expires_at - datetime.utcnow()).total_seconds()))
+            if expires_at else 0
+        )
+        bootstrap = {
+            "token_expires_at": expires_at.isoformat() if expires_at else None,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "expires_in_seconds": seconds_left,
+            "expired": seconds_left <= 0,
+            "token_used": server.token_used_at is not None,
+            # True when the tunnel died/changed after this server's
+            # command was issued (or its token expired/was used): the
+            # dashboard should prompt regenerating via reconnect.
+            "requires_regenerate": bool(
+                tunnel["requires_regenerate"] or seconds_left <= 0
+                or server.token_used_at is not None
+            ),
+            "tunnel": tunnel,
+        }
+    return {"id": server.id, "label": server.label, "host": server.host, "ssh_port": server.ssh_port, "status": server.status, "connection_status": connection_status(server), "last_seen_at": server.last_seen_at.isoformat() if server.last_seen_at else None, "facts": server.facts, "declared_provider": server.declared_provider, "resolved_provider": server.resolved_provider, "provider_status": server.provider_status, "provider_label": PROVIDER_LABELS.get(server.resolved_provider or server.declared_provider or "", "Other / BYO VPS"), "created_at": server.created_at.isoformat(), "tunnel": tunnel, "bootstrap": bootstrap}
 
 
 def last_contact_at(server: Server) -> datetime | None:
@@ -288,7 +560,11 @@ def _configured_public_url() -> str | None:
 
 
 def public_api_base_url() -> str:
-    """Return the externally reachable API URL used in VPS bootstrap commands."""
+    """Current externally reachable API URL (last known, unverified).
+
+    Issuing paths must use ensure_public_base_url(), which verifies the
+    URL through the public health check before a token is created.
+    """
     tunnel_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID)
     if tunnel_url:
         return tunnel_url
@@ -302,19 +578,43 @@ def local_api_url() -> str:
     return f"http://127.0.0.1:{settings.api_port}"
 
 
-def start_public_tunnel() -> str:
-    """Start (or reuse) the public tunnel, falling back across providers.
+def _is_local_bootstrap_url(url: str) -> bool:
+    """The gated loopback test URL: exempt from public verification."""
+    if not getattr(settings, "allow_local_bootstrap_base_url", False):
+        return False
+    parsed = urlparse(url or "")
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in {
+        "localhost", "127.0.0.1", "::1"}
 
-    Pinggy is tried first, then localhost.run, then Cloudflare/localtunnel
-    when installed; each attempt is time-bounded so this never hangs.
-    A valid PUBLIC_API_BASE_URL override is used as-is, with no tunnel.
-    """
-    existing_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID)
-    if existing_url:
-        return existing_url
-    configured = _configured_public_url()
-    if configured:
-        return configured
+
+def _probe_public_url(url: str) -> PublicUrlHealth:
+    """Verify a candidate base URL serves /api/health from the public side."""
+    if _is_local_bootstrap_url(url):
+        return PublicUrlHealth(
+            ok=True, url=url.rstrip("/"), http_status=200,
+            detail="local bootstrap URL (public verification skipped by ALLOW_LOCAL_BOOTSTRAP_BASE_URL)",
+        )
+    return check_public_url_health_with_retries(
+        url,
+        health_path=getattr(settings, "pinggy_health_path", "/api/health") or "/api/health",
+        timeout_seconds=_tunnel_health_timeout(),
+        attempts=_tunnel_health_attempts(),
+    )
+
+
+_PROVIDER_CHAIN = ["pinggy", "localhost.run", "cloudflare", "localtunnel"]
+
+
+def _provider_order_after(dead_provider: str | None) -> list[str] | None:
+    """Chain rotated so providers after the dead one are tried first."""
+    if dead_provider not in _PROVIDER_CHAIN:
+        return None
+    index = _PROVIDER_CHAIN.index(dead_provider)
+    return _PROVIDER_CHAIN[index + 1:] + _PROVIDER_CHAIN[:index + 1]
+
+
+def _start_fresh_tunnel(dead_provider: str | None = None) -> str:
+    """Start a new fallback tunnel; each candidate URL is health-verified."""
     tunnel = build_fallback_tunnel(
         settings.api_port,
         attempt_timeout_seconds=settings.tunnel_attempt_timeout_seconds,
@@ -322,8 +622,121 @@ def start_public_tunnel() -> str:
         pinggy_ssh_port=settings.pinggy_ssh_port,
         pinggy_token=settings.pinggy_token,
         pinggy_health_path=settings.pinggy_health_path,
+        health_checker=_probe_public_url,
+        health_timeout_seconds=_tunnel_health_timeout(),
+        health_attempts=_tunnel_health_attempts(),
+        provider_order=_provider_order_after(dead_provider),
     )
-    return tunnel_manager.start_for(TUNNEL_DEPLOYMENT_ID, tunnel)
+    url = tunnel_manager.start_for(TUNNEL_DEPLOYMENT_ID, tunnel)
+    provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or getattr(tunnel, "provider_name", None)
+    health = getattr(tunnel, "last_health", None)
+    if health is not None and health.url.rstrip("/") == url.rstrip("/") and health.ok:
+        _record_tunnel_state(
+            status="healthy", public_url=url, provider=provider,
+            detail=health.detail, http_status=health.http_status,
+            checked_at=health.checked_at,
+        )
+    else:
+        # A tunnel object without verification evidence (should not happen
+        # via build_fallback_tunnel): verify before trusting it.
+        health = _probe_public_url(url)
+        _record_tunnel_state(
+            status="healthy" if health.ok else "dead", public_url=url,
+            provider=provider, detail=health.detail,
+            http_status=health.http_status, checked_at=health.checked_at,
+        )
+        if not health.ok:
+            tunnel_manager.stop_for(TUNNEL_DEPLOYMENT_ID)
+            raise TunnelError(
+                f"New tunnel URL {url} failed public verification ({health.detail}).")
+    return url
+
+
+def start_public_tunnel() -> str:
+    """Return a *verified-live* public base URL, restarting if dead.
+
+    - Existing tunnel: probed through /api/health; if dead (502/503/
+      unreachable/screening) it is stopped and a fresh tunnel is started
+      trying the next providers first.
+    - Configured PUBLIC_API_BASE_URL: probed too; if dead, falls back to
+      a tunnel, and only fails (clearly) if no tunnel works either.
+    - The gated local test URL is exempt from public verification.
+    A bootstrap command is therefore only ever issued with a live URL.
+    """
+    with _tunnel_operation_lock:
+        existing_url = tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID)
+        if existing_url:
+            provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID)
+            health = _probe_public_url(existing_url)
+            if health.ok:
+                _record_tunnel_state(
+                    status="healthy", public_url=existing_url, provider=provider,
+                    detail=health.detail, http_status=health.http_status,
+                    checked_at=health.checked_at,
+                )
+                return existing_url
+            logger.warning(
+                "Public tunnel %s (%s) is dead: %s; restarting",
+                existing_url, provider, health.detail)
+            _record_tunnel_state(
+                status="dead", public_url=existing_url, provider=provider,
+                detail=health.detail, http_status=health.http_status,
+                checked_at=health.checked_at,
+            )
+            tunnel_manager.stop_for(TUNNEL_DEPLOYMENT_ID)
+            try:
+                return _start_fresh_tunnel(dead_provider=provider)
+            except TunnelError as exc:
+                _record_tunnel_state(
+                    status="error", public_url=None, provider=None,
+                    detail=f"previous tunnel {existing_url} died ({health.detail}); restart failed: {exc}",
+                    http_status=health.http_status,
+                )
+                raise TunnelError(
+                    f"Public tunnel {existing_url} stopped serving the API "
+                    f"({health.detail}) and restarting it failed: {exc}") from exc
+        configured = _configured_public_url()
+        if configured:
+            health = _probe_public_url(configured)
+            if health.ok:
+                _record_tunnel_state(
+                    status="healthy", public_url=configured, provider="configured",
+                    detail=health.detail, http_status=health.http_status,
+                    checked_at=health.checked_at,
+                )
+                return configured
+            logger.warning(
+                "Configured PUBLIC_API_BASE_URL %s is dead: %s; falling back to a tunnel",
+                configured, health.detail)
+            _record_tunnel_state(
+                status="dead", public_url=configured, provider="configured",
+                detail=health.detail, http_status=health.http_status,
+                checked_at=health.checked_at,
+            )
+            try:
+                url = _start_fresh_tunnel()
+            except TunnelError as exc:
+                _record_tunnel_state(
+                    status="error", public_url=None, provider=None,
+                    detail=f"configured PUBLIC_API_BASE_URL {configured} is dead ({health.detail}); tunnel fallback failed: {exc}",
+                    http_status=health.http_status,
+                )
+                raise TunnelError(
+                    f"Configured PUBLIC_API_BASE_URL {configured} does not serve "
+                    f"the API ({health.detail}) and starting a fallback tunnel "
+                    f"failed: {exc} Fix PUBLIC_API_BASE_URL or your internet/"
+                    "firewall, then retry.") from exc
+            with _tunnel_state_lock:
+                _tunnel_state["detail"] = (
+                    f"configured PUBLIC_API_BASE_URL {configured} is dead "
+                    f"({health.detail}); using verified tunnel instead")
+            return url
+        try:
+            return _start_fresh_tunnel()
+        except TunnelError as exc:
+            _record_tunnel_state(
+                status="error", public_url=None, provider=None, detail=str(exc))
+            raise
 
 
 # Backwards-compatible alias (older code/tests may import this name).
@@ -331,16 +744,13 @@ start_pinggy_tunnel = start_public_tunnel
 
 
 def ensure_public_base_url() -> str:
-    """Public URL for bootstrap commands, starting a tunnel if needed.
+    """Verified-live public URL for a bootstrap command.
 
-    Server creation/reconnect call this so they work even when the tunnel
-    was not started first; failure is a prompt 502 listing every provider
-    tried, never an indefinite hang.
+    Server creation/reconnect call this *before* issuing a token, so a
+    dead tunnel is restarted (next providers first) and the command is
+    only generated with a URL proven to serve /api/health publicly.
+    Failure is a prompt 502 listing every provider tried.
     """
-    try:
-        return public_api_base_url()
-    except HTTPException:
-        pass
     try:
         return start_public_tunnel()
     except TunnelError as exc:
@@ -1072,27 +1482,35 @@ def deployment_plan_for_repository(repository_url: str, db: Session = Depends(ge
 
 @app.get("/api/tunnel")
 def tunnel_status():
-    return {
-        "public_url": tunnel_manager.public_url_for(TUNNEL_DEPLOYMENT_ID) or _configured_public_url(),
-        "provider": tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or ("configured" if _configured_public_url() else None),
-        "local_url": local_api_url(),
-    }
+    """Last verified tunnel state (no network probe; safe to poll).
+
+    Fields: public_url, provider, status (unknown|healthy|dead|error|
+    stopped), healthy, checked_at, http_status, detail, version
+    (bumps on any url/provider/status change), previous_public_url,
+    requires_regenerate (a shown bootstrap command points at a dead/
+    changed URL), local_url.
+    """
+    return tunnel_status_payload()
 
 
 @app.post("/api/tunnel")
 def start_tunnel():
+    """Verify the current public URL; restart (next providers) if dead."""
     try:
         public_url = start_public_tunnel()
     except TunnelError as exc:
         # Bounded attempts already ran; return promptly with every reason.
         raise HTTPException(502, str(exc)) from exc
-    provider = tunnel_manager.provider_for(TUNNEL_DEPLOYMENT_ID) or "configured"
-    return {"public_url": public_url, "provider": provider, "local_url": local_api_url()}
+    return tunnel_status_payload(public_url=public_url)
 
 
 @app.delete("/api/tunnel", status_code=204)
 def stop_tunnel():
-    tunnel_manager.stop_for(TUNNEL_DEPLOYMENT_ID)
+    with _tunnel_operation_lock:
+        tunnel_manager.stop_for(TUNNEL_DEPLOYMENT_ID)
+        _record_tunnel_state(
+            status="stopped", public_url=None, provider=None,
+            detail="tunnel stopped")
 
 
 @app.get("/api/servers")
@@ -1100,36 +1518,77 @@ def list_servers(db: Session = Depends(get_db)):
     return [serialize(server) for server in db.query(Server).order_by(Server.created_at.desc()).all()]
 
 
-def bootstrap_payload(server: Server, token: str, base_url: str) -> dict:
+def bootstrap_payload(server: Server, token: str, base_url: str, *, reused: bool = False) -> dict:
     """Response shape the dashboard already renders for a pending bootstrap.
 
-    The single bootstrap command:
-      • Downloads and runs bootstrap.sh in one pipe.
-      • Passes API_BASE, SERVER_ID, and BOOTSTRAP_TOKEN as env vars.
-      • The script fetches the SSH public key itself via the bootstrap-config
-        API — the operator never has to copy/paste a key manually.
+    The single bootstrap command downloads bootstrap.sh (with retries and
+    a clear tunnel/API-unreachable message instead of a bare curl 502),
+    then runs it with API_BASE, SERVER_ID and BOOTSTRAP_TOKEN as env
+    vars; the script fetches the SSH public key itself via the
+    bootstrap-config API — the operator never copies a key manually.
+    ``base_url`` must already be verified live (ensure_public_base_url).
     """
     # Shell-quote every dynamic value so injection is impossible even if a
     # label or host contains special characters.
     import shlex
-    safe_base   = shlex.quote(base_url)
-    safe_id     = shlex.quote(server.id)
-    safe_token  = shlex.quote(token)
+    safe_base = shlex.quote(base_url)
+    safe_id = shlex.quote(server.id)
+    safe_token = shlex.quote(token)
+    safe_script_url = shlex.quote(base_url.rstrip("/") + "/bootstrap.sh")
     command = (
-        f"curl -fsSL {base_url}/bootstrap.sh"
-        f" | sudo env"
-        f" API_BASE={safe_base}"
-        f" SERVER_ID={safe_id}"
-        f" BOOTSTRAP_TOKEN={safe_token}"
-        f" bash"
+        "( tmp=$(mktemp); trap 'rm -f \"$tmp\"' EXIT; "
+        "code=$(curl -sSL --retry 3 --retry-delay 2 --connect-timeout 10 -m 60 "
+        f"-o \"$tmp\" -w '%{{http_code}}' {safe_script_url}) || code=000; "
+        "if [ \"$code\" != \"200\" ]; then "
+        "echo \"[launchforge] ERROR: could not download bootstrap.sh (HTTP $code). "
+        "502/503/000 means the tunnel/API is unreachable from this server - "
+        "the bootstrap token was NOT used. Regenerate the command in the "
+        "LaunchForge dashboard and run the new command.\" >&2; exit 1; fi; "
+        f"sudo env API_BASE={safe_base} SERVER_ID={safe_id} "
+        f"BOOTSTRAP_TOKEN={safe_token} bash \"$tmp\" )"
+    )
+    tunnel = tunnel_status_payload(public_url=base_url)
+    # This command was just issued against the verified URL, so it never
+    # itself requires regeneration; a later tunnel change bumps
+    # tunnel.version / sets requires_regenerate on /api/tunnel + servers.
+    tunnel = {**tunnel, "requires_regenerate": False}
+    expires_at = server.token_expires_at
+    expires_in = (
+        max(0, int((expires_at - datetime.utcnow()).total_seconds()))
+        if expires_at else 0
     )
     return {
         **serialize(server),
         "public_key": server.public_key,
         "bootstrap_command": command,
-        "token_expires_at": server.token_expires_at.isoformat(),
+        "token_expires_at": expires_at.isoformat() if expires_at else None,
+        "bootstrap_expires_at": expires_at.isoformat() if expires_at else None,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "bootstrap_expires_in_seconds": expires_in,
+        "expires_in_seconds": expires_in,
         "public_url": base_url,
         "local_url": local_api_url(),
+        "tunnel": tunnel,
+        "tunnel_provider": tunnel["provider"],
+        "tunnel_url": tunnel["public_url"],
+        "tunnel_status": tunnel["status"],
+        "tunnel_checked_at": tunnel["checked_at"],
+        "tunnel_version": tunnel["version"],
+        "requires_regenerate": False,
+        # True when POST /api/servers matched an existing host+port entry
+        # and reused it (fresh token/command) instead of creating a
+        # duplicate card.
+        "reused": reused,
+        "deduped": reused,
+        "bootstrap": {
+            "token_expires_at": expires_at.isoformat() if expires_at else None,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "expires_in_seconds": expires_in,
+            "expired": expires_in <= 0,
+            "token_used": False,
+            "requires_regenerate": False,
+            "tunnel": tunnel,
+        },
     }
 
 
@@ -1145,10 +1604,48 @@ def detect_server_provider(payload: DetectProviderRequest):
     return detect_provider(payload.host.strip()).to_dict()
 
 
+def normalize_server_host(host: str) -> str:
+    """Canonical host for duplicate detection: case/trailing-dot/IP form."""
+    normalized = (host or "").strip().rstrip(".").lower()
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    try:
+        return ipaddress.ip_address(normalized).compressed
+    except ValueError:
+        return normalized
+
+
+# Serializes lookup+insert so concurrent creates for the same host+port
+# cannot both miss the existing row and create duplicates. (No DB unique
+# constraint: pre-existing duplicate rows must keep working and are never
+# silently deleted.)
+_server_registration_lock = threading.Lock()
+
+
+def _existing_server_for(db: Session, host: str, ssh_port: int) -> Server | None:
+    """Existing registration for normalized host+port, if any.
+
+    When legacy duplicates already exist, the most recently active one is
+    reused; the others are left untouched for the user to remove.
+    """
+    normalized = normalize_server_host(host)
+    candidates = [
+        server for server in db.query(Server).filter(Server.ssh_port == ssh_port).all()
+        if normalize_server_host(server.host) == normalized
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda server: (
+        server.last_seen_at or server.bootstrapped_at or server.created_at
+        or datetime.min))
+
+
 @app.post("/api/servers", status_code=201)
 def register_server(payload: ServerCreate, db: Session = Depends(get_db)):
+    # Verified-live tunnel/configured URL first: no token is issued
+    # against a dead public URL.
     base_url = ensure_public_base_url()
-    host = payload.host.strip()
+    host = normalize_server_host(payload.host)
     supplied_provider = None
     if payload.provider and payload.provider.strip():
         try:
@@ -1162,12 +1659,31 @@ def register_server(payload: ServerCreate, db: Session = Depends(get_db)):
     # recorded as declared and never blocks registration on a mismatch.
     detection = detect_provider(host)
     declared_provider = supplied_provider or detection.provider
-    public_key, private_key = generate_ssh_keypair()
-    token, digest = new_bootstrap_token()
-    server = Server(id=str(uuid4()), label=f"{detection.label} server", host=host, declared_provider=declared_provider, resolved_provider=detection.provider, provider_status=detection.status, ssh_port=payload.ssh_port, public_key=public_key, encrypted_private_key=LocalVault().encrypt(private_key), token_digest=digest, token_expires_at=datetime.utcnow() + timedelta(minutes=BOOTSTRAP_TOKEN_TTL_MINUTES))
-    db.add(server)
-    db.commit()
-    return {**bootstrap_payload(server, token, base_url), "provider_detection": detection.to_dict()}
+    with _server_registration_lock:
+        existing = _existing_server_for(db, host, payload.ssh_port)
+        if existing is not None:
+            # Same host+port already registered (e.g. re-adding the
+            # rebuilt Linode): reuse that entry with a fresh bootstrap
+            # token/command on the verified URL instead of creating a
+            # duplicate card. Existing duplicates are never deleted.
+            existing.host = host
+            existing.declared_provider = declared_provider
+            existing.resolved_provider = detection.provider
+            existing.provider_status = detection.status
+            existing.status = "AWAITING_BOOTSTRAP"
+            token = issue_bootstrap_token(existing, db)
+            _clear_regenerate_if_single_awaiting(db)
+            return {
+                **bootstrap_payload(existing, token, base_url, reused=True),
+                "provider_detection": detection.to_dict(),
+            }
+        public_key, private_key = generate_ssh_keypair()
+        token, digest = new_bootstrap_token()
+        server = Server(id=str(uuid4()), label=f"{detection.label} server", host=host, declared_provider=declared_provider, resolved_provider=detection.provider, provider_status=detection.status, ssh_port=payload.ssh_port, public_key=public_key, encrypted_private_key=LocalVault().encrypt(private_key), token_digest=digest, token_expires_at=datetime.utcnow() + timedelta(minutes=BOOTSTRAP_TOKEN_TTL_MINUTES))
+        db.add(server)
+        db.commit()
+        _clear_regenerate_if_single_awaiting(db)
+        return {**bootstrap_payload(server, token, base_url), "provider_detection": detection.to_dict()}
 
 
 @app.get("/api/servers/{server_id}/provider-adapter")
@@ -1211,7 +1727,12 @@ def disconnect_server(server_id: str, db: Session = Depends(get_db)):
 
 @app.post("/api/servers/{server_id}/reconnect")
 def reconnect_server(server_id: str, db: Session = Depends(get_db)):
-    """Re-issue a bootstrap token so an existing registration can reconnect."""
+    """Always generate a NEW bootstrap command for this registration.
+
+    The public URL is verified live (dead tunnel restarted) before the
+    token is rotated, so the returned command never points at a dead
+    tunnel and never reuses a previous token.
+    """
     base_url = ensure_public_base_url()
     server = db.get(Server, server_id)
     if not server:
@@ -1221,7 +1742,8 @@ def reconnect_server(server_id: str, db: Session = Depends(get_db)):
         raise HTTPException(422, UNREACHABLE_MESSAGE)
     server.status = "AWAITING_BOOTSTRAP"
     token = issue_bootstrap_token(server, db)
-    return bootstrap_payload(server, token, base_url)
+    _clear_regenerate_if_single_awaiting(db)
+    return {**bootstrap_payload(server, token, base_url), "reconnected": True}
 
 
 @app.get("/api/servers/{server_id}/bootstrap-config")
@@ -1301,11 +1823,82 @@ json_field() {
     | sed 's/^"[^"]*":"\(.*\)"$/\1/'
 }
 
-# ── 3. Fetch bootstrap config (exchanges token for SSH public key) ────────────
+# ── 2b. Resilient API fetch with failure classification ───────────────────────
+# Retries only tunnel/API-unreachable failures (502/503/504/000: dead or
+# rotated tunnel, API down). Token failures (401 invalid/expired, 409
+# already used) are never retried and never print the token. The body is
+# written to a temp file so the HTTP status can be classified exactly.
+BOOTSTRAP_RETRY_DELAY_SECONDS="${BOOTSTRAP_RETRY_DELAY_SECONDS:-2}"
+api_fetch() {
+  # Usage: api_fetch LABEL OUTFILE [curl args...]; returns non-zero on failure.
+  label="$1"; outfile="$2"; shift 2
+  attempt=1
+  while [ "$attempt" -le 4 ]; do
+    code=$(curl --silent --show-error --connect-timeout 10 -m 60 \
+      -o "$outfile" -w '%{http_code}' "$@" 2>/dev/null) || code=000
+    [ -n "$code" ] || code=000
+    [ "$code" = "0" ] && code=000
+    case "$code" in
+      200)
+        return 0
+        ;;
+      401)
+        echo "[launchforge] ERROR: $label rejected the bootstrap token (HTTP 401): token is invalid or expired. Regenerate the bootstrap command in the LaunchForge dashboard and run the new command." >&2
+        return 1
+        ;;
+      409)
+        echo "[launchforge] ERROR: $label reports this bootstrap token was already used (HTTP 409). Regenerate the bootstrap command in the LaunchForge dashboard and run the new command." >&2
+        return 1
+        ;;
+      502|503|504|000)
+        if [ "$attempt" -lt 4 ]; then
+          echo "[launchforge] $label unreachable (HTTP $code, attempt $attempt/4): the tunnel/API may be restarting - retrying..." >&2
+          sleep "$BOOTSTRAP_RETRY_DELAY_SECONDS"
+        else
+          echo "[launchforge] ERROR: $label unreachable (HTTP $code) after 4 attempts: the tunnel/API is unreachable from this server (dead or rotated tunnel). Regenerate the bootstrap command in the LaunchForge dashboard and run the new command." >&2
+          return 1
+        fi
+        ;;
+      5*)
+        if [ "$attempt" -lt 4 ]; then
+          echo "[launchforge] $label returned a server error (HTTP $code, attempt $attempt/4) - retrying..." >&2
+          sleep "$BOOTSTRAP_RETRY_DELAY_SECONDS"
+        else
+          echo "[launchforge] ERROR: $label returned a server error (HTTP $code) after 4 attempts. Check the LaunchForge API logs, then regenerate the bootstrap command and retry." >&2
+          return 1
+        fi
+        ;;
+      *)
+        echo "[launchforge] ERROR: $label failed with unexpected HTTP $code. If this server was already bootstrapped, check the dashboard; otherwise regenerate the bootstrap command and retry." >&2
+        return 1
+        ;;
+    esac
+    attempt=$((attempt + 1))
+  done
+  return 1
+}
+
+# Preflight BEFORE exchanging the single-use token: if the tunnel/API is
+# unreachable from here, fail without consuming the token.
+health_file=$(mktemp)
+if ! api_fetch "LaunchForge API health check" "$health_file" "$API_BASE/api/health"; then
+  rm -f "$health_file"
+  echo "[launchforge] Bootstrap token was not used." >&2
+  exit 1
+fi
+rm -f "$health_file"
+
+# ── 3. Fetch bootstrap config (exchanges token for SSH public key) ───────────
 echo "[launchforge] Fetching bootstrap configuration…"
-config=$(curl --fail --silent --show-error --connect-timeout 15 -m 60 \
+config_file=$(mktemp)
+if ! api_fetch "bootstrap-config" "$config_file" \
   "$API_BASE/api/servers/$SERVER_ID/bootstrap-config" \
-  -H "Authorization: Bearer $BOOTSTRAP_TOKEN")
+  -H "Authorization: Bearer $BOOTSTRAP_TOKEN"; then
+  rm -f "$config_file"
+  exit 1
+fi
+config=$(cat "$config_file")
+rm -f "$config_file"
 
 public_key=$(json_field public_key "$config")
 
@@ -1387,11 +1980,17 @@ fi
 
 # ── 12. Handshake: register facts + receive long-lived agent token ─────────────
 echo "[launchforge] Completing handshake with LaunchForge API…"
-handshake=$(curl --fail --silent --show-error --connect-timeout 15 -m 60 \
+handshake_file=$(mktemp)
+if ! api_fetch "handshake" "$handshake_file" \
   -X POST "$API_BASE/api/servers/$SERVER_ID/handshake" \
   -H "Authorization: Bearer $BOOTSTRAP_TOKEN" \
   -H "Content-Type: application/json" \
-  --data "{\"os\":\"$os\",\"kernel\":\"$kernel\",\"ram_mb\":$ram_mb,\"disk_gb\":$disk_gb,\"docker_version\":\"$docker_version\",\"sshd\":\"$sshd\"}")
+  --data "{\"os\":\"$os\",\"kernel\":\"$kernel\",\"ram_mb\":$ram_mb,\"disk_gb\":$disk_gb,\"docker_version\":\"$docker_version\",\"sshd\":\"$sshd\"}"; then
+  rm -f "$handshake_file"
+  exit 1
+fi
+handshake=$(cat "$handshake_file")
+rm -f "$handshake_file"
 
 agent_token=$(json_field agent_token "$handshake")
 

@@ -550,3 +550,36 @@ Proof: 329 Python tests + 76 Doctor tests passing; real systemd+Caddy
 legacy-unit reproduction in this VM — unit with `:$PORT` failed, rendered
 remediation normalized unit + launcher, pinned Environment=PORT, restarted
 service to active, HTTP 200. Not yet proven: his Linode retry from his PC.
+
+
+## Bootstrap tunnel 502 resilience + Reconnect/IP history/dedupe (2026-12-27)
+
+Incident: after rebuilding his Linode (SSH login fine), the generated
+bootstrap command failed on the server with `curl: (22) ... 502` from the
+localhost.run tunnel URL, twice. Root cause: a dead/rotated tunnel (or API
+not behind it) — the printed URL was trusted without public-side
+verification, and nothing restarted it or warned that the shown command was
+stale. Also: duplicate server cards for the same IP, Reconnect button
+missing on AWAITING_BOOTSTRAP cards after the frontend redesign.
+
+Fix: tunnel URL verified via public `/api/health` before issuing/regenerating
+any bootstrap command (dead -> restart across providers -> issue only with
+live URL); background monitor while AWAITING_BOOTSTRAP restarts a dead tunnel
+and flags `requires_regenerate`; bootstrap panel shows tunnel
+status/provider/checked-at, expiry countdown, always-available Regenerate,
+stale/expired command copy disabled with banner; bootstrap script retries and
+distinguishes tunnel-down vs token invalid/expired vs server error. Reconnect
+restored on server cards (fresh token + verified tunnel every time), IP/host
+history dropdown (DB servers + localStorage, deduped, recent first),
+duplicate host+port create reuses existing registration (`reused`/`deduped`),
+existing duplicates left for manual Remove. Token pasted in chat treated as
+burned; regeneration rotates it.
+
+Proof: 358 Python tests + 76 Doctor tests passing (29 new in
+`tests/test_bootstrap_tunnel_resilience.py`); `node --check` + ID cross-check
+clean. Real local E2E: API + localhost.run tunnel, server created, bootstrap.sh
+200 through tunnel, tunnel SSH process killed -> public URL returned 502
+(exact user symptom), background monitor restarted tunnel at a new URL with
+`requires_regenerate=true`, Reconnect issued a new command, bootstrap.sh 200
+through the new tunnel, duplicate create reused same server id. Not yet
+proven: his rebuilt Linode bootstrap from his PC.

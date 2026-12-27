@@ -59,6 +59,20 @@ class Settings(BaseSettings):
     # many seconds before the next provider is tried, so connecting can
     # never hang indefinitely.
     tunnel_attempt_timeout_seconds: int = 15
+    # Public-side verification of the bootstrap base URL: before a
+    # bootstrap command is issued (and periodically while a server is
+    # AWAITING_BOOTSTRAP) <base>/api/health must answer through the
+    # tunnel/configured URL. A dead/rotated tunnel answers 502/503 while
+    # its SSH process still looks alive, so the printed URL alone is
+    # never trusted. Attempts are bounded retries for propagation delay.
+    tunnel_health_check_timeout_seconds: float = 5.0
+    tunnel_health_check_attempts: int = 3
+    # Background monitor cadence while any server awaits bootstrap; it
+    # restarts a dead tunnel (next providers first) and bumps the tunnel
+    # version so the dashboard can prompt regenerating the command.
+    # Set TUNNEL_HEALTH_MONITOR_ENABLED=false or interval 0 to disable.
+    tunnel_health_check_interval_seconds: float = 20.0
+    tunnel_health_monitor_enabled: bool = True
     database_url: str = "sqlite:///./data/onboarding.db"
     cors_origins: str = "http://localhost:8000"
     github_token: str = ""

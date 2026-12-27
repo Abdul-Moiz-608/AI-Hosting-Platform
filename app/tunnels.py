@@ -17,8 +17,9 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Protocol
-from urllib.error import URLError
+from datetime import datetime, timezone
+from typing import Callable, Protocol
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 import json
@@ -31,6 +32,125 @@ PINGGY_HTTPS_URL_PATTERN = re.compile(r"https://[^\s'\"<>]+", re.IGNORECASE)
 
 class TunnelError(RuntimeError):
     """Raised when a public tunnel cannot be started or checked."""
+
+
+@dataclass(frozen=True)
+class PublicUrlHealth:
+    """Result of probing a candidate public base URL from the public side.
+
+    A tunnel process printing a URL is not proof the URL works: free
+    tunnels rotate/die and answer 502/503 (or a screening page) while the
+    SSH process still looks alive. ``ok`` is therefore only true when the
+    API health endpoint answers through the public URL with its JSON
+    ``{"status": "ok"}`` body.
+    """
+
+    ok: bool
+    url: str
+    http_status: int | None
+    detail: str
+    checked_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "url": self.url,
+            "http_status": self.http_status,
+            "detail": self.detail,
+            "checked_at": self.checked_at.isoformat(),
+        }
+
+
+def check_public_url_health(
+    base_url: str,
+    *,
+    health_path: str = "/api/health",
+    timeout_seconds: float = 5.0,
+    opener: Callable = urlopen,
+) -> PublicUrlHealth:
+    """Probe ``<base_url><health_path>`` once, bounded by ``timeout_seconds``.
+
+    Never raises for network/HTTP failures; they are reported as
+    ``ok=False`` with the HTTP status (502/503 from a dead tunnel) or
+    ``None`` when no HTTP response arrived at all.
+    """
+    base = (base_url or "").rstrip("/")
+    health_url = base + "/" + (health_path or "/api/health").lstrip("/")
+    timeout = max(0.1, min(float(timeout_seconds or 5.0), 30.0))
+    request = Request(
+        health_url,
+        headers={
+            # Bypass provider visitor-screening/interstitial pages so the
+            # probe measures the API behind the tunnel, not the screening.
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "X-Pinggy-No-Screening": "true",
+            "bypass-tunnel-reminder": "true",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with opener(request, timeout=timeout) as response:
+            status = int(getattr(response, "status", 0) or 0)
+            body = response.read(65536)
+    except HTTPError as exc:
+        return PublicUrlHealth(
+            ok=False, url=base, http_status=int(exc.code),
+            detail=f"public health check returned HTTP {exc.code}",
+        )
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        return PublicUrlHealth(
+            ok=False, url=base, http_status=None,
+            detail=f"public health check unreachable ({type(exc).__name__})",
+        )
+    if not 200 <= status < 400:
+        return PublicUrlHealth(
+            ok=False, url=base, http_status=status,
+            detail=f"public health check returned HTTP {status}",
+        )
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except (ValueError, AttributeError):
+        payload = None
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        # A 200 screening/interstitial page (or some other service) is not
+        # our API; issuing a bootstrap command against it would 502/fail
+        # on the VPS exactly like a dead tunnel.
+        return PublicUrlHealth(
+            ok=False, url=base, http_status=status,
+            detail="public URL answered but did not serve the LaunchForge API health check",
+        )
+    return PublicUrlHealth(
+        ok=True, url=base, http_status=status,
+        detail="public health check passed",
+    )
+
+
+def check_public_url_health_with_retries(
+    base_url: str,
+    *,
+    health_path: str = "/api/health",
+    timeout_seconds: float = 5.0,
+    attempts: int = 3,
+    retry_delay_seconds: float = 1.0,
+    opener: Callable = urlopen,
+    sleep: Callable[[float], None] = time.sleep,
+) -> PublicUrlHealth:
+    """Bounded retries so a just-established tunnel can start propagating."""
+    total = max(1, min(int(attempts or 1), 5))
+    result = check_public_url_health(
+        base_url, health_path=health_path,
+        timeout_seconds=timeout_seconds, opener=opener,
+    )
+    for _ in range(total - 1):
+        if result.ok:
+            break
+        if retry_delay_seconds > 0:
+            sleep(min(float(retry_delay_seconds), 5.0))
+        result = check_public_url_health(
+            base_url, health_path=health_path,
+            timeout_seconds=timeout_seconds, opener=opener,
+        )
+    return result
 
 
 class TunnelProvider(Protocol):
@@ -67,7 +187,7 @@ class PinggyTunnel:
             raise TunnelError(f"Invalid local port: {self.local_port}")
 
         self.stop()
-        overall_deadline = overall_deadline
+        overall_deadline = time.monotonic() + self.timeout_seconds
         self.debugger_port = self._available_local_port()
         creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         
@@ -161,10 +281,13 @@ class PinggyTunnel:
             print("\n" + "=" * 70)
             print(f" Pinggy tunnel active: {self.public_url}")
             print("=" * 70 + "\n", flush=True)
-            # FastAPI is still starting here, so don't block startup
-            # waiting for /api/health. The tunnel is already established.
+            # FastAPI may still be starting here, so don't block startup
+            # waiting for /api/health. Callers that issue bootstrap
+            # commands verify the public URL synchronously themselves
+            # (FallbackTunnel health_checker); this is only a log aid.
             threading.Thread(
                 target=self._background_health_check,
+                args=(self.public_url,),
                 daemon=True,
             ).start()
             return self.public_url
@@ -214,33 +337,22 @@ class PinggyTunnel:
     def _health_check(self) -> None:
         if not self.public_url:
             raise TunnelError("Pinggy public URL has not been established.")
-
-        health_url = self.public_url.rstrip("/") + "/" + self.health_path.lstrip("/")
-
-        # FIX: Include headers to bypass Pinggy visitor screening page & bot detection
-        req = Request(
-            health_url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                "X-Pinggy-No-Screening": "true",
-            },
+        result = check_public_url_health(
+            self.public_url, health_path=self.health_path, timeout_seconds=5,
         )
+        if not result.ok:
+            raise TunnelError(f"Pinggy {result.detail} for {self.public_url}.")
 
-        try:
-            with urlopen(req, timeout=5) as response:
-                if not 200 <= response.status < 400:
-                    raise TunnelError(
-                        f"Pinggy public health check returned HTTP {response.status}."
-                    )
-        except (URLError, TimeoutError, OSError) as exc:
-            raise TunnelError(
-                f"Pinggy public health check failed for {health_url}."
-            ) from exc
+    def _background_health_check(self, expected_url: str | None = None) -> None:
+        """Retry the health check in the background after startup.
 
-    def _background_health_check(self) -> None:
-        """Retry the health check in the background after startup."""
+        Stops as soon as this tunnel is stopped/replaced (public_url no
+        longer matches) instead of polling a dead URL for 30s.
+        """
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
+            if expected_url is not None and self.public_url != expected_url:
+                return
             try:
                 self._health_check()
                 print("[INFO] Pinggy health check passed.", flush=True)
@@ -469,16 +581,27 @@ class LocalTunnel(_SubprocessTunnel):
 
 @dataclass
 class FallbackTunnel:
-    """Try each provider in order; first success wins, failures are reported."""
+    """Try each provider in order; first *verified* success wins.
+
+    When ``health_checker`` is set, a provider that prints a URL whose
+    public health check fails (502/503/screening page — the dead-tunnel
+    symptom) is stopped and the next provider is tried, so a bootstrap
+    command is never issued against a URL that does not serve the API.
+    """
 
     providers: list = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    # Callable[[str], PublicUrlHealth | bool]; None disables verification
+    # (direct unit-test construction). build_fallback_tunnel sets a real one.
+    health_checker: Callable | None = None
     public_url: str | None = field(default=None, init=False)
     provider_name: str | None = field(default=None, init=False)
+    last_health: PublicUrlHealth | None = field(default=None, init=False)
     _active: object | None = field(default=None, init=False)
 
     def start(self) -> str:
         self.stop()
+        self.last_health = None
         attempts: list[str] = list(self.skipped)
         for provider in self.providers:
             name = getattr(provider, "provider_name", provider.__class__.__name__)
@@ -491,6 +614,31 @@ class FallbackTunnel:
                 except Exception:
                     pass
                 continue
+            if self.health_checker is not None:
+                try:
+                    health = self.health_checker(url)
+                except Exception as exc:  # a broken probe must not accept blindly
+                    health = PublicUrlHealth(
+                        ok=False, url=url, http_status=None,
+                        detail=f"public health check errored ({type(exc).__name__})",
+                    )
+                if isinstance(health, bool):
+                    health = PublicUrlHealth(
+                        ok=health, url=url, http_status=200 if health else None,
+                        detail="public health check passed" if health
+                        else "public health check failed",
+                    )
+                self.last_health = health
+                if not health.ok:
+                    attempts.append(
+                        f"{name}: tunnel URL {url} failed verification "
+                        f"({health.detail}); trying next provider"
+                    )
+                    try:
+                        provider.stop()
+                    except Exception:
+                        pass
+                    continue
             self._active = provider
             self.public_url = url
             self.provider_name = name
@@ -507,6 +655,7 @@ class FallbackTunnel:
         active, self._active = self._active, None
         self.public_url = None
         self.provider_name = None
+        self.last_health = None
         if active is not None:
             try:
                 active.stop()  # type: ignore[attr-defined]
@@ -522,11 +671,22 @@ def build_fallback_tunnel(
     pinggy_ssh_port: int = 443,
     pinggy_token: str = "",
     pinggy_health_path: str = "/api/health",
+    health_checker: Callable | None = None,
+    health_timeout_seconds: float = 5.0,
+    health_attempts: int = 3,
+    provider_order: list[str] | None = None,
 ) -> FallbackTunnel:
-    """Pinggy → localhost.run → Cloudflare (if installed) → localtunnel (if installed)."""
+    """Pinggy -> localhost.run -> Cloudflare (if installed) -> localtunnel.
+
+    Every candidate URL is verified through the public health check
+    before it is accepted (``health_checker`` overrides the probe, e.g.
+    in tests). ``provider_order`` rotates the chain — used when the
+    previously active provider died, so the *next* providers are tried
+    first and the dead one only again as a last resort.
+    """
     timeout = max(5, min(int(attempt_timeout_seconds), 30))
-    providers: list = [
-        PinggyTunnel(
+    by_name: dict[str, object] = {
+        "pinggy": PinggyTunnel(
             local_port=local_port,
             health_path=pinggy_health_path,
             timeout_seconds=timeout,
@@ -534,15 +694,25 @@ def build_fallback_tunnel(
             ssh_port=pinggy_ssh_port,
             token=pinggy_token,
         ),
-        LocalhostRunTunnel(local_port=local_port, timeout_seconds=timeout),
-    ]
+        "localhost.run": LocalhostRunTunnel(local_port=local_port, timeout_seconds=timeout),
+    }
     skipped: list[str] = []
     for cls in (CloudflareTunnel, LocalTunnel):
         if shutil.which(cls.default_executable):
-            providers.append(cls(local_port=local_port, timeout_seconds=timeout))
+            by_name[cls.provider_name] = cls(local_port=local_port, timeout_seconds=timeout)
         else:
             skipped.append(f"{cls.provider_name}: skipped ('{cls.default_executable}' not installed)")
-    return FallbackTunnel(providers=providers, skipped=skipped)
+    default_order = ["pinggy", "localhost.run", "cloudflare", "localtunnel"]
+    order = [name for name in (provider_order or default_order) if name in by_name]
+    order += [name for name in default_order if name in by_name and name not in order]
+    providers = [by_name[name] for name in order]
+    if health_checker is None:
+        def health_checker(url: str) -> PublicUrlHealth:  # noqa: F811
+            return check_public_url_health_with_retries(
+                url, health_path=pinggy_health_path,
+                timeout_seconds=health_timeout_seconds, attempts=health_attempts,
+            )
+    return FallbackTunnel(providers=providers, skipped=skipped, health_checker=health_checker)
 
 
 class TunnelManager:

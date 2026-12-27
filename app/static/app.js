@@ -554,32 +554,361 @@ document.querySelectorAll('[data-wizard-go]').forEach(btn =>
 })();
 
 /* ═══════════════════════════════════════════════════════════════
-   TUNNEL STATUS (original logic — preserved exactly)
+   TUNNEL STATUS + BOOTSTRAP RESILIENCE
+   A tunnel URL existing is not proof it answers (the 502 case: SSH
+   fine, bootstrap URL dead). While a bootstrap command is awaiting
+   use, poll GET /api/tunnel, show live/checking/offline, count the
+   token down, and never leave a stale/expired command looking
+   valid — banner + one-click regenerate instead.
+   Field names are read defensively: the backend may report
+   public_url/url, provider/tunnel_provider, status/state,
+   healthy/alive/reachable, checked_at/last_checked_at and
+   expires_at/bootstrap_expires_at/token_expires_at, flat or
+   nested under tunnel/tunnel_status/health.
 ═══════════════════════════════════════════════════════════════ */
+const BOOTSTRAP_TTL_MS = 10 * 60 * 1000;
+const BOOTSTRAP_POLL_MS = 5000;
+
+function firstDefined(...values) {
+  return values.find(value => value !== undefined && value !== null && value !== '');
+}
+
+/* Backend timestamps may be naive UTC (no Z) — Date() would read
+   those as local time and the countdown would be hours off. */
+function parseApiDate(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value < 1e12 ? value * 1000 : value; /* epoch seconds or ms */
+  }
+  let text = String(value).trim().replace(' ', 'T');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text)) text += 'Z';
+  const parsed = Date.parse(text);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function normalizeTunnelUrl(url) {
+  return String(url || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function tunnelInfoFrom(data) {
+  const sources = [data, data?.tunnel, data?.tunnel_status, data?.health]
+    .filter(source => source && typeof source === 'object' && !Array.isArray(source));
+  const pick = keys => {
+    for (const source of sources) {
+      const value = firstDefined(...keys.map(key => source[key]));
+      if (value !== undefined) return value;
+    }
+    return undefined;
+  };
+  const url = String(pick(['public_url', 'publicUrl', 'tunnel_url', 'tunnelUrl',
+    'public_api_url', 'base_url', 'url']) || '');
+  const provider = String(pick(['tunnel_provider', 'tunnelProvider', 'provider']) || '');
+  const healthy = pick(['healthy', 'is_healthy', 'alive', 'is_alive', 'reachable',
+    'is_reachable', 'online', 'is_online', 'live', 'is_live', 'ok']);
+  const statusRaw = pick(['status', 'state', 'health', 'liveness', 'tunnel_state']);
+  const status = typeof statusRaw === 'string' ? statusRaw.trim().toLowerCase() : '';
+  const httpStatus = Number(pick(['status_code', 'http_status', 'health_status_code', 'probe_status']));
+  const checkedAt = parseApiDate(pick(['checked_at', 'checkedAt', 'last_checked_at',
+    'lastCheckedAt', 'health_checked_at', 'probed_at', 'last_probe_at']));
+  const detail = String(pick(['detail', 'message', 'reason', 'last_error', 'error']) || '');
+  const requiresRegenerate = pick(['requires_regenerate', 'requiresRegenerate',
+    'needs_regenerate', 'command_stale', 'stale']) === true;
+  const previousUrl = String(pick(['previous_public_url', 'previousPublicUrl', 'previous_url']) || '');
+  const hasSignal = healthy !== undefined || status !== '' || Number.isFinite(httpStatus);
+
+  /* Explicit status wins over the healthy boolean: the backend
+     reports healthy=false while status is still 'unknown', which
+     means "not verified yet", not "dead". */
+  let state;
+  if (['offline', 'dead', 'down', 'unhealthy', 'unreachable', 'failed', 'error', 'stopped', '502', '503'].includes(status)) {
+    state = 'offline';
+  } else if (['checking', 'probing', 'starting', 'connecting', 'pending', 'unknown', 'restarting'].includes(status)) {
+    state = 'checking';
+  } else if (['live', 'online', 'healthy', 'up', 'ok', 'active', 'ready', 'connected'].includes(status)) {
+    state = url ? 'live' : 'offline';
+  } else if (healthy === false || httpStatus >= 500) {
+    state = 'offline';
+  } else if (healthy === true || (httpStatus >= 200 && httpStatus < 400)) {
+    state = url ? 'live' : 'offline';
+  } else {
+    /* Legacy payload (URL only, no liveness fields): presume live,
+       exactly as the old UI did, until the backend reports health. */
+    state = url ? 'live' : 'offline';
+  }
+  return { url, provider, state, checkedAt, detail, hasSignal, requiresRegenerate, previousUrl };
+}
+
+/* Bootstrap payloads also carry the *server's* status/provider, so
+   only tunnel-prefixed or nested tunnel fields may describe the
+   tunnel here — never server.status / provider_label. */
+function tunnelInfoFromBootstrap(server) {
+  if (!server || typeof server !== 'object') return tunnelInfoFrom({});
+  const nested = [server.tunnel, server.tunnel_status, server.health]
+    .find(source => source && typeof source === 'object' && !Array.isArray(source)) || {};
+  return tunnelInfoFrom({
+    ...nested,
+    public_url: firstDefined(server.tunnel_public_url, server.tunnel_url, nested.public_url, server.public_url),
+    provider: firstDefined(server.tunnel_provider, nested.provider),
+    status: firstDefined(
+      typeof server.tunnel_status === 'string' ? server.tunnel_status : undefined,
+      server.tunnel_state, nested.status),
+    healthy: firstDefined(server.tunnel_healthy, server.tunnel_alive, server.tunnel_reachable, nested.healthy),
+    checked_at: firstDefined(server.tunnel_checked_at, nested.checked_at),
+    requires_regenerate: firstDefined(server.requires_regenerate, nested.requires_regenerate),
+    previous_public_url: firstDefined(server.previous_public_url, nested.previous_public_url),
+  });
+}
+
+function bootstrapExpiryFrom(server, issuedAt) {
+  const nested = [server?.bootstrap, server?.token]
+    .find(source => source && typeof source === 'object') || {};
+  const absolute = parseApiDate(firstDefined(
+    server?.bootstrap_expires_at, server?.token_expires_at, server?.expires_at,
+    server?.bootstrap_token_expires_at, server?.expiry_at,
+    nested.expires_at, nested.bootstrap_expires_at));
+  if (absolute && absolute - issuedAt < 24 * 60 * 60 * 1000) return absolute;
+  const ttlSeconds = Number(firstDefined(server?.expires_in, server?.expires_in_seconds,
+    server?.bootstrap_expires_in_seconds, server?.ttl_seconds,
+    server?.bootstrap_ttl_seconds, nested.expires_in, nested.expires_in_seconds, nested.ttl_seconds));
+  if (Number.isFinite(ttlSeconds) && ttlSeconds > 0) return issuedAt + ttlSeconds * 1000;
+  return issuedAt + BOOTSTRAP_TTL_MS;
+}
+
+const bootstrapState = {
+  serverId: null, awaiting: false, commandUrl: '', expiresAt: 0,
+  expired: false, stale: null, statusUnavailable: false,
+  pollFailures: 0, pollInFlight: false, regenerating: false,
+  pollTimer: null, countdownTimer: null, generation: 0,
+};
+
+function bootstrapPanelVisible() {
+  const panel = document.querySelector('#onboarding');
+  const page = document.querySelector('#page-servers');
+  return Boolean(panel && page && !panel.classList.contains('d-none') &&
+    !page.classList.contains('d-none') && !document.hidden);
+}
+
+function renderBootstrapTunnel(info, detailOverride) {
+  const pill = document.querySelector('#bootstrap-tunnel-status');
+  const detailEl = document.querySelector('#bootstrap-tunnel-detail');
+  if (!pill || !detailEl) return;
+  const labels = { live: 'Live', checking: 'Checking…', offline: 'Offline' };
+  pill.className = `tunnel-pill is-${info.state}`;
+  pill.innerHTML = `<span class="tunnel-pill-dot" aria-hidden="true"></span><span>${labels[info.state]}</span>`;
+  const parts = [];
+  if (info.provider) parts.push(info.provider);
+  if (info.url) parts.push(info.url);
+  if (info.checkedAt) parts.push(`checked ${relativeTime(info.checkedAt)}`);
+  detailEl.textContent = detailOverride || parts.join(' · ') ||
+    (info.state === 'offline' ? 'No public tunnel URL reported.' : 'Verifying the tunnel this command points at…');
+}
+
+function renderBootstrapAlert() {
+  const alert = document.querySelector('#bootstrap-tunnel-alert');
+  if (!alert) return;
+  const title = document.querySelector('#bootstrap-alert-title');
+  const detail = document.querySelector('#bootstrap-alert-detail');
+  let content = null;
+  if (bootstrapState.expired) {
+    content = {
+      title: 'Bootstrap command expired — regenerate it',
+      detail: 'The 10-minute token in the command below has expired, so it will be rejected. Generate a fresh command and run that one instead.',
+    };
+  } else if (bootstrapState.stale) {
+    content = bootstrapState.stale;
+  } else if (bootstrapState.statusUnavailable) {
+    content = {
+      title: 'Tunnel status unavailable — regenerate to be safe',
+      detail: 'LaunchForge could not confirm the tunnel behind this command is still answering. If the command fails (for example a 502), regenerate it and run the new one.',
+    };
+  }
+  alert.classList.toggle('d-none', !content);
+  if (content) { title.textContent = content.title; detail.textContent = content.detail; }
+
+  const invalid = bootstrapState.expired || Boolean(bootstrapState.stale);
+  document.querySelector('#bootstrap-command')?.classList.toggle('is-stale', invalid);
+  document.querySelector('#public-url')?.classList.toggle('is-stale', invalid);
+  const copy = document.querySelector('#bootstrap-copy');
+  if (copy) {
+    copy.disabled = invalid || !bootstrapState.awaiting;
+    copy.title = invalid ? 'This command is no longer valid — regenerate it first' : '';
+  }
+  refreshIcons();
+}
+
+function applyBootstrapTunnelInfo(info) {
+  if (!bootstrapState.awaiting) return;
+  bootstrapState.pollFailures = 0;
+  bootstrapState.statusUnavailable = false;
+  const urlChanged = Boolean(info.url && bootstrapState.commandUrl &&
+    normalizeTunnelUrl(info.url) !== normalizeTunnelUrl(bootstrapState.commandUrl));
+  if (info.requiresRegenerate && !urlChanged && info.state !== 'offline') {
+    /* Backend explicitly says the shown command points at a dead or
+       changed URL — trust it even if the URL string looks the same. */
+    bootstrapState.stale = {
+      title: 'Tunnel reconnected — use a new command',
+      detail: `LaunchForge reports this command no longer points at the live tunnel${info.previousUrl ? ` (it was issued for ${info.previousUrl})` : ''}. Regenerate the command and run the new one instead of the stale command below.`,
+    };
+  } else if (urlChanged) {
+    bootstrapState.stale = {
+      title: 'Tunnel reconnected — use a new command',
+      detail: `The tunnel is now at ${info.url}, but the command below still points at ${bootstrapState.commandUrl} and will fail. Regenerate the command and run the new one.`,
+    };
+  } else if (info.state === 'offline') {
+    bootstrapState.stale = {
+      title: 'Tunnel offline — regenerate the command',
+      detail: 'The tunnel behind this command is not answering (a 502 here does not mean your VPS or SSH is broken). Regenerate the command — that restarts the tunnel — and run the new one instead of the stale command below.',
+    };
+  } else if (info.state === 'live') {
+    bootstrapState.stale = null; /* same URL answering again: command is valid */
+  }
+  renderBootstrapTunnel(info, info.state === 'offline' && info.detail ? info.detail : undefined);
+  renderBootstrapAlert();
+}
+
+function renderBootstrapExpiry() {
+  const el = document.querySelector('#bootstrap-expiry');
+  if (!el || !bootstrapState.awaiting) return;
+  const remaining = bootstrapState.expiresAt - Date.now();
+  if (remaining <= 0) {
+    if (!bootstrapState.expired) {
+      bootstrapState.expired = true;
+      const feedback = document.querySelector('#bootstrap-copy-feedback');
+      if (feedback) feedback.textContent = 'Expired — regenerate the command.';
+      renderBootstrapAlert();
+    }
+    el.textContent = 'Expired';
+    el.className = 'bootstrap-expiry is-expired';
+    return;
+  }
+  const totalSeconds = Math.ceil(remaining / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const clock = hours
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : `${minutes}:${String(seconds).padStart(2, '0')}`;
+  el.textContent = `Expires in ${clock}`;
+  el.className = `bootstrap-expiry${remaining < 60000 ? ' is-urgent' : ''}`;
+}
+
+function scheduleBootstrapPoll(generation) {
+  clearTimeout(bootstrapState.pollTimer);
+  bootstrapState.pollTimer = setTimeout(() => pollBootstrapTunnel(generation), BOOTSTRAP_POLL_MS);
+}
+
+async function pollBootstrapTunnel(generation = bootstrapState.generation) {
+  if (!bootstrapState.awaiting || generation !== bootstrapState.generation) return;
+  if (!bootstrapPanelVisible() || bootstrapState.pollInFlight) {
+    scheduleBootstrapPoll(generation);
+    return;
+  }
+  bootstrapState.pollInFlight = true;
+  try {
+    const response = await fetchWithTimeout('/api/tunnel', {}, 8000);
+    if (generation !== bootstrapState.generation || !bootstrapState.awaiting) return;
+    if (!response.ok) throw new Error(`Tunnel status returned ${response.status}`);
+    applyBootstrapTunnelInfo(tunnelInfoFrom(await response.json()));
+  } catch (error) {
+    if (generation !== bootstrapState.generation || !bootstrapState.awaiting) return;
+    /* Failing to reach LaunchForge itself is not proof the tunnel
+       died, so the command stays copyable — but say so, and after
+       repeated failures prompt a regenerate rather than silence. */
+    bootstrapState.pollFailures += 1;
+    if (bootstrapState.pollFailures >= 2) bootstrapState.statusUnavailable = true;
+    renderBootstrapTunnel({ state: 'checking', url: bootstrapState.commandUrl, provider: '', checkedAt: null },
+      `Could not check tunnel status (attempt ${bootstrapState.pollFailures}) — retrying…`);
+    renderBootstrapAlert();
+  } finally {
+    bootstrapState.pollInFlight = false;
+    if (bootstrapState.awaiting && generation === bootstrapState.generation) {
+      scheduleBootstrapPoll(generation);
+    }
+  }
+}
+
+function stopBootstrapWatch() {
+  clearTimeout(bootstrapState.pollTimer);
+  clearInterval(bootstrapState.countdownTimer);
+  bootstrapState.pollTimer = null;
+  bootstrapState.countdownTimer = null;
+}
+
+/* Called from loadServers: once the server reports READY (or is
+   removed) the command is spent — stop polling/counting and don't
+   leave copy/regenerate armed against a connected server. */
+function syncBootstrapWithServers(servers) {
+  if (!bootstrapState.awaiting || !bootstrapState.serverId || !Array.isArray(servers)) return;
+  const server = servers.find(entry => String(entry.id) === String(bootstrapState.serverId));
+  const ready = server && (server.connection_status || server.status) === 'READY';
+  if (server && !ready) return;
+  bootstrapState.awaiting = false;
+  bootstrapState.generation += 1;
+  stopBootstrapWatch();
+  bootstrapState.stale = null;
+  bootstrapState.statusUnavailable = false;
+  document.querySelector('#bootstrap-tunnel-alert')?.classList.add('d-none');
+  document.querySelector('#bootstrap-command')?.classList.remove('is-stale');
+  document.querySelector('#public-url')?.classList.remove('is-stale');
+  const expiry = document.querySelector('#bootstrap-expiry');
+  if (expiry) {
+    expiry.textContent = ready ? 'Bootstrap complete' : 'Server removed';
+    expiry.className = 'bootstrap-expiry';
+  }
+  renderBootstrapTunnel(
+    { state: ready ? 'live' : 'offline', url: bootstrapState.commandUrl, provider: '', checkedAt: null },
+    ready ? 'Server reported READY — bootstrap complete, this command is no longer needed.'
+          : 'This server registration was removed — this command is no longer needed.');
+  const copy = document.querySelector('#bootstrap-copy');
+  if (copy) copy.disabled = true;
+  document.querySelectorAll('.bootstrap-regenerate').forEach(button => { button.disabled = true; });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && bootstrapState.awaiting && bootstrapPanelVisible()) {
+    pollBootstrapTunnel();
+  }
+});
+
+function renderTunnelHeader(info, link, offline) {
+  if (!link || !offline) return;
+  if (info.state === 'live' && info.url) {
+    link.href = info.url;
+    link.textContent = info.provider ? `${info.url} · ${info.provider}` : info.url;
+    link.classList.remove('d-none');
+    offline.classList.add('d-none');
+  } else {
+    link.classList.add('d-none');
+    offline.classList.remove('d-none');
+    offline.textContent = info.state === 'checking'
+      ? 'checking…'
+      : `offline${info.provider ? ` · ${info.provider}` : ''}${info.url ? ` · ${info.url} not answering` : ''}`;
+  }
+}
+
 async function loadTunnelStatusHome() {
   try {
     const statusRes = await fetchWithTimeout('/api/tunnel', {}, 10000);
-    if (!statusRes.ok) return;
-    const data = await statusRes.json();
-    const link    = document.querySelector('#tunnel-status-home');
-    const offline = document.querySelector('#tunnel-offline-home');
-    if (data.public_url) {
-      link.href = data.public_url;
-      link.textContent = data.public_url;
-      link.classList.remove('d-none');
-      if (offline) offline.classList.add('d-none');
-    } else {
-      link.classList.add('d-none');
-      if (offline) { offline.classList.remove('d-none'); offline.textContent = 'offline'; }
-    }
+    if (!statusRes.ok) throw new Error(`Tunnel status returned ${statusRes.status}`);
+    const info = tunnelInfoFrom(await statusRes.json());
+    renderTunnelHeader(info,
+      document.querySelector('#tunnel-status-home'),
+      document.querySelector('#tunnel-offline-home'));
     const dashTunnel = document.querySelector('#dash-tunnel-status');
-    if (dashTunnel) dashTunnel.textContent = data.public_url ? 'Online' : 'Offline';
+    if (dashTunnel) {
+      dashTunnel.textContent = info.state === 'live' ? 'Online'
+        : info.state === 'checking' ? 'Checking…' : 'Offline';
+    }
     const navText = document.querySelector('#nav-status-text');
-    if (navText) navText.textContent = data.public_url ? 'Tunnel online' : 'Platform online';
+    if (navText) {
+      navText.textContent = info.state === 'live' ? 'Tunnel online'
+        : info.state === 'checking' ? 'Tunnel checking…' : 'Tunnel offline';
+    }
   } catch (err) {
     console.error('Tunnel status error:', err);
     const offline = document.querySelector('#tunnel-offline-home');
     if (offline) { offline.classList.remove('d-none'); offline.textContent = 'status unavailable — is LaunchForge still running?'; }
+    document.querySelector('#tunnel-status-home')?.classList.add('d-none');
   }
 }
 
@@ -628,6 +957,7 @@ async function loadDashboard() {
 /* ── loadServers (original logic — preserved exactly, UI enhanced) ── */
 let loadServersInFlight = false;
 let loadServersLastErrorAt = 0;
+let knownServerHosts = []; // from GET /api/servers, for the IP-history dropdown
 async function loadServers() {
   if (loadServersInFlight) return; // 10s interval must not stack requests
   loadServersInFlight = true;
@@ -636,21 +966,11 @@ async function loadServers() {
   try {
     const statusRes = await fetchWithTimeout('/api/tunnel', {}, 10000);
     if (statusRes.ok) {
-      const statusData = await statusRes.json();
-      const statusLink  = document.querySelector('#tunnel-status');
-      const offlineSpan = document.querySelector('#tunnel-offline');
-      if (statusData.public_url) {
-        statusLink.href = statusData.public_url;
-        statusLink.textContent = statusData.public_url;
-        statusLink.classList.remove('d-none');
-        if (offlineSpan) offlineSpan.classList.add('d-none');
-      } else {
-        statusLink.classList.add('d-none');
-        if (offlineSpan) {
-          offlineSpan.classList.remove('d-none');
-          offlineSpan.textContent = 'offline';
-        }
-      }
+      const info = tunnelInfoFrom(await statusRes.json());
+      renderTunnelHeader(info,
+        document.querySelector('#tunnel-status'),
+        document.querySelector('#tunnel-offline'));
+      applyBootstrapTunnelInfo(info);
     }
   } catch (err) {
     console.error('Error fetching tunnel status:', err);
@@ -663,6 +983,16 @@ async function loadServers() {
   }
   serverReady = servers.some(s => (s.connection_status || s.status) === 'READY');
   document.querySelector('#continue-to-repository').disabled = !serverReady;
+  syncBootstrapWithServers(servers);
+  // Registered hosts feed the IP-history dropdown (host strings only).
+  knownServerHosts = servers.map(s => String(s.host || '').trim()).filter(Boolean);
+  // Same host:port registered more than once — flag it so the user can
+  // remove the extra card themselves; nothing is deleted automatically.
+  const hostCounts = {};
+  servers.forEach(s => {
+    const key = `${String(s.host || '').trim().toLowerCase()}:${s.ssh_port}`;
+    hostCounts[key] = (hostCounts[key] || 0) + 1;
+  });
 
   const countBadge = document.querySelector('#server-count');
   if (countBadge) countBadge.textContent = servers.length || '0';
@@ -702,9 +1032,11 @@ async function loadServers() {
             <div class="server-host" style="margin-top:12px;">
               Last heartbeat · ${lastSeen ? relativeTime(lastSeen) : 'Not yet reported'}
             </div>
+            ${hostCounts[`${String(s.host || '').trim().toLowerCase()}:${s.ssh_port}`] > 1
+              ? `<div class="server-duplicate-note"><i data-lucide="copy"></i><span>Duplicate registration — this host is registered more than once. Reconnect the one you want to keep, then Remove the extra.</span></div>` : ''}
             <div class="server-card-actions">
               ${ready ? `<button class="button button-ghost button-sm" type="button" data-server-action="disconnect" data-server-id="${s.id}"><i data-lucide="unplug"></i><span>Disconnect</span></button>` : ''}
-              ${offline ? `<button class="button button-ghost button-sm" type="button" data-server-action="reconnect" data-server-id="${s.id}"><i data-lucide="plug-zap"></i><span>Reconnect</span></button>` : ''}
+              <button class="button button-ghost button-sm" type="button" data-server-action="reconnect" data-server-id="${s.id}" data-server-status="${escapeHtml(status)}" title="Issue a fresh bootstrap command for this server"><i data-lucide="plug-zap"></i><span>Reconnect</span></button>
               <button class="button button-ghost button-sm server-action-danger" type="button" data-server-action="remove" data-server-id="${s.id}"><i data-lucide="trash-2"></i><span>Remove</span></button>
             </div>
           </article>`;
@@ -767,21 +1099,36 @@ document.querySelector('#server-list').addEventListener('click', async event => 
 
   const label = button.closest('.server-card')?.querySelector('.server-name')?.textContent.trim() || 'this server';
   if (action.confirm && !window.confirm(action.confirm(label))) return;
+  // Reconnecting a READY server re-bootstraps it: it leaves READY until
+  // the new command runs, so confirm first. AWAITING_BOOTSTRAP /
+  // DISCONNECTED reconnects (the common recovery path) go straight through.
+  if (button.dataset.serverAction === 'reconnect' && button.dataset.serverStatus === 'READY' &&
+      !window.confirm(`Reconnect ${label}? It is currently READY; reconnecting issues a new bootstrap command and it will need that command run on the VPS before it is READY again.`)) return;
 
-  button.disabled = true;
+  const loadingText = { reconnect: 'Reconnecting…', disconnect: 'Disconnecting…', remove: 'Removing…' }[button.dataset.serverAction];
+  setButtonLoading(button, loadingText || 'Working…', true);
   try {
-    const response = await fetchWithTimeout(action.path(button.dataset.serverId), { method: action.method }, 75000);
+    const response = await fetchWithTimeout(action.path(button.dataset.serverId), { method: action.method }, 75000,
+      button.dataset.serverAction === 'reconnect'
+        ? 'Reconnecting restarts the tunnel, which can take a while. Check LaunchForge is still running, then retry.' : '');
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(apiErrorMessage(error, 'That server action could not be completed.'));
     }
-    // Reconnecting reissues a bootstrap token, so show the onboarding panel again.
-    if (button.dataset.serverAction === 'reconnect') showOnboarding(await response.json());
+    // Reconnecting reissues a bootstrap token, so show the onboarding
+    // panel with the NEW command, copy button and expiry countdown.
+    if (button.dataset.serverAction === 'reconnect') {
+      const server = await response.json().catch(() => ({}));
+      if (!server.bootstrap_command) {
+        throw new Error('LaunchForge did not return a new bootstrap command. Try Reconnect again.');
+      }
+      showOnboarding(server);
+    }
     showToast(action.toast, action.icon);
     await loadServers();
   } catch (error) {
     showToast(error.message, 'circle-alert', 9000);
-    button.disabled = false;
+    setButtonLoading(button, loadingText || 'Working…', false);
   }
 });
 
@@ -798,6 +1145,52 @@ async function ensurePublicUrl() {
   }
   return response.json();
 }
+
+/* ── Tunnel start/stop controls (POST/DELETE /api/tunnel) ─────
+   The endpoints existed with no UI. Restart verifies/restarts the
+   tunnel; Stop takes it down (any shown bootstrap command then
+   points at a dead URL, which the bootstrap polling already flags
+   with the regenerate alert). */
+async function refreshTunnelHeader() {
+  const response = await fetchWithTimeout('/api/tunnel', {}, 10000);
+  if (!response.ok) return;
+  const info = tunnelInfoFrom(await response.json());
+  renderTunnelHeader(info,
+    document.querySelector('#tunnel-status'),
+    document.querySelector('#tunnel-offline'));
+  applyBootstrapTunnelInfo(info);
+}
+document.querySelector('#tunnel-restart')?.addEventListener('click', async event => {
+  const button = event.currentTarget;
+  setButtonLoading(button, 'Restarting…', true);
+  try {
+    await ensurePublicUrl();
+    await refreshTunnelHeader();
+    showToast('Public tunnel is live', 'radio');
+  } catch (error) {
+    showToast(error.message, 'circle-alert', 10000);
+  } finally {
+    setButtonLoading(button, 'Restart', false);
+  }
+});
+document.querySelector('#tunnel-stop')?.addEventListener('click', async event => {
+  if (!window.confirm('Stop the public tunnel? Your VPS will not be able to reach LaunchForge (bootstrap commands will stop working) until you restart it.')) return;
+  const button = event.currentTarget;
+  setButtonLoading(button, 'Stopping…', true);
+  try {
+    const response = await fetchWithTimeout('/api/tunnel', { method: 'DELETE' }, 30000);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(apiErrorMessage(error, 'Could not stop the tunnel.'));
+    }
+    await refreshTunnelHeader().catch(() => {});
+    showToast('Public tunnel stopped', 'power');
+  } catch (error) {
+    showToast(error.message, 'circle-alert', 9000);
+  } finally {
+    setButtonLoading(button, 'Stop', false);
+  }
+});
 
 /* ── Server form (original logic — preserved exactly) ─────── */
 const form      = document.querySelector('#server-form');
@@ -895,20 +1288,231 @@ if (hostInput) {
   hostInput.addEventListener('paste', () => setTimeout(scheduleDetection, 0));
 }
 
-/* Shared by registration and reconnect so both render the same panel. */
+/* ── Host/IP history dropdown ──────────────────────────────────
+   Clicking/focusing the host field lists previously entered hosts:
+   localStorage history (saved on successful connect, most recent
+   first, host strings only — never tokens) merged with hosts from
+   GET /api/servers, deduped. Selecting fills the field and fires
+   'input' so provider detection runs. Arrow keys + Enter/Escape. */
+const HOST_HISTORY_KEY = 'launchforge-host-history';
+const hostHistoryBox = document.querySelector('#host-history');
+let hostHistoryActive = -1;
+let hostHistoryItems = [];
+
+function savedHostHistory() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HOST_HISTORY_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter(h => typeof h === 'string' && h.trim()) : [];
+  } catch (_) { return []; }
+}
+function rememberHost(host) {
+  const value = String(host || '').trim();
+  if (!value) return;
+  const next = [value, ...savedHostHistory().filter(h => h.toLowerCase() !== value.toLowerCase())].slice(0, 10);
+  try { localStorage.setItem(HOST_HISTORY_KEY, JSON.stringify(next)); } catch (_) { /* storage unavailable */ }
+}
+function hostHistoryEntries() {
+  const seen = new Set();
+  const entries = [];
+  [...savedHostHistory(), ...knownServerHosts].forEach(host => {
+    const key = host.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    entries.push(host.trim());
+  });
+  return entries.slice(0, 10);
+}
+function closeHostHistory() {
+  if (!hostHistoryBox) return;
+  hostHistoryBox.classList.add('d-none');
+  hostHistoryActive = -1;
+  hostHistoryItems = [];
+  hostInput?.setAttribute('aria-expanded', 'false');
+  hostInput?.removeAttribute('aria-activedescendant');
+}
+function renderHostHistory() {
+  if (!hostInput || !hostHistoryBox) return;
+  const typed = hostInput.value.trim().toLowerCase();
+  const all = hostHistoryEntries();
+  hostHistoryItems = typed
+    ? all.filter(h => h.toLowerCase().includes(typed) && h.toLowerCase() !== typed)
+    : all;
+  if (!hostHistoryItems.length) { closeHostHistory(); return; }
+  hostHistoryActive = Math.min(hostHistoryActive, hostHistoryItems.length - 1);
+  hostHistoryBox.innerHTML =
+    hostHistoryItems.map((host, index) => `
+      <button class="host-history-item${index === hostHistoryActive ? ' is-active' : ''}" type="button"
+              role="option" id="host-history-item-${index}" aria-selected="${index === hostHistoryActive}"
+              data-host-history="${escapeHtml(host)}">
+        <i data-lucide="history"></i><span>${escapeHtml(host)}</span>
+      </button>`).join('') +
+    (savedHostHistory().length
+      ? `<button class="host-history-clear" type="button" data-host-history-clear
+                 title="Forget hosts saved in this browser (registered servers still appear)">
+           <i data-lucide="trash-2"></i><span>Clear saved history</span>
+         </button>` : '');
+  hostHistoryBox.classList.remove('d-none');
+  hostInput.setAttribute('aria-expanded', 'true');
+  if (hostHistoryActive >= 0) hostInput.setAttribute('aria-activedescendant', `host-history-item-${hostHistoryActive}`);
+  else hostInput.removeAttribute('aria-activedescendant');
+  refreshIcons();
+}
+let hostHistoryPicking = false;
+function pickHostHistory(host) {
+  if (!hostInput) return;
+  hostInput.value = host;
+  closeHostHistory();
+  hostInput.focus();
+  // Reuse the typing path so provider detection runs for the picked
+  // host, without the history dropdown immediately reopening.
+  hostHistoryPicking = true;
+  hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+  hostHistoryPicking = false;
+  closeHostHistory();
+}
+if (hostInput && hostHistoryBox) {
+  hostInput.addEventListener('focus', renderHostHistory);
+  hostInput.addEventListener('click', renderHostHistory);
+  hostInput.addEventListener('input', () => {
+    if (!hostHistoryPicking && document.activeElement === hostInput) renderHostHistory();
+  });
+  hostInput.addEventListener('keydown', event => {
+    const open = !hostHistoryBox.classList.contains('d-none');
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!open) { renderHostHistory(); return; }
+      const delta = event.key === 'ArrowDown' ? 1 : -1;
+      hostHistoryActive = hostHistoryItems.length
+        ? (hostHistoryActive + delta + hostHistoryItems.length) % hostHistoryItems.length : -1;
+      renderHostHistory();
+    } else if (event.key === 'Enter' && open && hostHistoryActive >= 0) {
+      event.preventDefault();
+      pickHostHistory(hostHistoryItems[hostHistoryActive]);
+    } else if (event.key === 'Escape' && open) {
+      event.preventDefault();
+      closeHostHistory();
+    }
+  });
+  // mousedown (not click) so picking wins over the input losing focus.
+  hostHistoryBox.addEventListener('mousedown', event => {
+    const clear = event.target.closest('[data-host-history-clear]');
+    if (clear) {
+      event.preventDefault();
+      try { localStorage.removeItem(HOST_HISTORY_KEY); } catch (_) { /* ignore */ }
+      hostHistoryActive = -1;
+      renderHostHistory();
+      hostInput.focus();
+      return;
+    }
+    const item = event.target.closest('[data-host-history]');
+    if (!item) return;
+    event.preventDefault();
+    pickHostHistory(item.dataset.hostHistory);
+  });
+  document.addEventListener('mousedown', event => {
+    if (!event.target.closest('.input-with-icon')?.contains(hostInput)) closeHostHistory();
+  });
+  hostInput.addEventListener('blur', () => setTimeout(closeHostHistory, 120));
+}
+
+/* Shared by registration, reconnect and regenerate so all three
+   render the same panel and restart tunnel polling + countdown. */
 function showOnboarding(server) {
   serverReady = false;
   document.querySelector('#continue-to-repository').disabled = true;
-  document.querySelector('#bootstrap-command').textContent = server.bootstrap_command;
+  document.querySelector('#bootstrap-command').textContent = server.bootstrap_command || '';
+
+  const issuedAt = Date.now();
+  const info = tunnelInfoFromBootstrap(server);
+  bootstrapState.generation += 1;
+  bootstrapState.serverId = server.id || sessionStorage.getItem('launchforge-connected-server-id');
+  bootstrapState.awaiting = true;
+  bootstrapState.commandUrl = info.url || server.public_url || '';
+  bootstrapState.expiresAt = bootstrapExpiryFrom(server, issuedAt);
+  bootstrapState.expired = false;
+  bootstrapState.stale = null;
+  bootstrapState.statusUnavailable = false;
+  bootstrapState.pollFailures = 0;
+  bootstrapState.regenerating = false;
+
   const publicUrl = document.querySelector('#public-url');
-  publicUrl.href        = server.public_url;
-  publicUrl.textContent = server.public_url;
+  if (bootstrapState.commandUrl) {
+    publicUrl.href = bootstrapState.commandUrl;
+    publicUrl.textContent = bootstrapState.commandUrl;
+  } else {
+    publicUrl.removeAttribute('href');
+    publicUrl.textContent = '—';
+  }
+  const feedback = document.querySelector('#bootstrap-copy-feedback');
+  if (feedback) feedback.textContent = '';
+  document.querySelectorAll('.bootstrap-regenerate').forEach(button => {
+    button.disabled = false;
+    const label = button.querySelector('span');
+    if (label) label.textContent = button.dataset.defaultText || 'Regenerate command';
+    button.classList.remove('is-loading');
+  });
 
   onboarding.classList.remove('d-none');
-  sessionStorage.setItem('launchforge-connected-server-id', server.id);
+  if (server.id) sessionStorage.setItem('launchforge-connected-server-id', server.id);
   document.querySelector('#empty-state').classList.add('d-none');
-  onboarding.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+  /* A URL in the payload is not proof it answers: only claim live
+     when the payload carries a liveness signal, else check now. */
+  if (info.hasSignal) applyBootstrapTunnelInfo(info);
+  else {
+    renderBootstrapTunnel({ ...info, state: 'checking' },
+      [info.provider, info.url, 'verifying this tunnel answers…'].filter(Boolean).join(' · '));
+    renderBootstrapAlert();
+  }
+  renderBootstrapExpiry();
+  stopBootstrapWatch();
+  bootstrapState.countdownTimer = setInterval(renderBootstrapExpiry, 1000);
+  pollBootstrapTunnel(bootstrapState.generation);
+  refreshIcons();
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  onboarding.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
 }
+
+/* Regenerate is always available while awaiting bootstrap: it hits
+   the existing reconnect endpoint, which restarts/repairs the
+   tunnel if needed and reissues the token + command. */
+async function regenerateBootstrapCommand(clickedButton) {
+  const serverId = bootstrapState.serverId ||
+    sessionStorage.getItem('launchforge-connected-server-id');
+  if (!serverId || bootstrapState.regenerating) return;
+  bootstrapState.regenerating = true;
+  document.querySelectorAll('.bootstrap-regenerate').forEach(button => {
+    button.disabled = true;
+    if (button === clickedButton) setButtonLoading(button, 'Regenerating…', true);
+  });
+  try {
+    const response = await fetchWithTimeout(
+      `/api/servers/${encodeURIComponent(serverId)}/reconnect`, { method: 'POST' }, 75000,
+      'Regenerating restarts the tunnel, which can take a while. Check LaunchForge is still running, then retry.');
+    const server = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(apiErrorMessage(server, 'Could not regenerate the bootstrap command.'));
+    }
+    if (!server.bootstrap_command) {
+      throw new Error('LaunchForge did not return a new bootstrap command. Try regenerating again.');
+    }
+    showOnboarding(server);
+    showToast('New bootstrap command generated — run this one on your VPS', 'refresh-cw');
+    await loadServers();
+  } catch (error) {
+    bootstrapState.regenerating = false;
+    document.querySelectorAll('.bootstrap-regenerate').forEach(button => {
+      button.disabled = !bootstrapState.awaiting;
+      if (button === clickedButton) setButtonLoading(button, 'Regenerate command', false);
+    });
+    showToast(error.message, 'circle-alert', 10000);
+  }
+}
+
+document.querySelectorAll('.bootstrap-regenerate').forEach(button => {
+  button.dataset.defaultText = 'Regenerate command';
+  button.addEventListener('click', () => regenerateBootstrapCommand(button));
+});
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
@@ -934,13 +1538,20 @@ form.addEventListener('submit', async event => {
     }
     const server = await response.json();
 
+    rememberHost(data.host); // host string only, for the history dropdown
+    closeHostHistory();
     showOnboarding(server);
     form.reset();
     resetDetection();
     const detectedLabel = providerLabelFrom(server);
-    showToast(server.provider_status === 'VERIFIED' && detectedLabel
-      ? `✓ ${detectedLabel} verified`
-      : detectedLabel ? `Server connected · ${detectedLabel}` : 'Server connected', 'shield-check');
+    // If the backend deduped this host onto an existing registration,
+    // say so plainly instead of implying a second server was created.
+    const reused = server.reused || server.deduped || server.already_registered || server.existing_server;
+    showToast(reused
+      ? 'That host was already registered — reusing the existing server with a fresh bootstrap command'
+      : server.provider_status === 'VERIFIED' && detectedLabel
+        ? `✓ ${detectedLabel} verified`
+        : detectedLabel ? `Server connected · ${detectedLabel}` : 'Server connected', 'shield-check', reused ? 9000 : undefined);
     await loadServers();
   } catch (error) {
     showToast(error.message, 'circle-alert', 10000);
@@ -949,25 +1560,68 @@ form.addEventListener('submit', async event => {
   }
 });
 
-/* ── Copy buttons (original logic — preserved, animation added) */
+/* ── Copy buttons ──────────────────────────────────────────────
+   Clipboard API first, textarea fallback (it is unavailable in
+   some non-secure contexts), and a stale/expired bootstrap
+   command is never copied as if it were still valid. */
+function setButtonIcon(button, name) {
+  const old = button.querySelector('svg, i');
+  const icon = document.createElement('i');
+  icon.setAttribute('data-lucide', name);
+  if (old) old.replaceWith(icon); else button.prepend(icon);
+  refreshIcons();
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) { /* fall through to the legacy path */ }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+  area.remove();
+  return copied;
+}
+
 document.querySelectorAll('.copy').forEach(button => {
   button.addEventListener('click', async () => {
     const target = document.querySelector(`#${button.dataset.copy}`);
-    try {
-      await navigator.clipboard.writeText(target.textContent);
-    } catch (_) {
+    if (!target) return;
+    const feedback = button.id === 'bootstrap-copy'
+      ? document.querySelector('#bootstrap-copy-feedback') : null;
+    if (button.id === 'bootstrap-copy' && (bootstrapState.expired || bootstrapState.stale)) {
+      const message = bootstrapState.expired
+        ? 'That command has expired — regenerate it first.'
+        : 'That command points at a dead tunnel — regenerate it first.';
+      if (feedback) feedback.textContent = message;
+      showToast(message, 'triangle-alert');
+      return;
+    }
+    if (!await copyTextToClipboard(target.textContent)) {
+      if (feedback) feedback.textContent = 'Copy failed — select the command and copy it manually (Ctrl+C).';
       showToast('Copy failed — select the text and copy it manually (Ctrl+C).', 'circle-alert');
       return;
     }
     showToast('Copied to clipboard', 'copy-check');
+    if (feedback) feedback.textContent = 'Copied — paste it on your VPS and run it before the timer ends.';
     button.classList.add('copy-success');
-    // Swap icon
-    const icon = button.querySelector('i');
-    if (icon) { icon.setAttribute('data-lucide', 'check'); refreshIcons(); }
-    setTimeout(() => {
+    const label = button.querySelector('span');
+    if (label && !button.dataset.defaultText) button.dataset.defaultText = label.textContent;
+    if (label) label.textContent = 'Copied!';
+    setButtonIcon(button, 'check');
+    clearTimeout(button._copyFeedbackTimer);
+    button._copyFeedbackTimer = setTimeout(() => {
       button.classList.remove('copy-success');
-      if (icon) { icon.setAttribute('data-lucide', 'copy'); refreshIcons(); }
-    }, 1400);
+      if (label) label.textContent = button.dataset.defaultText || 'Copy command';
+      setButtonIcon(button, 'copy');
+    }, 1800);
   });
 });
 

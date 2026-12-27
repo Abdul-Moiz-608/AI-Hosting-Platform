@@ -74,6 +74,21 @@ connecting never hangs indefinitely. `POST /api/tunnel` returns the live
 `public_url` and which `provider` supplied it; if every provider fails it
 returns a 502 listing each attempt and why.
 
+A printed tunnel URL is never trusted on its own: before a bootstrap
+command is issued or regenerated, LaunchForge verifies `<tunnel>/api/health`
+from the public side. If the tunnel died or rotated (the VPS would get
+`curl: (22) ... 502` — that is a tunnel problem, not an SSH/server problem),
+it restarts the tunnel across providers and only then issues a command with
+the verified live URL. While a server is AWAITING_BOOTSTRAP a background
+monitor re-checks the tunnel and restarts it if it dies; the dashboard
+bootstrap panel shows tunnel status, the command expiry countdown, and a
+**Regenerate command** button, and warns (disabling copy of the stale
+command) when the tunnel reconnects at a new URL. Server cards always have
+**Reconnect**, which issues a brand-new bootstrap command (fresh token +
+verified tunnel). Adding the same host+SSH port twice reuses the existing
+registration instead of creating a duplicate card; the IP field remembers
+previously entered hosts. Bootstrap tokens remain single-use, 10 minutes.
+
 ### Troubleshooting: ".env is locked" / "already running" at startup
 
 - **"LaunchForge is already running (port 8000 is in use)"** — an old
@@ -243,6 +258,8 @@ Copy `.env.example` to `.env` for manual setup. Key variables:
 | `PUBLIC_API_BASE_URL` | External HTTPS URL the VPS uses to reach LaunchForge |
 | `TUNNEL_AUTO_START` | Start the public tunnel automatically (local use) |
 | `TUNNEL_ATTEMPT_TIMEOUT_SECONDS` | Per-provider tunnel timeout before falling back (default 15) |
+| `TUNNEL_HEALTH_CHECK_TIMEOUT_SECONDS` / `TUNNEL_HEALTH_CHECK_ATTEMPTS` | Public-side tunnel verification before issuing a bootstrap command |
+| `TUNNEL_HEALTH_CHECK_INTERVAL_SECONDS` / `TUNNEL_HEALTH_MONITOR_ENABLED` | Background tunnel monitor while a server awaits bootstrap |
 | `DATABASE_URL` | SQLite by default; PostgreSQL for production |
 | `REDIS_URL` | Job queue; empty selects the in-memory queue |
 | `GROQ_API_KEY` | Optional AI repository analysis |

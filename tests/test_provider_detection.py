@@ -212,7 +212,7 @@ def test_server_creation_without_provider_auto_detects(monkeypatch):
                         Fernet.generate_key().decode())
     monkeypatch.setattr(main, "detect_provider", _fake_detection)
     monkeypatch.setattr(main, "host_reachable", lambda host, port: True)
-    monkeypatch.setattr(main, "public_api_base_url",
+    monkeypatch.setattr(main, "ensure_public_base_url",
                         lambda: "https://launchforge.example.com")
     client = TestClient(main.app)
     created = client.post("/api/servers", json={"host": "8.8.4.4"})
@@ -237,7 +237,7 @@ def test_supplied_provider_never_conflicts_detection_wins(monkeypatch):
                         Fernet.generate_key().decode())
     monkeypatch.setattr(main, "detect_provider", _fake_detection)
     monkeypatch.setattr(main, "host_reachable", lambda host, port: True)
-    monkeypatch.setattr(main, "public_api_base_url",
+    monkeypatch.setattr(main, "ensure_public_base_url",
                         lambda: "https://launchforge.example.com")
     client = TestClient(main.app)
     created = client.post("/api/servers",
