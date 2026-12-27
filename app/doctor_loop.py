@@ -1,0 +1,247 @@
+"""General AI Doctor loop: evidence -> hypothesis -> approved fix -> verify.
+
+This is the technique production deployment systems use instead of a flat
+list of hardcoded if/else signatures:
+
+1. **Structured evidence** is collected first (journal, step log, unit file,
+   release tree, entrypoint candidates, process/port state, resources).
+2. **Hypotheses are ranked**: deterministic analyzers score candidate root
+   causes against the evidence; the knowledge base boosts fixes that have
+   verifiably worked for the same failure signature before; an LLM (when a
+   provider pool is configured) may propose a hypothesis, but it is only
+   accepted after strict schema + policy validation (approved remediation
+   ID + typed parameters — never shell text).
+3. **One approved fix** is applied, the step is retried to *verify*, and on
+   failure fresh evidence is collected and hypotheses are re-ranked (the
+   tried fix cannot repeat). Bounded rounds per step and per run.
+4. **Learning**: every signature -> fix outcome is persisted in the
+   ``doctor_knowledge`` table; successful fixes are tried first next time,
+   repeatedly failing ones are demoted. This is the workflow-doc
+   requirement: the Doctor gets better with every deployment.
+
+User-code causes (traceback, syntax error, dependency conflict, missing
+secret only the user knows, unknown process on the port, hardware) are
+never auto-mutated; they stop with the exact evidence and action.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+try:
+    from .command_policy import Diagnosis, PolicyViolation, classify_failure, validate_request
+except ImportError:  # pragma: no cover
+    from command_policy import Diagnosis, PolicyViolation, classify_failure, validate_request
+
+# ── Deployment error taxonomy ───────────────────────────────────────────────
+# Every class of error that can block a deployment, mapped to how Doctor
+# handles it. "auto" = approved in-run fix; "user" = genuine external need
+# (exact evidence + action shown); "evidence" = gather more, then decide.
+ERROR_TAXONOMY: tuple[dict[str, str], ...] = (
+    {"class": "entrypoint", "examples": "uvicorn app.main not found, Flask app not found, wrong start file",
+     "handling": "auto: REPAIR_ENTRYPOINT rescans release tree, regenerates launcher/unit"},
+    {"class": "missing-module-package", "examples": "ModuleNotFoundError yaml, Cannot find module express",
+     "handling": "auto: INSTALL_PYTHON_PACKAGE / reinstall declared dependencies"},
+    {"class": "missing-env-var", "examples": "KeyError DATABASE_URL, SECRET_KEY not set",
+     "handling": "user: exact variable named; value only the user knows"},
+    {"class": "port-conflict", "examples": "address already in use",
+     "handling": "auto if own service; user if unknown process (never killed)"},
+    {"class": "permission", "examples": "EACCES, 200/CHDIR, 217/USER, 226/NAMESPACE",
+     "handling": "auto: REPAIR_PERMISSIONS / identity / working directory"},
+    {"class": "syntax-config", "examples": "SyntaxError in app code, invalid JSON/YAML config",
+     "handling": "user for app code (exact file/line); auto for generated config"},
+    {"class": "database-connection", "examples": "connection refused postgres/redis, auth failed",
+     "handling": "user: credentials/host exact; auto DNS/firewall where platform-owned"},
+    {"class": "build-failure", "examples": "tsc errors, webpack, native compile",
+     "handling": "auto for toolchain/deps; user for source errors with exact lines"},
+    {"class": "runtime-version", "examples": "EBADENGINE, requires python>=3.11, class file version",
+     "handling": "auto: provision declared runtime version"},
+    {"class": "memory-oom", "examples": "OOM-killed, JavaScript heap out of memory",
+     "handling": "auto: swap + low-memory install/build modes"},
+    {"class": "disk-full", "examples": "ENOSPC, no space left on device",
+     "handling": "auto: CLEAN_DISK owned scratch/journal/apt cache"},
+    {"class": "network-dns-tls", "examples": "could not resolve host, TLS handshake, ACME failure",
+     "handling": "auto: REPAIR_DNS, registry retry; user: domain DNS records"},
+    {"class": "proxy", "examples": "Caddy/Nginx config rejected, 502 upstream",
+     "handling": "auto: validate/format/reload generated proxy config"},
+    {"class": "systemd-unit", "examples": "203/EXEC, unit not found, start-limit-hit, $PORT unexpanded",
+     "handling": "auto: reinstall/normalize unit, reset failed, repair launcher"},
+    {"class": "file-not-found", "examples": "missing committed file, missing build output",
+     "handling": "auto: static-root/entrypoint rediscovery; user: uncommitted file"},
+    {"class": "case-sensitivity", "examples": "import App vs app.py on Linux, Main.js vs main.js",
+     "handling": "auto: entrypoint rescan uses exact on-disk case"},
+    {"class": "line-endings-shebang", "examples": "CRLF launcher, bad interpreter /bin/bash^M",
+     "handling": "auto: REPAIR_LAUNCHER strips CRLF, fixes exec bit"},
+    {"class": "native-deps", "examples": "node-gyp, gcc missing, psycopg2 build, exec format arch",
+     "handling": "auto: install build toolchain; user: wrong-arch committed binary"},
+    {"class": "dependency-install", "examples": "peer deps, cache corruption, registry 5xx, lockfile drift",
+     "handling": "auto: REPAIR_DEPENDENCY_INSTALL modes, in-run retry"},
+    {"class": "health-route", "examples": "root 404, health path mismatch, app on wrong port",
+     "handling": "auto: health auto-discovery, port pinning, static root"},
+    {"class": "unknown", "examples": "unrecognised crash",
+     "handling": "evidence: collect tree/config/journal/import scan, re-rank, then decide"},
+)
+
+
+@dataclass
+class Evidence:
+    """Structured evidence packet for one failed step."""
+
+    step_id: str
+    step_output: str = ""
+    sections: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def text(self) -> str:
+        try:
+            from .doctor_tools import diagnostics_text
+        except ImportError:
+            from doctor_tools import diagnostics_text
+        return diagnostics_text(self.step_output, self.sections)
+
+    @property
+    def has_release_tree(self) -> bool:
+        return bool(self.sections.get("release_tree"))
+
+    def fingerprint(self) -> str:
+        """Stable signature for learning: normalised error lines only."""
+        lines = []
+        for line in self.text.splitlines():
+            low = line.lower()
+            if any(k in low for k in ("error", "exception", "traceback", "failed",
+                                      "not found", "no module", "cannot", "denied",
+                                      "refused", "killed", "invalid")):
+                norm = re.sub(r"\d+", "#", line.strip().lower())
+                norm = re.sub(r"/[a-z0-9._/-]+", "/path", norm)
+                lines.append(norm[:200])
+        basis = self.step_id + "\n" + "\n".join(lines[-8:])
+        return hashlib.sha256(basis.encode()).hexdigest()[:32]
+
+
+@dataclass
+class Hypothesis:
+    diagnosis: Diagnosis
+    score: float
+    source: str  # deterministic | knowledge-base | llm
+
+
+def _kb_boost(signature: str, remediation_id: str | None,
+              knowledge: list[dict[str, Any]] | None) -> float:
+    if not remediation_id or not knowledge:
+        return 0.0
+    for row in knowledge:
+        if row.get("signature") == signature and row.get("remediation_id") == remediation_id:
+            ok, bad = int(row.get("successes") or 0), int(row.get("failures") or 0)
+            if ok:
+                return min(0.15, 0.05 * ok)
+            if bad >= 2:
+                return -0.2
+    return 0.0
+
+
+def rank_hypotheses(evidence: Evidence, plan: dict[str, Any],
+                    knowledge: list[dict[str, Any]] | None = None,
+                    llm_proposal: dict[str, Any] | None = None) -> list[Hypothesis]:
+    """Rank candidate root causes for this evidence, best first.
+
+    The deterministic classifier is the primary analyzer; the knowledge
+    base adjusts its score from verified past outcomes; a schema-validated
+    LLM proposal joins the ranking only if it passes the strict policy
+    gate (approved ID, typed params, confidence >= 0.80 for mutating).
+    """
+    hypotheses: list[Hypothesis] = []
+    diagnosis = classify_failure(evidence.step_id, evidence.text, plan)
+    if diagnosis is not None:
+        score = diagnosis.confidence + _kb_boost(
+            diagnosis.signature or evidence.fingerprint(),
+            diagnosis.remediation_id, knowledge)
+        hypotheses.append(Hypothesis(diagnosis, round(score, 3), "deterministic"))
+
+    if llm_proposal:
+        try:
+            spec, params = validate_request(llm_proposal)
+        except PolicyViolation:
+            spec = None
+        if spec is not None and not any(
+                h.diagnosis.remediation_id == spec.id for h in hypotheses):
+            llm_diag = Diagnosis(
+                classification=str(llm_proposal.get("classification") or "LLM_DIAGNOSIS"),
+                owner=str(llm_proposal.get("owner") or "INFRA").upper(),
+                confidence=float(llm_proposal.get("confidence") or 0.8),
+                remediation_id=spec.id, params=params,
+                root_cause=str(llm_proposal.get("root_cause") or "")[:400],
+                signature="llm:" + spec.id.lower(),
+            )
+            hypotheses.append(Hypothesis(llm_diag, llm_diag.confidence - 0.05, "llm"))
+
+    hypotheses.sort(key=lambda h: h.score, reverse=True)
+    return hypotheses
+
+
+def best_diagnosis(evidence: Evidence, plan: dict[str, Any],
+                   knowledge: list[dict[str, Any]] | None = None,
+                   llm_proposal: dict[str, Any] | None = None) -> Diagnosis | None:
+    ranked = rank_hypotheses(evidence, plan, knowledge, llm_proposal)
+    return ranked[0].diagnosis if ranked else None
+
+
+# ── Knowledge base (learning) ───────────────────────────────────────────────
+
+def load_knowledge(limit: int = 200) -> list[dict[str, Any]]:
+    """Past signature->fix outcomes, best first. Never raises."""
+    try:
+        from .database import SessionLocal
+        from .models import DoctorKnowledge
+    except ImportError:
+        try:
+            from database import SessionLocal
+            from models import DoctorKnowledge
+        except Exception:
+            return []
+    try:
+        with SessionLocal() as db:
+            rows = (db.query(DoctorKnowledge)
+                    .order_by(DoctorKnowledge.successes.desc())
+                    .limit(limit).all())
+            return [{"signature": r.signature, "remediation_id": r.remediation_id,
+                     "successes": r.successes, "failures": r.failures} for r in rows]
+    except Exception:
+        return []
+
+
+def record_outcome(signature: str, remediation_id: str, *, success: bool,
+                   classification: str = "") -> None:
+    """Persist one verified fix outcome. Never raises, never blocks deploy."""
+    if not signature or not remediation_id:
+        return
+    try:
+        from .database import Base, SessionLocal, engine
+        from .models import DoctorKnowledge
+    except ImportError:
+        try:
+            from database import Base, SessionLocal, engine
+            from models import DoctorKnowledge
+        except Exception:
+            return
+    try:
+        Base.metadata.create_all(bind=engine, tables=[DoctorKnowledge.__table__])
+        with SessionLocal() as db:
+            row = (db.query(DoctorKnowledge)
+                   .filter_by(signature=signature, remediation_id=remediation_id)
+                   .first())
+            if row is None:
+                row = DoctorKnowledge(
+                    signature=signature, remediation_id=remediation_id,
+                    classification=classification[:48], successes=0, failures=0)
+                db.add(row)
+            if success:
+                row.successes = int(row.successes or 0) + 1
+            else:
+                row.failures = int(row.failures or 0) + 1
+            row.updated_at = datetime.utcnow()
+            db.commit()
+    except Exception:
+        pass

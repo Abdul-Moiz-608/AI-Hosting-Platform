@@ -256,6 +256,43 @@ def collect_step_diagnostics(session, plan: dict | None = None,
             sections[tool.id] = f"diagnostic probe {tool.id} unavailable: {type(exc).__name__}: {exc}"
     if step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT"}:
         sections.update(collect_service_diagnostics(session, plan))
+        # Deeper evidence for the general Doctor loop: what actually exists
+        # in the release (entrypoint/layout truth) before any hypothesis.
+        # Read-only, bounded, generated dirs excluded.
+        resources = (plan or {}).get("resources") or {}
+        release_raw = str(resources.get("release_directory") or "")
+        if _SAFE_PATH.match(release_raw):
+            release = shlex.quote(release_raw)
+            deep = [
+                DiagnosticTool(
+                    "release_tree", "Filesystem",
+                    "Release file tree (bounded, dependency dirs excluded)",
+                    f"find {release} -maxdepth 3 "
+                    "\\( -name .venv -o -name node_modules -o -name .git "
+                    "-o -name __pycache__ \\) -prune -o -type f -print 2>/dev/null "
+                    f"| sed 's|^{release_raw}/||' | sort | head -n 200",
+                    timeout_seconds=20, max_output_chars=6000),
+                DiagnosticTool(
+                    "entrypoint_candidates", "Entrypoint",
+                    "Files declaring a web app instance (names only)",
+                    f"grep -rlE 'FastAPI\\(|Flask\\(|Starlette\\(|get_wsgi_application|"
+                    f"get_asgi_application' {release} --include='*.py' "
+                    "--exclude-dir=.venv --exclude-dir=node_modules 2>/dev/null "
+                    f"| sed 's|^{release_raw}/||' | head -n 30; "
+                    f"ls {release}/package.json {release}/server.js {release}/index.js "
+                    f"{release}/app.js {release}/main.py {release}/app.py 2>/dev/null || true",
+                    timeout_seconds=20, max_output_chars=3000),
+            ]
+            for tool in deep:
+                try:
+                    result = session.run(tool.command, timeout=tool.timeout_seconds,
+                                         privileged=True)
+                    output = result.output if hasattr(result, "output") else str(result)
+                    sections[tool.id] = _bounded(output, tool.max_output_chars)
+                except Exception as exc:
+                    sections[tool.id] = (
+                        f"diagnostic probe {tool.id} unavailable: "
+                        f"{type(exc).__name__}: {exc}")
     return sections
 
 
@@ -408,7 +445,8 @@ def diagnostics_text(step_output: str, sections: dict[str, str] | None) -> str:
         parts.append("=== JOURNAL ===\n" + journal_segment(sections["journal"]))
     for key in ("step_log", "kernel_oom", "resources",
                 "service_status", "service_properties", "unit_file",
-                "port_status", "directory_listing", "app_logs"):
+                "port_status", "directory_listing", "app_logs",
+                "release_tree", "entrypoint_candidates"):
         if sections.get(key):
             parts.append(f"=== {key.upper()} ===\n{sections[key]}")
     return "\n".join(part for part in parts if part)

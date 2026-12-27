@@ -189,3 +189,28 @@ Index(
     "uq_environment_values_repo_name",
     EnvironmentValue.repository_url, EnvironmentValue.name, unique=True,
 )
+
+
+class DoctorKnowledge(Base):
+    """AI Doctor learning: failure signature -> approved fix -> outcome.
+
+    One row per (signature, remediation). Successful fixes are ranked
+    first for the same signature on future deployments; repeatedly
+    failing ones are demoted. No secrets, no user code, no log bodies.
+    """
+
+    __tablename__ = "doctor_knowledge"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    signature: Mapped[str] = mapped_column(String(128), index=True)
+    remediation_id: Mapped[str] = mapped_column(String(64), index=True)
+    classification: Mapped[str] = mapped_column(String(48), default="")
+    successes: Mapped[int] = mapped_column(Integer, default=0)
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+Index(
+    "uq_doctor_knowledge_signature_fix",
+    DoctorKnowledge.signature, DoctorKnowledge.remediation_id, unique=True,
+)

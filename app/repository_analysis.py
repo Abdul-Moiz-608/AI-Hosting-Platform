@@ -24,10 +24,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 try:
     from .config import get_settings
+    from .entrypoint_discovery import (
+        best_entrypoint, is_assumed_default_start, start_command_for,
+    )
     from .env_schema import classify as classify_environment, discover_environment_schema
     from .runtime_requirements import detect_runtime_requirements
 except ImportError:
     from config import get_settings
+    from entrypoint_discovery import (
+        best_entrypoint, is_assumed_default_start, start_command_for,
+    )
     from env_schema import classify as classify_environment, discover_environment_schema
     from runtime_requirements import detect_runtime_requirements
 
@@ -103,6 +109,11 @@ class Detection(BaseModel):
     routes: list[str] = Field(default_factory=list)
     # Build-output dir for SPA frameworks (dist/build/out/public or "").
     static_output_dir: str = ""
+    # Application entrypoint discovered deterministically from the
+    # repository's own files (AST / package.json, never executed): module,
+    # attribute, working/PYTHONPATH subdir and the derived start command.
+    # {} when nothing was discovered. See app/entrypoint_discovery.py.
+    entrypoint: dict = Field(default_factory=dict)
 
 
 class RepositoryAnalysisError(RuntimeError):
@@ -561,6 +572,106 @@ def analyze_repository(root: Path) -> Detection:
     return analyze_repository_with_source(root)[0]
 
 
+def _explicit_start_commands(root: Path) -> tuple[set[str], str]:
+    """Start commands the user declared themselves (never overridden).
+
+    ``package.json`` ``scripts.start`` and a Procfile ``web:`` line are
+    explicit intent; the hardcoded ``app.main:app`` / ``--app app`` guesses
+    are not.  Returns (all explicit commands, the Procfile web command).
+    """
+    explicit: set[str] = set()
+    package_raw = _read_file(root / "package.json", MAX_FILE_BYTES)
+    if package_raw:
+        try:
+            package = json.loads(package_raw)
+            scripts = package.get("scripts") if isinstance(package, dict) else None
+            if isinstance(scripts, dict) and scripts.get("start"):
+                explicit.add(str(scripts["start"]).strip())
+        except json.JSONDecodeError:
+            pass
+    procfile_command = ""
+    procfile = _read_file(root / "Procfile", MAX_FILE_BYTES)
+    for line in procfile.splitlines():
+        match = re.match(r"\s*web\s*:\s*(.+?)\s*$", line)
+        if match:
+            procfile_command = match.group(1)
+            explicit.add(procfile_command)
+    return explicit, procfile_command
+
+
+def _command_module_ref(command: str) -> str:
+    """The ``module:attr`` a uvicorn/gunicorn/flask command points at."""
+    match = re.search(
+        r"(?:uvicorn|gunicorn)\s+(?:--[\w-]+(?:=\S+|\s+\S+)?\s+)*"
+        r"([A-Za-z_][\w.]*:[A-Za-z_]\w*)",
+        command,
+    )
+    if match:
+        return match.group(1)
+    match = re.search(r"--app\s+([A-Za-z_][\w.]*(?::[A-Za-z_]\w*)?)", command)
+    return match.group(1) if match else ""
+
+
+def _apply_entrypoint(payload: dict[str, Any], root: Path) -> None:
+    """Fill ``entrypoint`` and let it correct an assumed start command.
+
+    The rule engine (and the LLM) guess ``uvicorn app.main:app`` /
+    ``flask --app app`` / ``manage.py runserver`` without looking at where
+    the application object actually lives; that guess crash-looped real
+    deployments.  A discovered entrypoint therefore wins over a hardcoded
+    default, over a missing command, and over any Python command pointing
+    at a different ``module:attr`` than the one that exists.  An explicit
+    ``scripts.start`` / Procfile command is user intent and is kept.
+    """
+    framework = str(payload.get("framework") or "")
+    entrypoint = best_entrypoint(root, framework)
+    payload["entrypoint"] = entrypoint or {}
+    explicit, procfile_command = _explicit_start_commands(root)
+    current = str(payload.get("start_cmd") or "").strip()
+    if procfile_command and current not in explicit and (
+        not current or is_assumed_default_start(current)
+    ):
+        # The user's own Procfile beats both the hardcoded guess and the
+        # discovered command; discovery still fills `entrypoint` above.
+        payload["start_cmd"] = procfile_command
+        if not entrypoint:
+            return
+        command = start_command_for(entrypoint)
+        if command:
+            payload["entrypoint"] = {**entrypoint, "start_command": command}
+        return
+    if not entrypoint:
+        return
+    command = start_command_for(entrypoint)
+    if not command:
+        payload["entrypoint"] = {}
+        return
+    # Keep the stored entrypoint's command in sync with the validated one.
+    entrypoint = {**entrypoint, "start_command": command}
+    payload["entrypoint"] = entrypoint
+
+    if framework.strip().lower() in {"", "unknown"}:
+        # Deterministic evidence beats an unknown classification.
+        payload["framework"] = entrypoint.get("framework") or framework
+        if str(payload.get("runtime") or "unknown").lower() == "unknown":
+            payload["runtime"] = entrypoint.get("runtime") or payload.get("runtime")
+        if str(payload.get("language") or "unknown").lower() == "unknown":
+            payload["language"] = (
+                "Python" if entrypoint.get("runtime") == "Python" else "JavaScript"
+            )
+
+    if current and current in explicit:
+        return
+    if not current or is_assumed_default_start(current):
+        payload["start_cmd"] = command
+        return
+    if entrypoint.get("runtime") == "Python":
+        discovered_ref = f"{entrypoint.get('module')}:{entrypoint.get('attr')}"
+        current_ref = _command_module_ref(current)
+        if current_ref and current_ref != discovered_ref:
+            payload["start_cmd"] = command
+
+
 def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection:
     """Overwrite the model-influenced fields that must never be guessed.
 
@@ -607,6 +718,12 @@ def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection
             "Environment discovery could not complete for this repository. Define the variables "
             "manually in LaunchForge before deploying."
         ]}
+
+    try:
+        _apply_entrypoint(payload, root)
+    except Exception:
+        logger.exception("Entrypoint discovery failed; keeping detected start command")
+        payload["entrypoint"] = {}
 
     return Detection.model_validate(payload)
 

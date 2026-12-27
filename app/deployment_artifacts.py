@@ -27,6 +27,7 @@ try:
     from .deployment_resources import system_identity
     from .deployment_strategy import ARTIFACT_LABELS, ARTIFACT_PATHS, find_existing_artifacts
     from .deployment_validation import validate_artifact
+    from .entrypoint_discovery import is_assumed_default_start, start_command_for
     from .runtime_matrix import is_unsafe_start_command, launcher_script, normalize_runtimes
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
@@ -37,6 +38,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from deployment_resources import system_identity
     from deployment_strategy import ARTIFACT_LABELS, ARTIFACT_PATHS, find_existing_artifacts
     from deployment_validation import validate_artifact
+    from entrypoint_discovery import is_assumed_default_start, start_command_for
     from runtime_matrix import is_unsafe_start_command, launcher_script, normalize_runtimes
 
 logger = logging.getLogger(__name__)
@@ -87,7 +89,28 @@ class TemplateContext:
         # or "uvicorn --port=$PORT" would reach the app literally. The
         # user's own files are never rewritten - only generated artifacts.
         detected = re.sub(r"\$(PORT|HOST)\b", r"${\1}", detected)
+        # A discovered entrypoint beats the hardcoded guesses analysis used
+        # to emit (uvicorn app.main:app, flask --app app, node server.js):
+        # plans persisted before entrypoint discovery can still carry the
+        # guess as start_cmd alongside the real entrypoint.  An explicit
+        # command (scripts.start, custom flags) is not a guess and is kept.
+        entrypoint_cmd = self._entrypoint_start()
+        if entrypoint_cmd and detected and is_assumed_default_start(detected) \
+                and detected != entrypoint_cmd:
+            detected = entrypoint_cmd
+            self.start_cmd_rejected = is_unsafe_start_command(detected)
         self.start_cmd = detected if (detected and not self.start_cmd_rejected) else self._safe_start()
+
+    def _entrypoint_start(self) -> str:
+        """Validated start command from detection.entrypoint, or ""."""
+        entrypoint = self.detection.get("entrypoint")
+        if not isinstance(entrypoint, dict):
+            return ""
+        try:
+            return start_command_for(entrypoint)
+        except Exception:
+            logger.exception("Invalid detection entrypoint; ignoring it")
+            return ""
 
     @property
     def uses_launcher(self) -> bool:
@@ -107,6 +130,12 @@ class TemplateContext:
         return self._fallback_start()
 
     def _fallback_start(self) -> str:
+        # The entrypoint analysis actually discovered in the repository
+        # always beats the per-runtime hardcoded defaults below (which
+        # assume app.main:app / server.js and crash-loop other layouts).
+        entrypoint_cmd = self._entrypoint_start()
+        if entrypoint_cmd:
+            return entrypoint_cmd
         defaults = {
             "node.js": "node server.js",
             "python": "python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT}",

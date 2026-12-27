@@ -135,6 +135,17 @@ same information. If the panel only shows a generic message, expand the
 transparency log — and hard-refresh (Ctrl+F5) after updating LaunchForge
 so the browser is not running a cached old `app.js`.
 
+The Doctor works as a general solving loop, not a list of hardcoded
+reactions: it collects structured evidence (journal, step log, unit file,
+release tree, entrypoint candidates, port/process state), ranks root-cause
+hypotheses, applies one approved fix, verifies by retrying the step, and
+re-diagnoses with fresh evidence if needed. Verified fixes are learned
+(signature -> fix -> outcome in the local database) and tried first next
+time. Entrypoints are auto-discovered from the repository layout
+(FastAPI/Flask/Django/Node in any directory structure) — no assumed
+`app.main`. Your code is never modified; only LaunchForge-generated
+launcher/unit/config files are repaired.
+
 Fixable failures no longer stop the deployment: the Doctor pauses the
 step, shows **Doctor is fixing… / Verifying… / Fixed — continuing
 deployment**, applies an approved fix (for example rewriting an

@@ -20,6 +20,52 @@ exec-format errors, missing units, health timeouts - to an approved
 remediation ID, or, for application-code crashes, to the exact user action
 with the application's own error lines.  User code is never mutated and
 unknown processes are never killed.
+
+Failure taxonomy (every class maps to an approved remediation or to an
+exact user action; nothing falls through to a generic restart when a
+specific signature is present):
+
+===============================  ==========================================
+class                            handling
+===============================  ==========================================
+entrypoint (ASGI/WSGI/Flask/     REPAIR_ENTRYPOINT: rescan the release
+  Node import target wrong)      tree, regenerate launcher + unit
+missing module/package           INSTALL_PYTHON_PACKAGE (allowlisted
+                                 import->distribution map), else reinstall
+                                 declared Python/Node dependencies
+missing env var                  ENVIRONMENT/USER: exact variable named
+                                 (DATABASE_URL/REDIS_URL included)
+port conflict / wrong port       own service restart / placeholder
+                                 normalization; unknown holder = user action
+permission                       REPAIR_PERMISSIONS / REPAIR_LAUNCHER
+syntax / config parse            USER with exact file+line; a parse error
+                                 in a LaunchForge-generated config is
+                                 LAUNCHFORGE-owned (regenerate/redeploy)
+database / cache connection      USER exact action (missing URL env is
+                                 ENVIRONMENT; local refused/auth/missing
+                                 database are distinguished)
+build / dependency install       REPAIR_DEPENDENCY_INSTALL modes, build
+                                 toolchain install, registry retry
+runtime version                  INSTALL_SYSTEM_TOOL (node/python) or
+                                 exact declared-version action
+memory / disk                    ADD_SWAP / CLEAN_DISK
+network / DNS / TLS              REPAIR_DNS, WAIT_AND_RETRY, exact TLS
+                                 certificate action
+proxy (caddy/nginx)              REPAIR_CADDY_CONFIG / REPAIR_NGINX_CONFIG
+                                 / RELOAD_PROXY
+systemd unit/identity/chdir      REINSTALL_SERVICE_UNIT, RESET_FAILED_
+                                 SERVICE, REPAIR_SERVICE_IDENTITY,
+                                 REPAIR_WORKING_DIRECTORY
+file-not-found                   generated file -> its repair; user file
+                                 -> USER exact path
+case-sensitive paths             REPAIR_ENTRYPOINT (import/entry case
+                                 mismatch), else exact case fix
+CRLF / shebang (bad interpreter) REPAIR_LAUNCHER (strip CRLF, +x)
+native deps (shared libraries)   exact system-library action (never a
+                                 guessed pip install)
+health route / timeout           static-root repair, health auto-discovery
+                                 wait, placeholder normalization
+===============================  ==========================================
 """
 from __future__ import annotations
 
@@ -94,7 +140,8 @@ class RemediationSpec:
     description: str
     mutating: bool
     # param name -> validator kind:
-    # tool | path | optional_path | service | user | slug | port
+    # tool | path | optional_path | service | user | slug | port |
+    # install_mode | package (allowlisted Python distribution)
     params: dict[str, str] = field(default_factory=dict)
     builder: Callable[[dict[str, Any], dict[str, Any]], str] | None = None
 
@@ -293,8 +340,9 @@ def _repair_launcher(params: dict[str, Any], plan: dict[str, Any]) -> str:
     return (
         f"cd {release} || {{ echo 'release directory missing' >&2; exit 1; }}; "
         "changed=0; "
-        "if [ -f deploy/start.sh ]; then sed -i 's/\\r$//' deploy/start.sh && "
-        "chmod 755 deploy/start.sh && changed=1; fi; "
+        "for launcher in deploy/start.sh deploy/launchforge-launcher.sh; do "
+        "if [ -f \"$launcher\" ]; then sed -i 's/\\r$//' \"$launcher\" && "
+        "chmod 755 \"$launcher\" && changed=1; fi; done; "
         "for d in .venv .venv/bin venv venv/bin node_modules; do "
         "if [ -d \"$d\" ]; then chmod a+rx \"$d\" 2>/dev/null && changed=1; fi; done; "
         "for f in .venv/bin/* venv/bin/*; do "
@@ -678,6 +726,532 @@ def _repair_dependency_install(params, plan):
 
 
 
+# ── Python package allowlist: import name -> distribution name ─────────────
+# INSTALL_PYTHON_PACKAGE may only install a distribution named here.  The AI
+# selects the typed ``package`` parameter (an import name or the canonical
+# distribution); anything else - a URL, a version pin, an arbitrary PyPI
+# name - is rejected by the policy gate.  This covers the common
+# import-name != distribution-name traps (yaml/PyYAML, PIL/Pillow, ...)
+# plus the frameworks/servers a generated start command needs.
+PYTHON_PACKAGE_ALLOWLIST: dict[str, str] = {
+    "yaml": "PyYAML",
+    "PIL": "Pillow",
+    "cv2": "opencv-python-headless",
+    "sklearn": "scikit-learn",
+    "dotenv": "python-dotenv",
+    "jose": "python-jose",
+    "multipart": "python-multipart",
+    "email_validator": "email-validator",
+    "jwt": "PyJWT",
+    "Crypto": "pycryptodome",
+    "bs4": "beautifulsoup4",
+    "dateutil": "python-dateutil",
+    "MySQLdb": "mysqlclient",
+    "psycopg2": "psycopg2-binary",
+    "redis": "redis",
+    "celery": "celery",
+    "uvicorn": "uvicorn",
+    "gunicorn": "gunicorn",
+    "fastapi": "fastapi",
+    "flask": "flask",
+    "django": "django",
+    "httpx": "httpx",
+    "requests": "requests",
+    "pydantic": "pydantic",
+    "sqlalchemy": "sqlalchemy",
+    "alembic": "alembic",
+    "passlib": "passlib",
+    "bcrypt": "bcrypt",
+    "cryptography": "cryptography",
+    "aiofiles": "aiofiles",
+    "jinja2": "jinja2",
+    "starlette": "starlette",
+    "websockets": "websockets",
+    "uvloop": "uvloop",
+    "httptools": "httptools",
+    "watchfiles": "watchfiles",
+    "orjson": "orjson",
+    "ujson": "ujson",
+    "numpy": "numpy",
+    "pandas": "pandas",
+}
+
+
+def _install_python_package(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Install one allowlisted distribution into the release venv only.
+
+    ``params['package']`` has already been canonicalized to a distribution
+    name from :data:`PYTHON_PACKAGE_ALLOWLIST` by the policy gate; it is
+    still shell-quoted here.  Never system pip (PEP 668), never a URL or
+    version specifier supplied by the AI.
+    """
+    release, package = params["release"], params["package"]
+    return (
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if [ ! -x .venv/bin/pip ]; then "
+        "python3 -m venv .venv && .venv/bin/python -m pip install --quiet --upgrade pip || "
+        "{ echo 'could not create the release virtualenv' >&2; exit 1; }; fi; "
+        f".venv/bin/pip install --disable-pip-version-check {quote(package)} && "
+        f"echo '[launchforge] AI Doctor: installed {package} into the release venv'"
+    )
+
+
+# ── REPAIR_ENTRYPOINT: platform-owned entrypoint scanner ───────────────────
+# The scanner below is a fixed, platform-owned program embedded in the
+# remediation template (heredoc).  The AI never supplies any of it: it only
+# selects REPAIR_ENTRYPOINT with typed {service, release, slug, port}.
+# The scanner AST-parses Python files (it never imports or executes user
+# code), ranks FastAPI/Flask/Starlette/Django instances in any layout
+# (main.py, src/app.py, backend/server.py, app/main.py, project/wsgi.py),
+# falls back to Node package.json main/start + server/index/app.js, and
+# writes ONLY LaunchForge-generated files: deploy/launchforge-entrypoint.json
+# and deploy/launchforge-launcher.sh, plus the ExecStart/WorkingDirectory/
+# Environment=PORT lines of the installed unit.  User code is untouched.
+# If nothing is found it exits 1 listing the candidate files it saw, so the
+# Doctor loop has evidence instead of a guess.
+_ENTRYPOINT_SCANNER = r'''
+import ast
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+port = int(sys.argv[2])
+slug = sys.argv[3]
+unit_path = Path(sys.argv[4])
+service = sys.argv[5]
+
+SKIP_DIRS = {".venv", "venv", "node_modules", ".git", "__pycache__",
+             ".next", ".nuxt", "dist", "build", "site-packages", ".tox",
+             ".mypy_cache", ".pytest_cache", "deploy", ".idea", ".vscode"}
+MAX_FILES = 4000
+MAX_DEPTH = 6
+MAX_BYTES = 512 * 1024
+CONSTRUCTORS = {"FastAPI": "fastapi", "Starlette": "starlette",
+                "Flask": "flask",
+                "get_wsgi_application": "django-wsgi",
+                "get_asgi_application": "django-asgi"}
+FRAMEWORK_MODULES = {"fastapi", "flask", "starlette", "django"}
+BASE_SCORE = {"fastapi": 100, "starlette": 95, "django-asgi": 92,
+              "flask": 90, "django-wsgi": 88, "factory": 70, "script": 40}
+STEM_BONUS = {"main": 30, "app": 28, "server": 26, "wsgi": 30, "asgi": 30,
+              "application": 20, "index": 18, "run": 15, "api": 14,
+              "manage": 2}
+ATTR_BONUS = {"app": 15, "application": 15, "server": 8, "api": 8,
+              "create_app": 10, "make_app": 10}
+DIR_BONUS = {"backend": 6, "src": 4, "api": 4, "app": 3, "server": 4}
+PENALTY_DIRS = {"tests", "test", "examples", "example", "docs", "fixtures",
+                "migrations", "scripts"}
+
+py_files = []
+package_jsons = []
+js_files = []
+scanned = 0
+for dirpath, dirnames, filenames in os.walk(root):
+    current = Path(dirpath)
+    rel_dir = current.relative_to(root)
+    depth = 0 if str(rel_dir) == "." else len(rel_dir.parts)
+    dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    if depth >= MAX_DEPTH:
+        dirnames[:] = []
+    for name in sorted(filenames):
+        if scanned >= MAX_FILES:
+            break
+        path = current / name
+        if name.endswith(".py"):
+            py_files.append(path)
+            scanned += 1
+        elif name == "package.json":
+            package_jsons.append(path)
+            scanned += 1
+        elif name.endswith((".js", ".cjs", ".mjs")):
+            js_files.append(path)
+            scanned += 1
+
+
+def rel_posix(path):
+    rel = path.relative_to(root)
+    return "." if str(rel) == "." else rel.as_posix()
+
+
+def module_and_pythonpath(path):
+    # Package root is the highest ancestor (below root) whose directory is
+    # a package (__init__.py present); PYTHONPATH points at its parent, so
+    # src/app/main.py -> module app.main with PYTHONPATH=<root>/src, while
+    # backend/server.py (no __init__.py) -> module server, PYTHONPATH=
+    # <root>/backend, and app/main.py -> app.main, PYTHONPATH=<root>.
+    package_parts = []
+    cursor = path.parent
+    while cursor != root and (cursor / "__init__.py").is_file():
+        package_parts.insert(0, cursor.name)
+        cursor = cursor.parent
+    parts = list(package_parts)
+    if path.stem != "__init__":
+        parts.append(path.stem)
+    if not parts or not all(part.isidentifier() for part in parts):
+        return None, None
+    return ".".join(parts), cursor
+
+
+def score_for(path, framework, attr):
+    rel = path.relative_to(root)
+    stem = path.parent.name if path.stem == "__init__" else path.stem
+    score = BASE_SCORE[framework] + STEM_BONUS.get(stem, 0)
+    score += ATTR_BONUS.get(attr, 0)
+    score -= 4 * (len(rel.parts) - 1)
+    if len(rel.parts) == 1:
+        score += 10
+    for part in rel.parts[:-1]:
+        score += DIR_BONUS.get(part, 0)
+        if part in PENALTY_DIRS:
+            score -= 80
+    if stem.startswith("test_") or stem.endswith("_test"):
+        score -= 80
+    return score
+
+
+candidates = []
+for path in py_files:
+    try:
+        if path.stat().st_size > MAX_BYTES:
+            continue
+        source = path.read_bytes().decode("utf-8-sig", errors="replace")
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        continue
+    alias = {}
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                imported.add(item.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+            for item in node.names:
+                if item.name in CONSTRUCTORS:
+                    alias[item.asname or item.name] = item.name
+    module, pythonpath_dir = module_and_pythonpath(path)
+    if module is None:
+        continue
+
+    def call_framework(call):
+        func = call.func
+        if isinstance(func, ast.Name):
+            name = alias.get(func.id, func.id)
+            return CONSTRUCTORS.get(name)
+        if isinstance(func, ast.Attribute) and func.attr in CONSTRUCTORS:
+            if isinstance(func.value, ast.Name) and (
+                    func.value.id in FRAMEWORK_MODULES
+                    or func.attr.startswith("get_")):
+                return CONSTRUCTORS[func.attr]
+        return None
+
+    for node in tree.body:  # top-level only: factory locals are not attrs
+        targets = []
+        value = None
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            targets = [node.target.id]
+            value = node.value
+        if targets and isinstance(value, ast.Call):
+            framework = call_framework(value)
+            if framework is None and path.stem in ("wsgi", "asgi") \
+                    and "application" in targets:
+                framework = "django-" + path.stem
+            if framework:
+                for attr in targets:
+                    if attr.isidentifier():
+                        candidates.append({
+                            "kind": "python", "framework": framework,
+                            "module": module, "attr": attr,
+                            "pythonpath": rel_posix(pythonpath_dir),
+                            "workdir": rel_posix(pythonpath_dir),
+                            "entry_file": rel_posix(path),
+                            "score": score_for(path, framework, attr)})
+        elif isinstance(node, ast.FunctionDef) and node.name in (
+                "create_app", "make_app", "create_application"):
+            returns_app = any(
+                isinstance(sub, ast.Return) and isinstance(sub.value, ast.Call)
+                and call_framework(sub.value) for sub in ast.walk(node))
+            if returns_app or imported & FRAMEWORK_MODULES:
+                candidates.append({
+                    "kind": "python", "framework": "factory",
+                    "module": module, "attr": node.name,
+                    "pythonpath": rel_posix(pythonpath_dir),
+                    "workdir": rel_posix(pythonpath_dir),
+                    "entry_file": rel_posix(path),
+                    "score": score_for(path, "factory", node.name)})
+        elif isinstance(node, ast.If):
+            test = node.test
+            is_main = (isinstance(test, ast.Compare)
+                       and isinstance(test.left, ast.Name)
+                       and test.left.id == "__name__")
+            runs_server = any(
+                isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in ("run", "serve", "run_simple")
+                for sub in ast.walk(node))
+            if is_main and runs_server and path.stem != "manage":
+                candidates.append({
+                    "kind": "script", "framework": "script",
+                    "module": module, "attr": "",
+                    "pythonpath": rel_posix(pythonpath_dir),
+                    "workdir": rel_posix(path.parent),
+                    "entry_file": rel_posix(path),
+                    "score": score_for(path, "script", "")})
+
+
+def resolve_node_entry(base_dir, value):
+    if not value or any(c in value for c in "\n\r\0"):
+        return None
+    candidate = (base_dir / value).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    for option in (candidate,
+                   candidate.with_suffix(".js"),
+                   candidate.with_suffix(".cjs"),
+                   candidate.with_suffix(".mjs"),
+                   candidate / "index.js"):
+        if option.is_file():
+            return option
+    return None
+
+
+def node_candidate():
+    def pkg_rank(path):
+        rel = path.parent.relative_to(root)
+        head = rel.parts[0] if rel.parts else ""
+        return (0 if not rel.parts else
+                1 if head in ("backend", "server", "api") else
+                2 if head == "src" else 3, len(rel.parts), rel.as_posix())
+
+    for pkg_path in sorted(package_jsons, key=pkg_rank):
+        try:
+            data = json.loads(pkg_path.read_bytes().decode(
+                "utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entry = resolve_node_entry(pkg_path.parent, str(data.get("main") or ""))
+        if entry is None:
+            start = str((data.get("scripts") or {}).get("start") or "")
+            match = re.search(
+                r"\b(?:node|nodemon)(?:\.exe)?\s+"
+                r"(?:--[\w-]+(?:=\S+)?\s+)*([^\s;&|'\"]+)", start)
+            if match:
+                entry = resolve_node_entry(pkg_path.parent, match.group(1))
+        if entry is not None:
+            return {"kind": "node", "framework": "node", "module": "",
+                    "attr": "", "pythonpath": ".",
+                    "workdir": rel_posix(pkg_path.parent),
+                    "entry_file": rel_posix(entry), "score": 60}
+    entry_names = ("server.js", "index.js", "app.js", "main.js",
+                   "server.cjs", "index.cjs", "app.cjs",
+                   "server.mjs", "index.mjs", "app.mjs")
+    search_dirs = [root, root / "backend", root / "server", root / "src"]
+    for directory in search_dirs:
+        for name in entry_names:
+            entry = directory / name
+            if entry.is_file():
+                return {"kind": "node", "framework": "node", "module": "",
+                        "attr": "", "pythonpath": ".",
+                        "workdir": rel_posix(directory),
+                        "entry_file": rel_posix(entry), "score": 55}
+    return None
+
+
+chosen = None
+if candidates:
+    candidates.sort(key=lambda c: (-c["score"], len(c["entry_file"]),
+                                   c["entry_file"], c["attr"]))
+    chosen = candidates[0]
+else:
+    chosen = node_candidate()
+
+if chosen is None:
+    seen = sorted([rel_posix(p) for p in py_files]
+                  + [rel_posix(p) for p in package_jsons]
+                  + [rel_posix(p) for p in js_files
+                     if p.stem in ("server", "index", "app", "main")])
+    print("LAUNCHFORGE_ENTRYPOINT_NOT_FOUND: no FastAPI/Flask/Starlette/"
+          "Django instance or Node entry file found in the release",
+          file=sys.stderr)
+    print("candidate files seen (%d scanned):" % scanned, file=sys.stderr)
+    for name in seen[:50]:
+        print("  " + name, file=sys.stderr)
+    if not seen:
+        print("  (none)", file=sys.stderr)
+    sys.exit(1)
+
+target = ("%s:%s" % (chosen["module"], chosen["attr"])
+          if chosen["module"] and chosen["attr"] else chosen["entry_file"])
+deploy_dir = root / "deploy"
+deploy_dir.mkdir(parents=True, exist_ok=True)
+marker = {
+    "discovered_by": "launchforge-doctor REPAIR_ENTRYPOINT",
+    "kind": chosen["kind"], "framework": chosen["framework"],
+    "module": chosen["module"], "attr": chosen["attr"], "target": target,
+    "pythonpath": chosen["pythonpath"], "workdir": chosen["workdir"],
+    "entry_file": chosen["entry_file"], "port": port, "slug": slug,
+    "service": service,
+}
+(deploy_dir / "launchforge-entrypoint.json").write_text(
+    json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+workdir_abs = root if chosen["workdir"] == "." else root / chosen["workdir"]
+entry_abs = root / chosen["entry_file"]
+lines = [
+    "#!/bin/sh",
+    "# Generated by LaunchForge Doctor (REPAIR_ENTRYPOINT). Do not edit:",
+    "# discovered entrypoint %s (%s) in %s." % (
+        target, chosen["framework"], chosen["entry_file"]),
+    "set -eu",
+    "cd " + shlex.quote(str(workdir_abs)),
+    'PORT="${PORT:-%d}"' % port,
+    "export PORT",
+    'HOST="${HOST:-0.0.0.0}"',
+    "export HOST",
+]
+if chosen["kind"] in ("python", "script"):
+    pythonpath_abs = (root if chosen["pythonpath"] == "."
+                      else root / chosen["pythonpath"])
+    lines.append("PYTHONPATH=%s\"${PYTHONPATH:+:$PYTHONPATH}\""
+                 % shlex.quote(str(pythonpath_abs)))
+    lines.append("export PYTHONPATH")
+venv_bin = root / ".venv" / "bin"
+alt_venv_bin = root / "venv" / "bin"
+
+
+if chosen["framework"] in ("fastapi", "starlette", "django-asgi"):
+    # $PORT must expand in the launcher shell, so it is rendered quoted
+    # for the shell ("$PORT"), never baked in as a literal.
+    for bin_dir in (venv_bin, alt_venv_bin):
+        lines.append(
+            "if [ -x %s ]; then exec %s %s --host 0.0.0.0 "
+            "--port \"$PORT\"; fi" % (shlex.quote(str(bin_dir / "uvicorn")),
+                                      shlex.quote(str(bin_dir / "uvicorn")),
+                                      shlex.quote(target)))
+    lines.append("exec python3 -m uvicorn %s --host 0.0.0.0 "
+                 "--port \"$PORT\"" % shlex.quote(target))
+elif chosen["framework"] in ("flask", "django-wsgi", "factory"):
+    gunicorn_target = target + "()" if chosen["framework"] == "factory" else target
+    for bin_dir in (venv_bin, alt_venv_bin):
+        lines.append(
+            "if [ -x %s ]; then exec %s --bind \"0.0.0.0:$PORT\" %s; fi"
+            % (shlex.quote(str(bin_dir / "gunicorn")),
+               shlex.quote(str(bin_dir / "gunicorn")),
+               shlex.quote(gunicorn_target)))
+    if chosen["framework"] in ("flask", "factory"):
+        for bin_dir in (venv_bin, alt_venv_bin):
+            lines.append(
+                "if [ -x %s ]; then exec %s --app %s run --host 0.0.0.0 "
+                "--port \"$PORT\"; fi" % (shlex.quote(str(bin_dir / "flask")),
+                                          shlex.quote(str(bin_dir / "flask")),
+                                          shlex.quote(target)))
+        lines.append("exec python3 -m flask --app %s run --host 0.0.0.0 "
+                     "--port \"$PORT\"" % shlex.quote(target))
+    else:
+        lines.append("exec python3 -m gunicorn --bind \"0.0.0.0:$PORT\" %s"
+                     % shlex.quote(gunicorn_target))
+elif chosen["kind"] == "script":
+    for bin_dir in (venv_bin, alt_venv_bin):
+        lines.append("if [ -x %s ]; then exec %s %s; fi" % (
+            shlex.quote(str(bin_dir / "python")),
+            shlex.quote(str(bin_dir / "python")),
+            shlex.quote(str(entry_abs))))
+    lines.append("exec python3 %s" % shlex.quote(str(entry_abs)))
+else:  # node
+    lines.append("exec node %s" % shlex.quote(str(entry_abs)))
+
+launcher = deploy_dir / "launchforge-launcher.sh"
+launcher.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+os.chmod(launcher, 0o755)
+
+# Rewrite only ExecStart/WorkingDirectory/Environment=PORT in the installed
+# unit; every other line (User, EnvironmentFile, Restart, ...) is preserved.
+if unit_path.is_file():
+    unit_lines = unit_path.read_text(
+        encoding="utf-8", errors="replace").replace("\r\n", "\n").splitlines()
+else:
+    unit_lines = ["[Unit]", "Description=LaunchForge %s" % slug,
+                  "After=network.target", "", "[Service]", "Type=simple",
+                  "Restart=on-failure", "", "[Install]",
+                  "WantedBy=multi-user.target"]
+kept = [line for line in unit_lines
+        if not line.startswith(("ExecStart=", "WorkingDirectory=",
+                                "Environment=PORT="))]
+inserted = [
+    "WorkingDirectory=%s" % root,
+    "Environment=PORT=%d" % port,
+    "ExecStart=/bin/sh %s" % launcher,
+]
+if "[Service]" in kept:
+    index = kept.index("[Service]") + 1
+    kept[index:index] = inserted
+else:
+    kept.extend(["", "[Service]"] + inserted)
+unit_path.parent.mkdir(parents=True, exist_ok=True)
+tmp_unit = unit_path.with_name(unit_path.name + ".launchforge-tmp")
+tmp_unit.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
+os.chmod(tmp_unit, 0o644)
+os.replace(tmp_unit, unit_path)
+
+print("LAUNCHFORGE_ENTRYPOINT_DISCOVERED kind=%s framework=%s target=%s "
+      "entry_file=%s pythonpath=%s workdir=%s" % (
+          chosen["kind"], chosen["framework"], target,
+          chosen["entry_file"], chosen["pythonpath"], chosen["workdir"]))
+'''
+
+
+def _repair_entrypoint(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Wrong ASGI/WSGI/Flask/Node entrypoint: rescan the release tree with
+    the platform-owned scanner, regenerate the launcher + unit ExecStart,
+    daemon-reload and restart only this deployment's own service.
+
+    A restart that still fails (e.g. the next error is a missing package)
+    does not fail the remediation: the step retry is the verification and
+    its fresh journal is re-classified for the next bounded Doctor round.
+    ``LAUNCHFORGE_SYSTEMD_UNIT_DIR`` is a platform/test override for the
+    unit directory (default /etc/systemd/system); systemctl is resolved
+    from PATH like every other template, so tests stub it via PATH.
+    """
+    service, release, slug = params["service"], params["release"], params["slug"]
+    port = int(params["port"])
+    launcher = quote(release + "/deploy/launchforge-launcher.sh")
+    return (
+        f"if [ ! -d {quote(release)} ]; then "
+        f"echo \"LAUNCHFORGE_RELEASE_MISSING: Release directory '{release}' does not exist.\" >&2; "
+        "exit 1; fi; "
+        'unit_dir="${LAUNCHFORGE_SYSTEMD_UNIT_DIR:-/etc/systemd/system}"; '
+        f"unit=\"$unit_dir/{service}.service\"; "
+        'mkdir -p "$unit_dir" || '
+        "{ echo 'could not create the systemd unit directory' >&2; exit 1; }; "
+        f"python3 - {quote(release)} {port} {quote(slug)} \"$unit\" {quote(service)} "
+        "<<'LAUNCHFORGE_ENTRYPOINT_PY'\n"
+        + _ENTRYPOINT_SCANNER.strip("\n") + "\n"
+        "LAUNCHFORGE_ENTRYPOINT_PY\n"
+        "scan_status=$?; "
+        "if [ \"$scan_status\" != 0 ]; then exit \"$scan_status\"; fi; "
+        f"sed -i 's/\\r$//' {launcher} && chmod 755 {launcher} || "
+        "{ echo 'could not finalize the generated launcher' >&2; exit 1; }; "
+        "systemctl daemon-reload || "
+        "{ echo 'systemctl daemon-reload failed after entrypoint repair' >&2; exit 1; }; "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} 2>&1 || true; "
+        f"echo \"service state after entrypoint repair: "
+        f"$(systemctl is-active {quote(service)} 2>/dev/null || echo unknown)\"; "
+        "echo '[launchforge] AI Doctor: entrypoint rediscovered, generated "
+        "launcher and unit ExecStart repaired, service restarted'"
+    )
+
+
 REMEDIATIONS: dict[str, RemediationSpec] = {
     spec.id: spec
     for spec in (
@@ -758,6 +1332,19 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         "code and lockfile are never mutated",
                         True, {"release": "path", "mode": "install_mode"},
                         _repair_dependency_install),
+        RemediationSpec("REPAIR_ENTRYPOINT",
+                        "Rediscover the real ASGI/WSGI/Flask/Node entrypoint by scanning "
+                        "the release tree, regenerate deploy/launchforge-launcher.sh and "
+                        "the unit ExecStart/WorkingDirectory/Environment=PORT, "
+                        "daemon-reload and restart the owned service; user code untouched",
+                        True, {"service": "service", "release": "path",
+                               "slug": "slug", "port": "port"},
+                        _repair_entrypoint),
+        RemediationSpec("INSTALL_PYTHON_PACKAGE",
+                        "Install one allowlisted Python distribution (import->distribution "
+                        "allowlist) into the release venv",
+                        True, {"release": "path", "package": "package"},
+                        _install_python_package),
         RemediationSpec("ROLLBACK_TO_PREVIOUS_RELEASE",
                         "Roll back to the previous known-good release recorded at activation",
                         True, {"path": "path", "release": "path", "current": "path",
@@ -792,6 +1379,18 @@ def _validate_param(kind: str, name: str, value: Any) -> Any:
         if not isinstance(value, str) or not _SAFE_PATH.match(value) or ".." in value:
             raise PolicyViolation(f"parameter '{name}' is not a safe absolute path: {value!r}")
         return value
+    if kind == "package":
+        # Accept an allowlisted import name (yaml) or its canonical
+        # distribution (PyYAML); canonicalize to the distribution.  URLs,
+        # version pins, extras and arbitrary PyPI names are rejected.
+        if isinstance(value, str):
+            if value in PYTHON_PACKAGE_ALLOWLIST:
+                return PYTHON_PACKAGE_ALLOWLIST[value]
+            for distribution in set(PYTHON_PACKAGE_ALLOWLIST.values()):
+                if value.lower() == distribution.lower():
+                    return distribution
+        raise PolicyViolation(
+            f"parameter '{name}' is not an allowlisted Python package: {value!r}")
     if kind == "install_mode":
         if value not in INSTALL_REPAIR_MODES:
             raise PolicyViolation(f"parameter '{name}' is not an approved install mode: {value!r}")
@@ -947,6 +1546,57 @@ _PLACEHOLDER_ERROR = re.compile(
     r"(?i)(?:invalid|not a valid|unexpanded|bad port|for input string|"
     r"number ?format|failed to parse|could not parse)[^\n]*\$(PORT|HOST)\b"
     r"|\$(PORT|HOST)\b[^\n]*(?:invalid|not a valid|unexpanded|bad port)")
+# Entrypoint-import signatures.  A generated start command naming the wrong
+# module/attr/file (app.main when the app is main.py, src/app.py,
+# backend/server.py, ...) crash-loops with one of these; the fix is always
+# REPAIR_ENTRYPOINT (rescan + regenerate), never a generic restart and
+# never a manual instruction.  These are checked before the generic
+# systemd/module signatures so the root cause outranks the wrapper.
+_ENTRYPOINT_STRONG = re.compile(
+    r"error loading asgi app|could not import module|"
+    r"failed to find flask application|could not locate a flask application|"
+    r"failed to find application or factory|"
+    r"error: while importing [^\n]*flask|"
+    r"no module named ['\"]?[\w.]*\.(?:wsgi|asgi)['\"]?|"
+    r"importerror[^\n]*(?:wsgi|asgi)|"
+    r"module ['\"][\w.]+['\"] has no attribute ['\"]\w+['\"]", re.I)
+_CANNOT_IMPORT_NAME = re.compile(
+    r"cannot import name ['\"](\w+)['\"] from ['\"]([\w.]+)['\"]", re.I)
+_EXECSTART_TARGET = re.compile(
+    r"(?m)^ExecStart[^\n]*?(?:uvicorn|gunicorn|flask\s+--app)\s+"
+    r"(?:--[\w-]+(?:=\S+)?\s+)*['\"]?([\w.]+):(\w+)")
+_SYNTAX_LOCATION = re.compile(r'File "([^"]+)", line (\d+)')
+# Module roots that name the project's own layout, not a PyPI package.
+_LOCAL_MODULE_ROOTS = frozenset({
+    "app", "main", "server", "src", "backend", "api", "wsgi", "asgi",
+    "manage", "run", "index", "application", "web", "core", "project",
+})
+_ENTRY_MODULE_LEAVES = frozenset({
+    "main", "app", "server", "wsgi", "asgi", "application", "run", "index",
+    "api",
+})
+_NODE_ENTRY_STEMS = frozenset({"server", "index", "app", "main"})
+_DB_URL_ENV = re.compile(
+    r"\b(DATABASE_URL|REDIS_URL|MONGODB_URI|MONGO_URI|MYSQL_URL|"
+    r"POSTGRES_URL|AMQP_URL)\b[^\n]{0,60}?"
+    r"(?:not set|is missing|missing|required|empty|not configured|"
+    r"must be set|is not defined)|"
+    r"(?:missing|required|not set)[^\n]{0,60}?"
+    r"\b(DATABASE_URL|REDIS_URL|MONGODB_URI|MONGO_URI|MYSQL_URL|"
+    r"POSTGRES_URL|AMQP_URL)\b", re.I)
+_NATIVE_LIB = re.compile(
+    r"(lib[\w.+-]+\.so(?:\.\d+)*)[:\s][^\n]*"
+    r"(?:cannot open shared object|no such file)|"
+    r"cannot open shared object file[^\n]*?(lib[\w.+-]+\.so(?:\.\d+)*)", re.I)
+# Shared library -> distribution package that provides it (exact action).
+_NATIVE_LIB_PACKAGES = {
+    "libGL.so.1": "libgl1", "libglib-2.0.so.0": "libglib2.0-0",
+    "libpq.so.5": "libpq5", "libmysqlclient.so.21": "libmysqlclient21",
+    "libssl.so.3": "libssl3", "libffi.so.8": "libffi8",
+    "libxml2.so.2": "libxml2", "libxslt.so.1": "libxslt1.1",
+    "libjpeg.so.8": "libjpeg8", "libpng16.so.16": "libpng16-16",
+    "libsndfile.so.1": "libsndfile1", "libgomp.so.1": "libgomp1",
+}
 
 
 def _service_user(plan: dict[str, Any], resources: dict[str, Any]) -> str:
@@ -1010,6 +1660,46 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
             root_cause=root_cause, signature=signature, next_action=next_action,
             exhausted_action=exhausted_action)
 
+    def entrypoint_diag(root_cause: str, signature: str) -> Diagnosis:
+        port = host_port or (
+            resources.get("app_port") if isinstance(resources.get("app_port"), int) else 0)
+        if service and _SAFE_SERVICE.match(service) and safe_release and port:
+            return diag("ENTRYPOINT", "LAUNCHFORGE", 0.95, "REPAIR_ENTRYPOINT",
+                        {"service": service, "release": safe_release,
+                         "slug": slug, "port": int(port)},
+                        root_cause=root_cause, signature=signature,
+                        next_action=(
+                            "AI Doctor rescans the release tree for the real "
+                            "FastAPI/Flask/Starlette/Django/Node entrypoint, "
+                            "regenerates the launcher and unit ExecStart, restarts "
+                            "the service and retries this step in the same run; "
+                            "no project change is needed."))
+        return diag("ENTRYPOINT", "LAUNCHFORGE", 0.9, None,
+                    root_cause=root_cause, signature=signature,
+                    next_action=(
+                        "Redeploy so LaunchForge can rediscover the entrypoint "
+                        "and regenerate the launcher/unit, then retry; "
+                        "no project change is needed."))
+
+    def install_package_diag(module_name: str, distribution: str) -> Diagnosis:
+        if safe_release:
+            return diag("DEPENDENCY", "INFRA", 0.92, "INSTALL_PYTHON_PACKAGE",
+                        {"release": safe_release, "package": distribution},
+                        root_cause=(
+                            f"The application crashed with ModuleNotFoundError: "
+                            f"No module named '{module_name}', provided by the "
+                            f"allowlisted distribution '{distribution}'."),
+                        signature=f"module-not-found:{module_name}",
+                        next_action=(
+                            f"AI Doctor installs {distribution} into the release "
+                            "venv, verifies it, and retries this step in the same "
+                            f"run; if it recurs, add {distribution} to "
+                            "requirements.txt and commit it."))
+        return diag("DEPENDENCY", "USER", 0.9, None,
+                    root_cause=f"No module named '{module_name}' (distribution '{distribution}').",
+                    signature=f"module-not-found:{module_name}",
+                    next_action=f"Add {distribution} to requirements.txt, commit it, and retry.")
+
     # ── Unexpanded $PORT/$HOST placeholder (fixable in-run) ───────────────
     # Checked first for service steps: the collected unit file is direct
     # evidence, and this LaunchForge-generated defect must be repaired and
@@ -1048,6 +1738,176 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                             "Redeploy so the generated unit is normalized "
                             "($PORT rewritten to ${PORT}) and installed, then retry; "
                             "no project change is needed."))
+
+    # ── Syntax error in user code (exact file+line, never auto-edited) ────
+    # Checked before entrypoint repair: uvicorn wrapping a SyntaxError in
+    # "Error loading ASGI app" is still the project's own code, and
+    # rescanning would rediscover the same broken file.
+    if "syntaxerror" in low or "indentationerror" in low or "taberror" in low:
+        location = _SYNTAX_LOCATION.search(text)
+        file_name = location.group(1) if location else ""
+        line_no = location.group(2) if location else ""
+        error_line = next((line.strip() for line in text.splitlines()
+                           if "syntaxerror" in line.lower()
+                           or "indentationerror" in line.lower()
+                           or "taberror" in line.lower()), "")
+        if file_name and ("site-packages" in file_name or "/.venv/" in file_name) \
+                and safe_release:
+            return diag("DEPENDENCY", "INFRA", 0.88,
+                        "REINSTALL_PYTHON_DEPENDENCIES",
+                        {"release": safe_release},
+                        root_cause=(f"A syntax error inside an installed package "
+                                    f"({file_name}:{line_no}) - the release venv is "
+                                    "corrupt or built for another Python version."),
+                        signature="syntax-error-in-venv",
+                        next_action=("AI Doctor reinstalls the declared dependencies "
+                                     "into a clean release venv and retries in the "
+                                     "same run."))
+        where = f"{file_name}:{line_no}" if file_name else "the file/line in the traceback"
+        return diag("USER_CODE", "USER", 0.95, None,
+                    root_cause=f"Syntax error at {where}: {error_line[:200]}",
+                    signature="syntax-error",
+                    next_action=(f"Fix the syntax error at {where} in the project, "
+                                 "commit the fix, and retry. LaunchForge never "
+                                 "modifies application code."))
+
+    # ── Config parse error: generated config vs user config ───────────────
+    if any(m in low for m in ("jsondecodeerror", "yaml.scanner", "yaml.parser",
+                               "mapping values are not allowed",
+                               "failed to parse", "error parsing")) and any(
+            m in low for m in (".json", ".yaml", ".yml", ".toml", "config")):
+        config_file = next((m.group(1) for m in re.finditer(
+            r"([\w./-]+\.(?:json|yaml|yml|toml))", text)), "")
+        generated = bool(config_file) and (
+            "/deploy/" in config_file or "launchforge-" in config_file
+            or config_file.endswith((".caddy", "Caddyfile")))
+        if generated:
+            return diag("CONFIG", "LAUNCHFORGE", 0.9, None,
+                        root_cause=(f"A LaunchForge-generated config file "
+                                    f"({config_file}) does not parse; this is a "
+                                    "platform artifact defect, not project code."),
+                        signature="generated-config-parse",
+                        next_action=("Redeploy so the generated config is rewritten "
+                                     "from the plan, then retry; no project change "
+                                     "is needed."))
+        if config_file:
+            return diag("USER_CONFIG", "USER", 0.92, None,
+                        root_cause=f"The project config file {config_file} does not parse; the journal excerpt names the line.",
+                        signature="user-config-parse",
+                        next_action=(f"Fix the syntax of {config_file} (validate it "
+                                     "locally), commit the fix, and retry."))
+
+    # ── Entrypoint import failure (before generic systemd/module) ─────────
+    # The reported crash-loop: uvicorn "Error loading ASGI app. Could not
+    # import module \"app.main\"" was classified as a generic systemd
+    # restart.  A wrong generated entrypoint is LaunchForge's own defect:
+    # rescan the release, regenerate launcher/unit, restart, continue.
+    module_match = _MODULE_PY.search(text)
+    module_name = module_match.group(1) if module_match else ""
+    module_from_target = False
+    if not module_name:
+        # 'Could not import module "app.main"' names the generated start
+        # target itself, not a dependency the app imports.
+        quoted = re.search(r"could not import module ['\"]([\w.]+)['\"]",
+                           text, re.I)
+        module_name = quoted.group(1) if quoted else ""
+        module_from_target = bool(quoted)
+    module_top = module_name.split(".")[0] if module_name else ""
+    module_leaf = module_name.rsplit(".", 1)[-1] if module_name else ""
+    target_match = _EXECSTART_TARGET.search(text)
+    target_module = target_match.group(1) if target_match else ""
+    target_top = target_module.split(".")[0] if target_module else ""
+    slug_module = slug.replace("-", "_")
+    local_module = bool(module_name) and (
+        module_top.lower() in _LOCAL_MODULE_ROOTS
+        or module_top == target_top
+        or module_top.lower() == slug_module.lower())
+    entrypoint_module = local_module and (
+        "." not in module_name
+        or module_leaf.lower() in _ENTRY_MODULE_LEAVES
+        or module_top.lower() in ("src", "backend")
+        or module_top == target_top)
+    known_distribution = PYTHON_PACKAGE_ALLOWLIST.get(module_top)
+    strong_entrypoint = bool(_ENTRYPOINT_STRONG.search(text))
+    cannot_import = _CANNOT_IMPORT_NAME.search(text)
+    cannot_import_local = bool(cannot_import) and (
+        cannot_import.group(2).split(".")[0].lower() in _LOCAL_MODULE_ROOTS
+        or cannot_import.group(2).split(".")[0] == target_top)
+    case_mismatch = any(m in low for m in (
+        "case-sensitive", "case sensitivity", "case mismatch",
+        "different case", "case-insensitive")) and any(
+        m in low for m in ("import", "module", "cannot find"))
+    node_match = _MODULE_NODE.search(text)
+    node_name = node_match.group(1) if node_match else ""
+    node_stem = re.sub(r"\.(?:js|cjs|mjs)$", "",
+                       node_name.rsplit("/", 1)[-1]) if node_name else ""
+    node_entry_missing = bool(node_name) and (
+        node_name.startswith((".", "/"))
+        and (node_stem in _NODE_ENTRY_STEMS
+             or "executeuserentrypoint" in low.replace(" ", "")
+             or "run_main" in low or "internal/modules/run_main" in low))
+    if step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT",
+                   "BUILD_APPLICATION"} and (
+            strong_entrypoint or cannot_import_local or case_mismatch
+            or node_entry_missing or entrypoint_module):
+        # A missing third-party package inside a correctly named entrypoint
+        # is a dependency fix, not an entrypoint rescan.
+        if known_distribution and not local_module and not node_entry_missing:
+            return install_package_diag(module_name, known_distribution)
+        if module_name and not local_module and not node_entry_missing \
+                and not cannot_import_local and not case_mismatch \
+                and not module_from_target \
+                and module_leaf.lower() not in ("wsgi", "asgi") \
+                and safe_release:
+            return diag("DEPENDENCY", "INFRA", 0.88,
+                        "REINSTALL_PYTHON_DEPENDENCIES",
+                        {"release": safe_release},
+                        root_cause=f"The application crashed with ModuleNotFoundError: No module named '{module_name}'.",
+                        signature=f"module-not-found:{module_name}",
+                        next_action=(f"If '{module_name}' is still missing after "
+                                     "reinstalling declared dependencies, add the "
+                                     f"package providing '{module_name}' to "
+                                     "requirements.txt, commit it, and retry."))
+        detail = (
+            f"Node entry file '{node_name}' does not exist" if node_entry_missing
+            else f"cannot import name '{cannot_import.group(1)}' from "
+                 f"'{cannot_import.group(2)}'" if cannot_import_local
+            else f"import target '{module_name or target_module or 'the generated start command'}' "
+                 "does not match the project layout (case-sensitive paths included)"
+            if case_mismatch
+            else f"the generated start command imports "
+                 f"'{module_name or target_module or 'a module that does not exist'}', "
+                 "which does not match the project layout")
+        signature_target = (
+            module_name or target_module or node_name
+            or (cannot_import.group(2) if cannot_import else "")
+            or "unknown")
+        return entrypoint_diag(
+            f"Entrypoint import failure: {detail}, so the server crash-loops "
+            "before the application code runs.",
+            f"entrypoint-import:{signature_target}")
+
+    # ── Shebang / bad interpreter (CRLF launcher, missing interpreter) ────
+    if "bad interpreter" in low or "cannot execute: required file not found" in low:
+        interpreter = next((m.group(1) for m in re.finditer(
+            r"bad interpreter:\s*([^\s:]+)", text)), "")
+        tool = interpreter.rsplit("/", 1)[-1].strip().strip("\r")
+        if tool in KNOWN_SYSTEM_TOOLS and "\\r" not in low and "\r" not in text:
+            return diag("RUNTIME", "INFRA", 0.9, "INSTALL_SYSTEM_TOOL",
+                        {"tool": tool},
+                        root_cause=f"Bad interpreter: '{interpreter}' does not exist on the server.",
+                        signature="bad-interpreter-missing-tool",
+                        next_action=f"Install {tool} on the server, then retry.")
+        if safe_release:
+            return diag("SYSTEMD", "LAUNCHFORGE", 0.9, "REPAIR_LAUNCHER",
+                        {"release": safe_release},
+                        root_cause=("Bad interpreter: the generated launcher's shebang "
+                                    "does not resolve (CRLF line endings append \\r to "
+                                    "the interpreter path)."),
+                        signature="bad-interpreter-crlf",
+                        next_action=("AI Doctor strips CRLF from the generated "
+                                     "launcher, makes it executable, and retries "
+                                     "in the same run."))
 
     # ── Missing package manager (auto-provision, never escalate) ──
     if "missing_package_manager" in low or "missing package manager" in low or "package manager" in low and ("not found" in low or "unknown" in low):
@@ -1331,6 +2191,12 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
     module = _MODULE_PY.search(text)
     if module:
         name = module.group(1)
+        distribution = PYTHON_PACKAGE_ALLOWLIST.get(name.split(".")[0])
+        if distribution and step_id in {"START_SERVICE", "VERIFY_HEALTH",
+                                        "INSTALL_SERVICE_UNIT",
+                                        "BUILD_APPLICATION",
+                                        "INSTALL_DEPENDENCIES"}:
+            return install_package_diag(name, distribution)
         if safe_release and step_id in {"START_SERVICE", "VERIFY_HEALTH", "INSTALL_SERVICE_UNIT",
                                         "BUILD_APPLICATION", "INSTALL_DEPENDENCIES"}:
             return diag("DEPENDENCY", "INFRA", 0.88, "REINSTALL_PYTHON_DEPENDENCIES",
@@ -1351,7 +2217,10 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
             return diag("USER_CODE", "USER", 0.92, None,
                         root_cause=f"The application crashed: Cannot find module '{name}' - a file the code imports is missing from the repository.",
                         signature="node-module-missing-file",
-                        next_action=f"Add the missing file '{name}' to the repository (check .gitignore), commit it, and retry.")
+                        next_action=(f"Add the missing file '{name}' to the repository "
+                                     "(check .gitignore and exact case-sensitive path "
+                                     "spelling - Linux paths are case-sensitive), "
+                                     "commit it, and retry."))
         if safe_release:
             return diag("DEPENDENCY", "INFRA", 0.88, "REINSTALL_NODE_DEPENDENCIES",
                         {"release": safe_release},
@@ -1404,10 +2273,26 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     next_action="Resize the server or add swap, reduce the app's memory use, then retry.")
 
     # ── Missing environment variable (exact name) ─────────────────────────
+    # A missing DATABASE_URL/REDIS_URL is an ENVIRONMENT failure with an
+    # exact user action - not a database-connection failure and not
+    # something the Doctor can invent a value for.
+    db_url_match = _DB_URL_ENV.search(text)
+    if db_url_match:
+        name = next((g for g in db_url_match.groups() if g), "DATABASE_URL").upper()
+        example = ("postgresql://user:password@host:5432/database"
+                   if name in ("DATABASE_URL", "POSTGRES_URL")
+                   else "redis://host:6379/0" if name == "REDIS_URL"
+                   else "the connection string for your service")
+        return diag("ENVIRONMENT", "USER", 0.95, None,
+                    root_cause=f"The application requires {name}, which is not set in its environment.",
+                    signature=f"missing-env:{name}",
+                    next_action=(f"Set {name} in LaunchForge (Environment section) to "
+                                 f"{example} with your real credentials, then retry. "
+                                 "LaunchForge cannot invent database credentials."))
     env_match = _ENV_VAR.search(text)
     if env_match or "missing required environment" in low:
         name = next((g for g in (env_match.groups() if env_match else ()) if g), "")
-        return diag("USER_CONFIG", "USER", 0.92, None,
+        return diag("ENVIRONMENT", "USER", 0.92, None,
                     root_cause=(f"The application requires the environment variable {name}, which is not set."
                                 if name else
                                 "The application requires an environment variable that is not set; the journal excerpt names it."),
@@ -1468,19 +2353,66 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     next_action="Check the server's outbound network access to that endpoint, then retry.")
 
     # ── Database / cache connection ───────────────────────────────────────
+    # No approved remediation installs/starts a database server or invents
+    # credentials, so these stay genuine exact user actions - but refused,
+    # auth, missing-database and missing-role are distinguished, and a
+    # local (127.0.0.1/localhost) target is named as such.  A missing
+    # DATABASE_URL was already classified ENVIRONMENT above.
+    local_db = any(m in low for m in ("127.0.0.1", "localhost", "::1"))
+    if any(m in low for m in ("password authentication failed",
+                               "access denied for user",
+                               "authentication failed for user",
+                               "no password supplied")):
+        return diag("DATABASE", "USER", 0.9, None,
+                    root_cause="The database rejected the application's credentials (password authentication failed).",
+                    signature="database-auth",
+                    next_action=("Correct the user/password in DATABASE_URL in LaunchForge "
+                                 "(Environment section) to match the database, then retry."))
+    missing_db = re.search(r'database "([^"]+)" does not exist', text)
+    if missing_db:
+        return diag("DATABASE", "USER", 0.92, None,
+                    root_cause=f"The database '{missing_db.group(1)}' named in DATABASE_URL does not exist on the server.",
+                    signature="database-missing",
+                    next_action=(f"Create the database '{missing_db.group(1)}' on the "
+                                 "database server (or point DATABASE_URL at an existing "
+                                 "database), then retry."))
+    missing_role = re.search(r'role "([^"]+)" does not exist', text)
+    if missing_role:
+        return diag("DATABASE", "USER", 0.92, None,
+                    root_cause=f"The database role '{missing_role.group(1)}' named in DATABASE_URL does not exist.",
+                    signature="database-role-missing",
+                    next_action=(f"Create the role '{missing_role.group(1)}' on the "
+                                 "database server or correct DATABASE_URL, then retry."))
+    if "econnrefused 127.0.0.1:6379" in low or (
+            "redis" in low and "connection refused" in low):
+        return diag("CACHE", "USER", 0.9, None,
+                    root_cause=("The application could not connect to Redis"
+                                + (" on 127.0.0.1:6379 (connection refused): no Redis "
+                                   "is listening locally." if local_db else
+                                   " (connection refused).")),
+                    signature="redis-connection",
+                    next_action=("Start Redis on the server (systemctl start redis-server) "
+                                 "or set REDIS_URL in LaunchForge to a running Redis, "
+                                 "then retry."))
     if any(m in low for m in ("could not connect to server", "connection to server at",
                                "econnrefused 127.0.0.1:5432", "econnrefused 127.0.0.1:3306",
-                               "password authentication failed", "access denied for user")):
-        return diag("DATABASE", "USER", 0.88, None,
-                    root_cause="The application could not connect/authenticate to its database; the journal excerpt names the host and error.",
+                               "econnrefused 127.0.0.1:27017",
+                               "connection refused")) and any(
+            m in low for m in ("postgres", "5432", "mysql", "3306", "mongo",
+                               "27017", "database", "psycopg", "sqlalchemy",
+                               "connection to server", "connect to server")):
+        return diag("DATABASE", "USER", 0.9, None,
+                    root_cause=("The application could not connect to its database "
+                                "(connection refused)"
+                                + (" at a local address: no database server is "
+                                   "listening there." if local_db else ".")),
                     signature="database-connection",
-                    next_action=("Confirm the database is running and DATABASE_URL (host, port, user, "
-                                 "password) in LaunchForge matches it, then retry."))
-    if "econnrefused 127.0.0.1:6379" in low or "redis" in low and "connection refused" in low:
-        return diag("CACHE", "USER", 0.88, None,
-                    root_cause="The application could not connect to Redis on 127.0.0.1:6379.",
-                    signature="redis-connection",
-                    next_action="Start Redis on the server or point REDIS_URL at a running Redis, then retry.")
+                    next_action=(
+                        ("Start the local database server (e.g. systemctl start "
+                         "postgresql) or set DATABASE_URL in LaunchForge to a running "
+                         "database, then retry.") if local_db else
+                        ("Confirm the database host in DATABASE_URL is reachable from "
+                         "this server and the database is running, then retry.")))
 
     # ── Permission denied (generic, after exec-specific cases) ────────────
     if "permission denied" in low or "operation not permitted" in low or "eacces" in low:
@@ -1542,6 +2474,59 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                             "route exists the running application still deploys with a "
                             "warning. No route needs to be added and no manual action "
                             "is needed."))
+    # ── Native dependency (shared library) ────────────────────────────────
+    native = _NATIVE_LIB.search(text)
+    if native:
+        library = next((g for g in native.groups() if g), "")
+        package = _NATIVE_LIB_PACKAGES.get(library, "")
+        return diag("NATIVE_DEPENDENCY", "USER", 0.9, None,
+                    root_cause=(f"A native dependency is missing: {library} cannot be "
+                                "loaded, so an imported extension module fails."),
+                    signature=f"native-library:{library}",
+                    next_action=(
+                        (f"Install the system package {package} on the server "
+                         f"(apt-get install -y {package}), then retry.")
+                        if package else
+                        (f"Install the system package providing {library} on the "
+                         "server, then retry.")))
+
+    # ── Runtime version mismatch ──────────────────────────────────────────
+    if any(m in low for m in ("requires python", "python version",
+                               "unsupported python", "requires a different python")) \
+            and any(m in low for m in (">=", "not supported", "requires", "version")):
+        return diag("RUNTIME", "INFRA", 0.85, "INSTALL_SYSTEM_TOOL",
+                    {"tool": "python3"},
+                    root_cause="The project requires a different Python version than the server provides.",
+                    signature="python-version-mismatch",
+                    next_action=("AI Doctor provisions the required Python runtime "
+                                 "and retries in the same run."))
+    if any(m in low for m in ("unsupported node", "node version",
+                               "requires node")) and "npm" not in low:
+        return diag("RUNTIME", "INFRA", 0.85, "INSTALL_SYSTEM_TOOL",
+                    {"tool": "node"},
+                    root_cause="The project requires a different Node version than the server provides.",
+                    signature="node-version-mismatch",
+                    next_action=("AI Doctor provisions the required Node runtime "
+                                 "and retries in the same run."))
+
+    # ── File not found: generated file vs user file ───────────────────────
+    if "filenotfounderror" in low or "no such file or directory" in low:
+        missing_file = next((m.group(1) for m in re.finditer(
+            r"(?:filenotfounderror[^\n]*?|no such file or directory[:\s]*)"
+            r"['\"]([^'\"]+)['\"]", text, re.I)), "")
+        if missing_file and ("deploy/launchforge" in missing_file
+                             or "deploy/start.sh" in missing_file) and safe_release:
+            return entrypoint_diag(
+                f"A LaunchForge-generated launcher file ({missing_file}) is missing.",
+                "generated-launcher-missing")
+        if missing_file and step_id in {"START_SERVICE", "VERIFY_HEALTH"}:
+            return diag("FILE_NOT_FOUND", "USER", 0.88, None,
+                        root_cause=f"The application tried to open '{missing_file}', which does not exist in the release.",
+                        signature="file-not-found",
+                        next_action=(f"Add '{missing_file}' to the repository (check "
+                                     ".gitignore and case-sensitive spelling) or fix "
+                                     "the path in the code, commit, and retry."))
+
     # ── Application-code crash (traceback / syntax / panic) ───────────────
     if any(m in low for m in ("traceback (most recent call last)", "syntaxerror",
                                "indentationerror", "nameerror", "typeerror", "valueerror",

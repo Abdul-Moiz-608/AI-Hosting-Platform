@@ -747,3 +747,33 @@ Pinggy free tier now uses explicit `free@a.pinggy.io` with BatchMode/password-au
 - Fix: connect retries whole verified session 3x with backoff + Doctor fixing event; identity/probe timeouts 120s; SSH connect timeout 60s; run_resilient retries timeouts; auth/sudo/key failures not retried; exhaustion is a clear TransportError.
 - Frontend: "Choose deployment method" + summary + confirmation checkbox removed. Compact deploy bar: branch (repo default), server (READY auto-selected), Deploy now (Native implicit), Docker Coming Soon. Backend validation + duplicate gate unchanged.
 - Proof: tests/test_ssh_timeout_deploy_bar.py (5); 440 Python + 80 Doctor passing; node --check clean; ID cross-check zero missing.
+
+## 2026-12-27 — Doctor trained: entrypoint discovery + general solving loop
+- Root cause of testing-repo crash-loop: analysis assumed `uvicorn app.main:app`;
+  repo layout differed, service crash-looped "Could not import module app.main",
+  classified generic SYSTEMD with manual next action.
+- Entrypoint auto-discovery (`app/entrypoint_discovery.py`, AST-only, never
+  execs repo code): FastAPI/Flask/Starlette/Django instances and factories in
+  any layout (main.py, src/app.py, backend/server.py, packages), Node
+  package.json main/start, server/index/app.js, Next/Nest. Analysis overrides
+  assumed defaults; explicit scripts.start/Procfile preserved.
+- General Doctor loop (`app/doctor_loop.py`): structured evidence (journal,
+  step log, unit, release tree, entrypoint candidates, port/process,
+  resources) -> ranked hypotheses (deterministic analyzers + knowledge-base
+  boost + schema/policy-validated LLM proposal) -> one approved fix -> verify
+  by retrying the step -> fresh evidence, bounded rounds. Learning persisted
+  in `doctor_knowledge` (signature -> fix -> success/failure counts).
+- New approved remediations: REPAIR_ENTRYPOINT (rescans release on server,
+  regenerates launcher/unit ExecStart only, restarts, user code untouched),
+  INSTALL_PYTHON_PACKAGE (allowlisted import->distribution mapping into venv).
+- Error taxonomy (21 classes: entrypoint, missing module/package, env, port,
+  permission, syntax/config, DB, build, runtime version, OOM, disk,
+  network/DNS/TLS, proxy, systemd, file-not-found, case-sensitivity,
+  CRLF/shebang, native deps, dependency install, health route, unknown)
+  recorded in `app/doctor_loop.py` ERROR_TAXONOMY with handling per class.
+- Unit-install verification now skips leading VAR=value assignments
+  (PYTHONPATH=src uvicorn) and wraps `cd subdir && ...` in /bin/sh for systemd.
+- Proof: 71 new tests (entrypoint discovery 24, entrypoint/taxonomy, doctor
+  loop); live E2E root-main/src-app/backend-server FastAPI layouts HTTP 200;
+  legacy wrong-entrypoint unit self-repaired via REPAIR_ENTRYPOINT template
+  and launcher served HTTP 200. Suites: 511 Python + 80 Doctor passing.

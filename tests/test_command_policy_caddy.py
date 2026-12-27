@@ -193,6 +193,11 @@ def test_every_remediation_renders_only_from_its_template():
         "OPEN_FIREWALL_PORT": {"port": 30500},
         "REPAIR_STATIC_ROOT": {"service": "launchforge-site",
                                    "release": "/opt/launchforge/site/releases/abc", "port": 30500},
+            "REPAIR_ENTRYPOINT": {"service": "launchforge-site",
+                                  "release": "/opt/launchforge/site/releases/abc",
+                                  "slug": "site", "port": 30500},
+            "INSTALL_PYTHON_PACKAGE": {"release": "/opt/launchforge/site/releases/abc",
+                                       "package": "PyYAML"},
             "REPAIR_DEPENDENCY_INSTALL": {
                 "release": "/opt/launchforge/site/releases/abc",
                 "mode": "legacy-peer-deps"},

@@ -39,6 +39,7 @@ try:
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         is_evidence_line, meaningful_error_line,
     )
+    from .doctor_loop import Evidence, best_diagnosis, load_knowledge, record_outcome
     from .execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
@@ -64,6 +65,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         is_evidence_line, meaningful_error_line,
     )
+    from doctor_loop import Evidence, best_diagnosis, load_knowledge, record_outcome
     from execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
@@ -840,9 +842,22 @@ def _install_service_unit(ctx: StepContext) -> str:
     parts.append(
         # Extract the ExecStart line and the executable token.
         "exec_line=$(grep -m1 '^ExecStart=' $unit | sed 's/^ExecStart=//') && "
+        # systemd has no shell: a discovered entrypoint in a subdirectory
+        # may arrive as "cd backend && npm run start". Wrap it in /bin/sh
+        # on the normalized copy so the unit can actually execute it.
+        "case \"$exec_line\" in "
+        "\"/usr/bin/env cd \"*\" && \"*) "
+        "inner=$(echo \"$exec_line\" | sed 's|^/usr/bin/env ||') && "
+        "sed -i \"s|^ExecStart=.*|ExecStart=/bin/sh -c '$inner'|\" $unit && "
+        "exec_line=$(grep -m1 '^ExecStart=' $unit | sed 's/^ExecStart=//') ;; "
+        "esac && "
         "exec_first=$(echo \"$exec_line\" | awk '{print $1}') && "
         "case \"$exec_first\" in "
-        "/usr/bin/env|/bin/sh|/bin/bash) exec_bin=$(echo \"$exec_line\" | awk '{print $2}') ;; "
+        # Skip leading VAR=value assignments (PYTHONPATH=src uvicorn ...):
+        # the executable is the first non-assignment token after env.
+        "/usr/bin/env) exec_bin=$(echo \"$exec_line\" | awk '{for(i=2;i<=NF;i++){if($i ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue; print $i; exit}}') ;; "
+        "/bin/sh|/bin/bash) exec_bin=$(echo \"$exec_line\" | awk '{print $2}'); "
+        "case \"$exec_bin\" in -c) exec_bin=\"$exec_first\" ;; esac ;; "
         "*) exec_bin=\"$exec_first\" ;; esac && "
         # Resolve the executable: try project venv, then global PATH, then absolute path.
         "exec_resolved='' && "
@@ -901,7 +916,9 @@ def _install_service_unit(ctx: StepContext) -> str:
         "case \"$exec_bin\" in */*) ;; *) "
         "case \"$exec_resolved\" in /*) "
         "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin |ExecStart=$exec_resolved |\" $unit && "
-        "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin\\$|ExecStart=$exec_resolved|\" $unit ;; "
+        "sed -i \"s|^ExecStart=/usr/bin/env $exec_bin\\$|ExecStart=$exec_resolved|\" $unit && "
+        "if grep -qE \"^ExecStart=/usr/bin/env( [A-Za-z_][A-Za-z0-9_]*=[^ ]*)+ $exec_bin \" $unit; "
+        "then sed -i \"s| $exec_bin | $exec_resolved |\" $unit; fi ;; "
         "esac ;; esac && "
         + (f"exec_line=$(grep -m1 '^ExecStart=' $unit | sed 's/^ExecStart=//') && "
            f"case \"$exec_line\" in *--port*|*'${{PORT}}'*|*--bind*|*' -b '*) ;; "
@@ -1656,8 +1673,13 @@ def run_plan(
             if (remediation_rounds >= _MAX_DOCTOR_ROUNDS_PER_STEP
                     or doctor_rounds_total >= _MAX_DOCTOR_ROUNDS_PER_RUN):
                 return False
-            diagnosis = classify_failure(
-                step_id, diagnostics_text(step_output, sections), plan)
+            # General Doctor loop: structured evidence -> ranked hypotheses
+            # (deterministic analyzers + knowledge-base learning) -> one
+            # approved fix -> verify by retrying this step -> re-diagnose
+            # with fresh evidence. See app/doctor_loop.py.
+            evidence = Evidence(step_id=step_id, step_output=step_output,
+                                sections=sections)
+            diagnosis = best_diagnosis(evidence, plan, load_knowledge())
             if not diagnosis or not diagnosis.remediation_id:
                 # User-code traceback, dependency conflict, unknown process
                 # on the port, missing credentials, unknown cause: stop
@@ -1714,7 +1736,12 @@ def run_plan(
                 "classification": diagnosis.classification,
                 "result": "FIXED" if fix_ok else "FAILED",
                 "detail": fix_detail,
+                "signature": diagnosis.signature or evidence.fingerprint(),
             })
+            if not fix_ok:
+                record_outcome(diagnosis.signature or evidence.fingerprint(),
+                               spec.id, success=False,
+                               classification=diagnosis.classification)
             notify("doctor.audit", step_id, {
                 "message": (
                     f"AI Doctor fix {spec.id} "
@@ -1840,6 +1867,14 @@ def run_plan(
                 break
             if command_result.ok:
                 if remediation_rounds:
+                    # Verified: the step passed after Doctor fixes. Learn
+                    # signature -> fix so it is tried first next time.
+                    for fix in tried_fixes:
+                        if fix.get("result") == "FIXED":
+                            record_outcome(str(fix.get("signature") or ""),
+                                           str(fix.get("remediation_id") or ""),
+                                           success=True,
+                                           classification=str(fix.get("classification") or ""))
                     notify("doctor.fixed", step_id, {
                         "message": (
                             f"AI Doctor fixed '{title}' in {remediation_rounds} "

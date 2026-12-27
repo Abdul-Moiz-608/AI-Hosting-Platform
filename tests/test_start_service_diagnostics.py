@@ -93,6 +93,9 @@ class FakeSession:
             return CommandResult(exit_code=0, stdout="")
         if "dmesg" in command or command.startswith("free -m") or "tail -n 200" in command:
             return CommandResult(exit_code=0, stdout="")
+        if command.startswith("find ") or "grep -rlE" in command:  # release tree / entrypoint probes
+            return CommandResult(exit_code=0, stdout="main.py\nrequirements.txt")
+            return CommandResult(exit_code=0, stdout="")
         # Anything else is an approved remediation command.
         self.fix_commands.append(command)
         if self.fix_succeeds:
@@ -153,7 +156,7 @@ SIGNATURE_CASES = [
     ("module-not-found",
      journal("host app[9]: Traceback (most recent call last):\n"
              "host app[9]: ModuleNotFoundError: No module named 'flask'"),
-     "REINSTALL_PYTHON_DEPENDENCIES", "pip install -r requirements.txt"),
+     "INSTALL_PYTHON_PACKAGE", "pip install"),
     ("node-module",
      journal("host app[9]: Error: Cannot find module 'express'"),
      "REINSTALL_NODE_DEPENDENCIES", "npm ci"),
@@ -211,7 +214,7 @@ def test_health_failure_collects_diagnostics_and_fixes():
         "host app[9]: ModuleNotFoundError: No module named 'flask'"))
     report, events = run_start(session, step_id="VERIFY_HEALTH")
     assert report.outcome is CheckOutcome.PASS, report.error
-    assert any(d.get("remediation_id") == "REINSTALL_PYTHON_DEPENDENCIES"
+    assert any(d.get("remediation_id") == "INSTALL_PYTHON_PACKAGE"
                for k, d in events if k == "step.remediation")
 
 
@@ -231,7 +234,7 @@ def test_app_crash_lines_surfaced_without_mutation():
     assert step.diagnostics.owner == "USER"
     assert any("SyntaxError" in line for line in step.diagnostics.root_cause_lines)
     assert "app.py" in " ".join(step.diagnostics.root_cause_lines)
-    assert "Fix the file and line" in step.diagnostics.next_action
+    assert "Fix the syntax error at app.py:12" in step.diagnostics.next_action
     assert "=== ExecStart ===" not in step.note
     assert report.diagnostics == step.diagnostics
     assert "SyntaxError" in report.error or "own code crashed" in report.error
@@ -243,7 +246,7 @@ def test_missing_env_var_names_exact_variable():
     report, _ = run_start(session)
     step = report.steps[0]
     assert session.fix_commands == []
-    assert step.diagnostics.classification == "USER_CONFIG"
+    assert step.diagnostics.classification == "ENVIRONMENT"
     assert "DATABASE_URL" in step.diagnostics.root_cause
     assert "Set DATABASE_URL in LaunchForge" in step.diagnostics.next_action
 
@@ -269,9 +272,9 @@ def test_fix_exhausted_reports_tried_fixes_and_exact_next_action():
     assert report.outcome is CheckOutcome.FAIL
     assert session.start_attempts == 2, "bounded: one fix, one retry, no loop"
     assert len(session.fix_commands) == 1
-    assert step.diagnostics.tried_fixes[0]["remediation_id"] == "REINSTALL_PYTHON_DEPENDENCIES"
+    assert step.diagnostics.tried_fixes[0]["remediation_id"] == "INSTALL_PYTHON_PACKAGE"
     assert step.diagnostics.tried_fixes[0]["result"] == "FIXED"
-    assert "add the package providing 'flask'" in step.diagnostics.next_action
+    assert "add flask to requirements.txt" in step.diagnostics.next_action
     assert "flask" in step.note and "exit code 1" in step.note
 
 
