@@ -641,3 +641,8 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
 - Route enumeration from repo; SPA start serves build output.
 - Stale Doctor escalation cannot overwrite succeeded run (backend + frontend); success clears failure panel.
 - Proof: 380 Python + 77 Doctor tests; local Caddy E2E wrong-root 404 -> repaired config / 200, deep route 200.
+
+## 2026-12-27 Multiple projects on one server/IP
+- Each project: unique slug dir /opt/launchforge/<slug>, unique never-reassigned host port, unique systemd service/user, own env, own Caddy snippet validated before reload.
+- Dashboard Projects list (name/repo/server/port/status/live link) with per-project Start/Stop/Restart/Logs/Health/Delete (confirm; deletes only that project).
+- Acceptance E2E (real systemd+Caddy): alpha :30266 and beta :30179 both HTTP 200; restart/stop/start/delete beta — alpha stayed 200 with same PID throughout; beta dir removed, alpha untouched. Cleaned up.

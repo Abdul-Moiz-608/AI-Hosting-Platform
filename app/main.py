@@ -32,7 +32,8 @@ try:
     from .provider_detection import detect_provider
     from .deployment_resources import build_live_urls
     from .execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
-    from .execution_transport import HostKeyMismatch, TransportError
+    from .execution_transport import HostKeyMismatch, TransportError, connect as transport_connect
+    from .projects import find_project, list_projects, project_command
     from .environment_stage import validate_environment
     from .env_store import EnvironmentStoreError, set_values, summary as environment_summary
     from .transparency import emit, events_for_run, redact, stream_run
@@ -51,7 +52,8 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from provider_detection import detect_provider
     from deployment_resources import build_live_urls
     from execution_pipeline import GateClosed, active_run_for_job, create_run, latest_run_for_job, preflight as run_preflight, request_cancel, serialize_run, start_in_background
-    from execution_transport import HostKeyMismatch, TransportError
+    from execution_transport import HostKeyMismatch, TransportError, connect as transport_connect
+    from projects import find_project, list_projects, project_command
     from environment_stage import validate_environment
     from env_store import EnvironmentStoreError, set_values, summary as environment_summary
     from transparency import emit, events_for_run, redact, stream_run
@@ -1550,6 +1552,53 @@ def stop_tunnel():
 @app.get("/api/servers")
 def list_servers(db: Session = Depends(get_db)):
     return [serialize(server, _live_for_server(db, server)) for server in db.query(Server).order_by(Server.created_at.desc()).all()]
+
+
+@app.get("/api/projects")
+def api_list_projects(db: Session = Depends(get_db)):
+    """All deployed projects across servers — each fully isolated."""
+    return list_projects(db)
+
+
+@app.post("/api/projects/{project_id}/{action}")
+def api_project_action(project_id: str, action: str, payload: dict | None = None,
+                       db: Session = Depends(get_db)):
+    """Start/stop/restart/logs/health/delete exactly one project."""
+    if action not in {"start", "stop", "restart", "logs", "health", "delete"}:
+        raise HTTPException(404, "Unknown project action.")
+    found = find_project(db, project_id)
+    if not found:
+        raise HTTPException(404, "Project not found.")
+    project, server = found
+    if action == "delete" and not (payload or {}).get("confirm"):
+        raise HTTPException(400, "Deleting a project requires confirmation.")
+    if action == "health":
+        import urllib.request
+        url = project.get("live_url")
+        if not url:
+            return {"project": project, "healthy": False, "detail": "No live URL yet."}
+        try:
+            with urllib.request.urlopen(url, timeout=8) as resp:
+                return {"project": project, "healthy": 200 <= resp.status < 400,
+                        "http_status": resp.status, "url": url}
+        except Exception as exc:  # noqa: BLE001 - report, never crash dashboard
+            return {"project": project, "healthy": False, "detail": str(exc), "url": url}
+    resources = {"service_name": project["service_name"], "app_slug": project["name"],
+                 "deployment_path": project["deployment_path"]}
+    try:
+        command = project_command(action, resources)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if server is None:
+        raise HTTPException(404, "Server for this project no longer exists.")
+    session = transport_connect(server)
+    try:
+        result = session.run(command, timeout=120)
+    finally:
+        session.close()
+    return {"project": project, "action": action,
+            "exit_code": result.exit_code,
+            "output": (result.stdout or "")[-8000:]}
 
 
 def bootstrap_payload(server: Server, token: str, base_url: str, *, reused: bool = False) -> dict:

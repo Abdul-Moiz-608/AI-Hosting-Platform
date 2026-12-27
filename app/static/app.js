@@ -976,6 +976,54 @@ async function loadDashboard() {
 let loadServersInFlight = false;
 let loadServersLastErrorAt = 0;
 let knownServerHosts = []; // from GET /api/servers, for the IP-history dropdown
+
+/* ── Multi-project dashboard: isolated projects, per-project controls ── */
+async function loadProjects() {
+  const list = document.querySelector('#project-list');
+  if (!list) return;
+  try {
+    const res = await fetchWithTimeout('/api/projects', {}, 15000);
+    const projects = await res.json().catch(() => []);
+    if (!res.ok || !Array.isArray(projects) || !projects.length) {
+      list.innerHTML = '<p class="dash-empty">No projects deployed yet. Deploy a repository and it appears here with its own port and live link.</p>';
+      return;
+    }
+    list.innerHTML = projects.map(pr => `
+      <article class="server-card">
+        <div class="server-name">${escapeHtml(pr.name)}</div>
+        <div class="server-host">${escapeHtml(pr.repository_url || '')}</div>
+        <div class="server-facts">
+          <span class="fact-chip">Server · ${escapeHtml(pr.server_host || '—')}</span>
+          <span class="fact-chip">Port · ${pr.port || '—'}</span>
+          <span class="fact-chip">Status · ${escapeHtml(pr.status || '—')}</span>
+        </div>
+        ${pr.live_url ? `<div class="server-live-link"><span class="live-dot"></span><a href="${escapeHtml(pr.live_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(pr.live_url)}</a></div>` : ''}
+        <div class="server-card-actions">
+          ${['start','stop','restart','logs','health'].map(a =>
+            `<button class="button button-ghost button-sm" type="button" data-project-action="${a}" data-project-id="${escapeHtml(pr.id)}"><span>${a[0].toUpperCase()+a.slice(1)}</span></button>`).join('')}
+          <button class="button button-ghost button-sm server-action-danger" type="button" data-project-action="delete" data-project-id="${escapeHtml(pr.id)}"><span>Delete</span></button>
+        </div>
+      </article>`).join('');
+  } catch (e) { list.innerHTML = `<p class="dash-empty">Could not load projects: ${escapeHtml(e.message)}</p>`; }
+}
+document.addEventListener('click', async (event) => {
+  const btn = event.target.closest('[data-project-action]');
+  if (!btn) return;
+  const action = btn.dataset.projectAction, id = btn.dataset.projectId;
+  if (action === 'delete' && !confirm('Delete ONLY this project? Other projects on the server are not touched.')) return;
+  btn.disabled = true;
+  try {
+    const res = await fetchWithTimeout(`/api/projects/${encodeURIComponent(id)}/${action}`,
+      { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(action === 'delete' ? {confirm: true} : {}) }, 120000);
+    const data = await res.json().catch(() => ({}));
+    const out = document.querySelector('#project-output');
+    if (out) { out.classList.remove('d-none');
+      out.textContent = data.output || data.detail || (data.healthy !== undefined ? `Health: ${data.healthy ? 'OK' : 'not responding'} ${data.url || ''}` : JSON.stringify(data)); }
+    loadProjects();
+  } catch (e) { alert(e.message); } finally { btn.disabled = false; }
+});
+
 async function loadServers() {
   if (loadServersInFlight) return; // 10s interval must not stack requests
   loadServersInFlight = true;
@@ -1067,6 +1115,7 @@ async function loadServers() {
        </div>`;
 
   refreshIcons();
+  loadProjects();
   } catch (error) {
     console.error('Could not load servers:', error);
     const list = document.querySelector('#server-list');
