@@ -583,3 +583,44 @@ clean. Real local E2E: API + localhost.run tunnel, server created, bootstrap.sh
 `requires_regenerate=true`, Reconnect issued a new command, bootstrap.sh 200
 through the new tunnel, duplicate create reused same server id. Not yet
 proven: his rebuilt Linode bootstrap from his PC.
+
+## Health-check 404 auto-resolution (2026-12-27)
+
+Incident: deployment failed at VERIFY_HEALTH with HTTP 404 for `/`,
+classified USER CONFIG, instructing the user to add a route or change
+the plan. Wrong classification: the application was running.
+
+Fix: any HTTP answer proves the service is alive. VERIFY_HEALTH probes
+the configured path, auto-discovers among approved candidates
+(analysis-detected route, framework default, /health, /api/health,
+/healthz, /ready, /docs, /openapi.json, /index.html, /), persists the
+discovered path into the stored plan for future deploys, treats
+401/403 as up-behind-auth, and succeeds with a warning when every
+candidate answers 4xx while the service stays active. Only dead/
+crash-looping service, connection refused after the full budget, or
+persistent 5xx fails. Analysis detects health routes from repository
+source (FastAPI/Flask/Express/Django patterns) deterministically.
+Health 404/405/401/403 and port-mismatch classifications are now
+auto-fixable in-run (Doctor fixing/verifying/continuing), never
+USER CONFIG stops. Glued `GROQ_MODEL=...DOCTOR_URL=...` .env lines are
+repaired by start scripts and unglued defensively in Python + TS Doctor.
+
+Classification audit (manual-fix instructions): every diagnosis carrying
+an approved remediation now reports the automatic Doctor repair as its
+next action instead of a manual task (install tool, create user/dir,
+reinstall unit/deps, repair permissions/launcher/env file, clean disk,
+add swap, restart/reset service, normalize unit, repair Caddy/nginx
+config — nginx remediation added — DNS, firewall, rollback, health
+discovery, port pinning). Remaining user-action classifications are
+genuine external needs only: missing secret/env value only the user
+knows, database/Redis credentials or external service, domain DNS/ACME
+ownership, expired user certificate, dependency manifest conflicts,
+missing committed file/binary, wrong-architecture binary, unknown
+process holding the assigned port (never killed), hardware limits,
+and application-code tracebacks (exact error shown, code never mutated).
+
+Proof: new tests/test_health_auto_discovery.py (10 tests) incl. real
+local HTTP servers; real systemd E2E in this VM: service with no `/`
+but `/api/health` auto-discovered and healthy (live HTTP 200), service
+with only `/items` deployed with no-health-route warning (live HTTP
+200), test services cleaned up. Full suite counts in commit report.

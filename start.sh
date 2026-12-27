@@ -86,6 +86,14 @@ env_value() { # last KEY=value in .env, quotes/CR stripped; never printed
 # .env cannot be written (locked/read-only), warn and continue for this
 # session: DOCTOR_URL has the same default in app/config.py, and both values
 # are exported below so the API and Doctor agree either way.
+# Repair glued lines from older versions appending to a .env without a
+# trailing newline (e.g. GROQ_MODEL=...120bDOCTOR_URL=http://127.0.0.1:8010).
+if grep -Eq '[^[:space:]](DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=' .env 2>/dev/null; then
+  if sed -E -i.bak 's/([^[:space:]])(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=/\1\n\2=/g' .env 2>/dev/null; then
+    rm -f .env.bak
+    echo "Repaired glued settings lines in .env."
+  fi
+fi
 DOCTOR_URL=$(env_value DOCTOR_URL)
 DOCTOR_TOKEN=$(env_value DOCTOR_SHARED_TOKEN)
 ENV_ADDITIONS=""

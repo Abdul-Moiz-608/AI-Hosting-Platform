@@ -199,6 +199,17 @@ Caddy installs from distribution packages, falling back to the official
 Caddy apt repository; if caddy still cannot be installed, a static site is
 served with python3's http.server on the same port instead of failing.
 
+Health verification adapts to the application, never the other way round:
+any HTTP answer proves the service is alive. If the configured health
+path returns 404/405, LaunchForge auto-discovers the health endpoint
+from approved candidates (the route detected in your repository,
+framework defaults, `/health`, `/api/health`, `/healthz`, `/ready`,
+`/docs`, `/openapi.json`, `/index.html`, `/`), saves the discovered path
+for future deploys, and continues in the same run. An app with no health
+route at all still deploys with a warning — you are never told to add a
+route or edit the plan. Only a dead/crash-looping service, connection
+refused, or persistent 5xx fails health verification.
+
 The AI Deployment Doctor service starts automatically with `start.ps1` /
 `./start.sh` when Node.js 18+ is available (built if needed, health-checked,
 stopped cleanly with the API). Without Node, LaunchForge still runs and the

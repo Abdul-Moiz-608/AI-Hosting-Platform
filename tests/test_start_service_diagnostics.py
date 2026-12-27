@@ -64,7 +64,7 @@ class FakeSession:
     def run(self, command, timeout=60, privileged=True):
         self.commands.append(command)
         # The step commands themselves embed diagnostics; match them first.
-        if "systemctl enable" in command or "curl -fsS" in command:
+        if "systemctl enable" in command or "auto-discovering" in command:
             self.start_attempts += 1
             if self.fixed and self.start_succeeds_after_fix:
                 return CommandResult(exit_code=0, stdout="launchforge-demo is active")

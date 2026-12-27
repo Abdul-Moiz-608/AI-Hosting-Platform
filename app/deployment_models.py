@@ -112,6 +112,12 @@ class ResourceAssignment(BaseModel):
     networks: list[str] = Field(default_factory=list)
     reverse_proxy_host: str
     health_check_path: str = "/"
+    # Ordered probe candidates: analysis-detected route first, then common
+    # health endpoints. VERIFY_HEALTH auto-discovers among these and the
+    # discovered path is persisted back into health_check_path, so a
+    # missing root route never fails a deployment or asks the user to
+    # add one.
+    health_candidates: list[str] = Field(default_factory=list)
     reused_allocation: bool = False
 
 

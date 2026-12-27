@@ -182,3 +182,11 @@ test("app-code crash is a user action with traceback, never auto-mutated", async
   assert.deepEqual(executor.applied, []);
   assert.match(result.report?.nextAction ?? "", /Fix the file and line/i);
 });
+
+test("LLM config: glued DOCTOR_URL is stripped from the model name", () => {
+  const config = llmConfigFromEnv({
+    GROQ_API_KEY: "gsk-test",
+    GROQ_MODEL: "openai/gpt-oss-120bDOCTOR_URL=http://127.0.0.1:8010",
+  });
+  assert.equal(config.model, "openai/gpt-oss-120b");
+});

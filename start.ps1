@@ -152,6 +152,23 @@ try { $envLines = @(Read-EnvLines) } catch {
   Write-Host ".env could not be read (locked by another process?). Continuing with defaults for this session." -ForegroundColor Yellow
   Write-Host "  Close the other LaunchForge terminal/editor holding .env, then rerun .\start.ps1 to persist settings." -ForegroundColor Yellow
 }
+# Repair glued lines from older versions appending to a .env without a
+# trailing newline (e.g. GROQ_MODEL=...120bDOCTOR_URL=http://127.0.0.1:8010,
+# which showed verbatim in the Doctor status). Split before the glued key
+# and persist the repaired file below.
+$ungluedLines = @()
+$envWasGlued = $false
+foreach ($line in $envLines) {
+  $split = $line -replace '(\S)(DOCTOR_URL|DOCTOR_SHARED_TOKEN|GROQ_MODEL|GROQ_API_KEY|ADMIN_TOKEN|VAULT_MASTER_KEY)=', "`$1`n`$2="
+  if ($split -ne $line) { $envWasGlued = $true }
+  $ungluedLines += @($split -split "`n")
+}
+if ($envWasGlued) {
+  $envLines = $ungluedLines
+  if (Write-EnvLines $envLines) {
+    Write-Host "Repaired glued settings lines in .env." -ForegroundColor Yellow
+  }
+}
 $doctorUrl = (Get-EnvValueFrom $envLines "DOCTOR_URL").TrimEnd("/")
 $doctorToken = Get-EnvValueFrom $envLines "DOCTOR_SHARED_TOKEN"
 $envAdditions = @{}

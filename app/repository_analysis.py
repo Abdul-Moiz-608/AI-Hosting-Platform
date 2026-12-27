@@ -95,6 +95,10 @@ class Detection(BaseModel):
     # confidence and secret flags, never values. See app/env_schema.py.
     env_schema: list[dict] = Field(default_factory=list)
     env_discovery: dict = Field(default_factory=dict)
+    # Health endpoint detected deterministically from the repository's own
+    # routes (never from the LLM); "" when none was found, in which case
+    # planning falls back to framework defaults + runtime auto-discovery.
+    health_path: str = ""
 
 
 class RepositoryAnalysisError(RuntimeError):
@@ -451,6 +455,53 @@ def _llm_detection(context: dict[str, Any], fallback: Detection) -> Detection:
         return fallback
 
 
+_HEALTH_ROUTE_NAMES = ("health", "healthz", "ready", "readiness", "live", "liveness", "ping")
+_ROUTE_PATTERNS = (
+    # FastAPI / Flask / Starlette decorators and route registrations.
+    re.compile(r"""@\w+(?:\.\w+)?\.(?:get|route|api_route)\(\s*["']([^"']+)["']"""),
+    re.compile(r"""add_api_route\(\s*["']([^"']+)["']"""),
+    # Express / NestJS / Koa style.
+    re.compile(r"""\b(?:app|router|server)\.(?:get|use)\(\s*["']([^"']+)["']"""),
+    re.compile(r"""@(?:Get|Controller)\(\s*["']([^"']*)["']\s*\)"""),
+    # Django urls.py path()/re_path().
+    re.compile(r"""\b(?:path|re_path)\(\s*r?["']([^"']*)["']"""),
+)
+
+
+def detect_health_path(root: Path) -> str:
+    """Detect a health endpoint from the repository's own routes.
+
+    Read-only and deterministic: scans bounded source files for route
+    registrations whose final segment names a health endpoint
+    (``/api/health``, ``/healthz`` ...). Returns "" when none is found;
+    planning then uses framework defaults and VERIFY_HEALTH
+    auto-discovers at runtime. The user is never asked to add a route.
+    """
+    found: list[str] = []
+    for path in _repository_files(root):
+        if path.suffix.lower() not in {".py", ".js", ".ts", ".mjs", ".cjs", ".tsx", ".jsx", ".php", ".rb", ".go"}:
+            continue
+        content = _read_file(path, MAX_FILE_BYTES)
+        if not content:
+            continue
+        for pattern in _ROUTE_PATTERNS:
+            for match in pattern.finditer(content):
+                route = match.group(1).strip()
+                if not route or "{" in route or "<" in route or ":" in route.split("/")[-1]:
+                    continue
+                route = "/" + route.strip("/")
+                segment = route.rsplit("/", 1)[-1].lower()
+                if segment in _HEALTH_ROUTE_NAMES and route not in found:
+                    found.append(route)
+    if not found:
+        return ""
+    # Prefer the most conventional spelling when several exist.
+    for preferred in ("/health", "/api/health", "/healthz", "/ready"):
+        if preferred in found:
+            return preferred
+    return sorted(found, key=len)[0]
+
+
 def analyze_repository(root: Path) -> Detection:
     return analyze_repository_with_source(root)[0]
 
@@ -466,6 +517,11 @@ def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection
     """
     settings = get_settings()
     payload = detection.model_dump()
+    try:
+        payload["health_path"] = detect_health_path(root)
+    except Exception:
+        logger.exception("Health endpoint detection failed; runtime auto-discovery will handle it")
+        payload["health_path"] = ""
 
     try:
         requirements = detect_runtime_requirements(root)

@@ -86,7 +86,11 @@ def doctor_mode(settings=None) -> dict:
     if not chosen:
         return {"mode": "deterministic", "provider": "none", "model": "",
                 "llm_configured": False}
-    model = (settings.groq_model if chosen == "groq" else settings.kimi_model)
+    try:
+        from .config import _unglue_env_value as _unglue
+    except ImportError:
+        from config import _unglue_env_value as _unglue  # type: ignore
+    model = str(_unglue(settings.groq_model if chosen == "groq" else settings.kimi_model) or "")
     return {"mode": "llm", "provider": chosen, "model": model,
             "llm_configured": True}
 

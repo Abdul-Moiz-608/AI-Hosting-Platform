@@ -104,7 +104,7 @@ class FakeSession:
         self.commands.append(command)
         if "systemctl enable" in command:  # START_SERVICE step
             return CommandResult(exit_code=0, stdout="launchforge-demo is active")
-        if "curl -fsS" in command:  # VERIFY_HEALTH step
+        if "auto-discovering" in command:  # VERIFY_HEALTH step
             self.health_attempts += 1
             if self.health_timeout_first and self.health_attempts == 1:
                 raise CommandTimeout("health step timed out")
@@ -370,9 +370,9 @@ def _run_health_with_stubs(tmp_path, *, state, sub="failed", restarts="0",
     (bin_dir / "curl").write_text(
         "#!/bin/sh\n"
         f"n=$(cat {count}); n=$((n+1)); echo $n > {count}\n"
-        + (f"[ $n -ge {curl_succeeds_on} ] && exit 0\n"
+        + (f"[ $n -ge {curl_succeeds_on} ] && echo 200 && exit 0\n"
            if curl_succeeds_on else "")
-        + "exit 7\n")
+        + "echo 000; exit 7\n")
     (bin_dir / "systemctl").write_text(
         "#!/bin/sh\n"
         "case \"$*\" in\n"

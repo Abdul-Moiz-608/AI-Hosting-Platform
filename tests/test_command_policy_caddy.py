@@ -186,6 +186,7 @@ def test_every_remediation_renders_only_from_its_template():
         "REINSTALL_PYTHON_DEPENDENCIES": {"release": "/opt/launchforge/site/releases/abc"},
         "REINSTALL_NODE_DEPENDENCIES": {"release": "/opt/launchforge/site/releases/abc"},
         "REPAIR_CADDY_CONFIG": {"release": "/opt/launchforge/site/releases/abc", "slug": "site"},
+        "REPAIR_NGINX_CONFIG": {"release": "/opt/launchforge/site/releases/abc", "slug": "site"},
         "REPAIR_ENV_FILE": {"path": "/opt/launchforge/site/shared/.env",
                             "user": "launchforge-site"},
         "REPAIR_DNS": {},

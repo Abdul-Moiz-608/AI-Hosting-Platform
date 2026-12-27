@@ -102,9 +102,47 @@ def _application_port(detection: dict[str, Any]) -> int:
     return DEFAULT_PORTS.get(runtime, 8080)
 
 
-def _health_path(detection: dict[str, Any]) -> str:
+COMMON_HEALTH_CANDIDATES: tuple[str, ...] = (
+    "/health", "/api/health", "/healthz", "/ready", "/docs",
+    "/openapi.json", "/index.html", "/",
+)
+
+_SAFE_HEALTH_PATH = re.compile(r"^/[A-Za-z0-9._/-]*$")
+
+
+def _safe_health_path(value: Any) -> str:
+    path = str(value or "").strip()
+    if path and not path.startswith("/"):
+        path = f"/{path}"
+    return path if _SAFE_HEALTH_PATH.match(path) else ""
+
+
+def _health_candidates(detection: dict[str, Any],
+                       existing_allocation: dict[str, Any] | None = None) -> list[str]:
+    """Ordered health-probe candidates for VERIFY_HEALTH auto-discovery.
+
+    A previously discovered/persisted path (existing allocation) wins,
+    then the route detected in the repository, then the framework
+    default, then the common list. The user never configures this.
+    """
     framework = str(detection.get("framework") or "").strip().lower()
-    return HEALTH_PATHS.get(framework, get_settings().deployment_health_path or "/")
+    ordered = [
+        _safe_health_path((existing_allocation or {}).get("health_check_path")),
+        _safe_health_path(detection.get("health_path")),
+        HEALTH_PATHS.get(framework, ""),
+        _safe_health_path(get_settings().deployment_health_path),
+        *COMMON_HEALTH_CANDIDATES,
+    ]
+    candidates: list[str] = []
+    for path in ordered:
+        if path and path not in candidates:
+            candidates.append(path)
+    return candidates or ["/"]
+
+
+def _health_path(detection: dict[str, Any],
+                 existing_allocation: dict[str, Any] | None = None) -> str:
+    return _health_candidates(detection, existing_allocation)[0]
 
 
 def assign_resources(
@@ -169,7 +207,8 @@ def assign_resources(
         volumes=volumes,
         networks=networks,
         reverse_proxy_host=f"{slug}.{domain}",
-        health_check_path=_health_path(detection),
+        health_check_path=_health_path(detection, existing_allocation),
+        health_candidates=_health_candidates(detection, existing_allocation),
         reused_allocation=reused,
     )
     logger.info("Assigned host port %s and path %s for %s (service %s)", host_port, deployment_path, slug, project_id)

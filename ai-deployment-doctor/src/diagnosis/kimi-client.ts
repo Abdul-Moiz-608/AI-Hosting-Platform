@@ -24,6 +24,15 @@ export interface LlmConfig {
 export interface KimiConfig { apiKey: string; baseUrl: string; model: string; fallbackModel?: string; }
 
 type Env = Record<string, string | undefined>;
+
+// Cut a value glued to the next .env key (older start scripts appending
+// DOCTOR_URL=... to a file without trailing newline produced model
+// "openai/gpt-oss-120bDOCTOR_URL=http://127.0.0.1:8010" in status logs).
+export const unglueEnvValue = (value: string | undefined): string | undefined => {
+  if (value === undefined) return undefined;
+  const glued = value.search(/[A-Z][A-Z0-9_]{2,}=/);
+  return (glued >= 0 ? value.slice(0, glued) : value).trim();
+};
 const processEnv = (): Env =>
   ((globalThis as { process?: { env?: Env } }).process?.env ?? {});
 
@@ -35,15 +44,15 @@ export const llmConfigFromEnv = (env: Env = processEnv()): LlmConfig => {
     provider: "groq",
     apiKey: groqKey,
     baseUrl: (env.GROQ_BASE_URL ?? "https://api.groq.com/openai").replace(/\/$/, ""),
-    model: env.GROQ_MODEL ?? "openai/gpt-oss-120b",
-    fallbackModel: env.GROQ_FALLBACK_MODEL ?? "llama-3.3-70b-versatile",
+    model: unglueEnvValue(env.GROQ_MODEL) || "openai/gpt-oss-120b",
+    fallbackModel: unglueEnvValue(env.GROQ_FALLBACK_MODEL) || "llama-3.3-70b-versatile",
   };
   const kimi: LlmConfig = {
     provider: "kimi",
     apiKey: kimiKey,
     baseUrl: (env.KIMI_BASE_URL ?? "https://api.hcnsec.cn/").replace(/\/$/, ""),
-    model: env.KIMI_MODEL ?? "kimi-k3",
-    fallbackModel: env.KIMI_FALLBACK_MODEL ?? "",
+    model: unglueEnvValue(env.KIMI_MODEL) || "kimi-k3",
+    fallbackModel: unglueEnvValue(env.KIMI_FALLBACK_MODEL) ?? "",
   };
   if (requested === "deterministic" || requested === "none" || requested === "off") {
     return { provider: "none", apiKey: "", baseUrl: "", model: "" };
@@ -59,8 +68,8 @@ export const llmConfigFromEnv = (env: Env = processEnv()): LlmConfig => {
 export const kimiConfigFromEnv = (env: Env = processEnv()): KimiConfig => ({
   apiKey: env.KIMI_API_KEY ?? "",
   baseUrl: (env.KIMI_BASE_URL ?? "https://api.hcnsec.cn/").replace(/\/$/, ""),
-  model: env.KIMI_MODEL ?? "kimi-k3",
-  fallbackModel: env.KIMI_FALLBACK_MODEL ?? "",
+  model: unglueEnvValue(env.KIMI_MODEL) || "kimi-k3",
+  fallbackModel: unglueEnvValue(env.KIMI_FALLBACK_MODEL) ?? "",
 });
 
 export function doctorModeFromConfig(config: LlmConfig): DoctorMode {

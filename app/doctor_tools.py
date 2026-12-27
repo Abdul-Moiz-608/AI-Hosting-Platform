@@ -347,6 +347,10 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
         if remediation_id and remediation_id not in tried_ids and len(tried) < 2:
             next_action = (f"LaunchForge will apply the approved fix {remediation_id} "
                            "and retry the step automatically.")
+        elif remediation_id and remediation_id in tried_ids and diagnosis.exhausted_action:
+            # Approved fix already tried and the same cause remains: now
+            # (and only now) surface the exact genuine next action.
+            next_action = diagnosis.exhausted_action
         else:
             next_action = diagnosis.action or (
                 "Fix the cause named in the root-cause lines, then retry.")

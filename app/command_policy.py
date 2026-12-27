@@ -490,6 +490,31 @@ def _repair_caddy_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
     )
 
 
+
+def _repair_nginx_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Nginx config error: validate LaunchForge's generated
+    deploy/nginx.conf, install it where the managed proxy reads it,
+    test the whole config and reload. A committed user nginx.conf is
+    only validated, never rewritten."""
+    release, slug = params["release"], params["slug"]
+    return (
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if ! command -v nginx >/dev/null 2>&1; then echo 'nginx is not installed' >&2; exit 1; fi; "
+        "if [ -f deploy/nginx.conf ]; then cfg=deploy/nginx.conf; generated=1; "
+        "elif [ -f nginx.conf ]; then cfg=nginx.conf; generated=0; "
+        "else echo 'no nginx.conf found in the release' >&2; exit 1; fi; "
+        "if [ \"$generated\" = 1 ] && [ -d /etc/nginx/conf.d ]; then "
+        f"install -m 644 \"$cfg\" {quote('/etc/nginx/conf.d/' + slug + '.conf')} || "
+        "{ echo 'could not install the nginx site config' >&2; exit 1; }; fi; "
+        "nginx -t || { echo 'nginx config is still invalid; see the emerg line above' >&2; exit 1; }; "
+        "if systemctl is-active --quiet nginx 2>/dev/null; then "
+        "systemctl reload nginx || systemctl restart nginx || "
+        "{ echo 'nginx config validated but the nginx service would not reload' >&2; exit 1; }; "
+        "elif systemctl cat nginx >/dev/null 2>&1; then systemctl restart nginx || "
+        "{ echo 'nginx config validated but the nginx service would not start' >&2; exit 1; }; fi; "
+        "echo '[launchforge] AI Doctor: nginx config validated and reloaded'"
+    )
+
 def _repair_env_file(params: dict[str, Any], plan: dict[str, Any]) -> str:
     """EnvironmentFile missing: recreate the runtime env file (empty values
     are never invented; the environment stage rewrites it before start)."""
@@ -648,6 +673,9 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
         RemediationSpec("REPAIR_CADDY_CONFIG",
                         "Format, validate and reload the generated Caddyfile",
                         True, {"release": "path", "slug": "slug"}, _repair_caddy_config),
+        RemediationSpec("REPAIR_NGINX_CONFIG",
+                        "Validate, install and reload the generated nginx site config",
+                        True, {"release": "path", "slug": "slug"}, _repair_nginx_config),
         RemediationSpec("REPAIR_ENV_FILE",
                         "Recreate the runtime environment file with mode 600 (EnvironmentFile missing)",
                         True, {"path": "path", "user": "user"}, _repair_env_file),
@@ -792,6 +820,9 @@ class Diagnosis:
     signature: str = ""
     # Exact next action when no (further) approved fix applies.
     next_action: str = ""
+    # Original exact action, surfaced only after the approved fix was
+    # tried and the same cause remains (genuine external/user need).
+    exhausted_action: str = ""
 
     def request(self) -> dict[str, Any]:
         return {
@@ -884,10 +915,23 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
 
     def diag(classification, owner, confidence, remediation_id, params=None,
              root_cause="", signature="", next_action=""):
+        # A failure with an approved remediation is fixed by the AI Doctor
+        # in-run; the user must never be instructed to perform it manually.
+        # The stored next_action therefore describes the automatic repair
+        # (shown if approved fixes are exhausted), not a manual task.
+        exhausted_action = next_action if remediation_id and owner != "USER" else ""
+        if remediation_id and owner != "USER" and not next_action.startswith("AI Doctor"):
+            spec = REMEDIATIONS.get(remediation_id)
+            detail = f" ({spec.description})" if spec else ""
+            next_action = (
+                f"AI Doctor applies approved fix {remediation_id}{detail} "
+                "automatically, verifies it, and retries this step in the "
+                "same run; no manual action is needed.")
         return Diagnosis(
             classification, owner, confidence, remediation_id, params or {},
             user_action=next_action if owner == "USER" else "",
-            root_cause=root_cause, signature=signature, next_action=next_action)
+            root_cause=root_cause, signature=signature, next_action=next_action,
+            exhausted_action=exhausted_action)
 
     # ── Unexpanded $PORT/$HOST placeholder (fixable in-run) ───────────────
     # Checked first for service steps: the collected unit file is direct
@@ -1135,6 +1179,11 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                         next_action=("Fix the Caddyfile line named in the journal excerpt "
                                      "(caddy validate --config deploy/Caddyfile), then retry."))
     if "nginx" in low and ("emerg" in low or "configuration file" in low and "test failed" in low):
+        if safe_release:
+            return diag("REVERSE_PROXY_FAILURE", "LAUNCHFORGE", 0.88, "REPAIR_NGINX_CONFIG",
+                        {"release": safe_release, "slug": slug},
+                        root_cause="Nginx rejected its configuration; the exact emerg line is in the journal excerpt.",
+                        signature="nginx-config-error")
         return diag("REVERSE_PROXY_FAILURE", "USER", 0.88, None,
                     root_cause="Nginx rejected its configuration; the exact emerg line is in the journal excerpt.",
                     signature="nginx-config-error",
@@ -1247,20 +1296,40 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
     if step_id == "VERIFY_HEALTH":
         listening = _LISTENING_PORT.search(text)
         if listening and host_port and int(listening.group(1)) != host_port:
+            if service and _SAFE_SERVICE.match(service):
+                return diag("SYSTEMD", "LAUNCHFORGE", 0.9,
+                            "NORMALIZE_UNIT_PLACEHOLDERS",
+                            {"service": service, "release": safe_release,
+                             "slug": slug, "port": int(host_port)},
+                            root_cause=(f"The application is listening on port {listening.group(1)}, but "
+                                        f"LaunchForge assigned host port {host_port} and probes that port."),
+                            signature="health-port-mismatch",
+                            next_action=(
+                                f"AI Doctor pins Environment=PORT={int(host_port)} (the assigned port) in the "
+                                "installed unit, restarts the service and retries health "
+                                "verification in the same run; no manual action is needed."))
             return diag("USER_CONFIG", "USER", 0.9, None,
                         root_cause=(f"The application is listening on port {listening.group(1)}, but "
                                     f"LaunchForge assigned host port {host_port} and probes that port."),
                         signature="health-port-mismatch",
                         next_action=(f"Make the app listen on the PORT environment variable "
                                      f"({host_port}) instead of hardcoding {listening.group(1)}, then retry."))
-        if re.search(r"http/\d(?:\.\d)?\s+404", low) or '"get /' in low and " 404" in low:
+        health_status = re.search(r"http/\d(?:\.\d)?\s+(404|405|401|403)\b", low)
+        if health_status or '"get /' in low and " 404" in low:
             health_path = str(resources.get("health_check_path") or "/")
-            return diag("USER_CONFIG", "USER", 0.85, None,
-                        root_cause=(f"The application answered the health probe with HTTP 404 for "
-                                    f"{health_path}; it is running but that path does not exist."),
-                        signature="health-path-404",
-                        next_action=(f"Add a {health_path} route returning 200, or change the "
-                                     "health-check path in the plan, then retry."))
+            status = health_status.group(1) if health_status else "404"
+            return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.95, "WAIT_AND_RETRY", {},
+                        root_cause=(f"The application answered the health probe with HTTP {status} for "
+                                    f"{health_path}; it is running but that path does not exist "
+                                    "or requires authentication."),
+                        signature=f"health-path-{status}",
+                        next_action=(
+                            "AI Doctor auto-discovers the application's health endpoint "
+                            "from approved candidate paths, saves it for future deploys, "
+                            "and continues the deployment in the same run; if no health "
+                            "route exists the running application still deploys with a "
+                            "warning. No route needs to be added and no manual action "
+                            "is needed."))
     # ── Application-code crash (traceback / syntax / panic) ───────────────
     if any(m in low for m in ("traceback (most recent call last)", "syntaxerror",
                                "indentationerror", "nameerror", "typeerror", "valueerror",

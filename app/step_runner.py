@@ -153,6 +153,21 @@ class StepContext:
         path = str(self.resources.get("health_check_path") or "/")
         return path if path.startswith("/") else f"/{path}"
 
+    @property
+    def health_candidates(self) -> list[str]:
+        """Ordered approved probe paths for health auto-discovery."""
+        raw = self.resources.get("health_candidates")
+        candidates: list[str] = []
+        for value in [self.health_path, *(raw if isinstance(raw, list) else []),
+                      "/health", "/api/health", "/healthz", "/ready", "/docs",
+                      "/openapi.json", "/index.html", "/"]:
+            path = str(value or "").strip()
+            if path and not path.startswith("/"):
+                path = f"/{path}"
+            if re.fullmatch(r"/[A-Za-z0-9._/-]*", path) and path not in candidates:
+                candidates.append(path)
+        return candidates or ["/"]
+
 
 class Skip(Exception):
     """Raised by a builder when a step is already satisfied or not applicable."""
@@ -903,15 +918,25 @@ def _start_service(ctx: StepContext) -> str:
 
 
 def _verify_health(ctx: StepContext) -> str:
+    """Health verification that adapts to the application, never vice versa.
+
+    Any HTTP answer proves the service is alive. The configured path is
+    probed first; on 404/405 the approved candidate list is probed
+    (auto-discovery) and the first 2xx/3xx path is reported with
+    LAUNCHFORGE_HEALTH_PATH_DISCOVERED so it is persisted for future
+    deploys. 401/403 means the app is up behind auth. If every candidate
+    answers 4xx while the service stays active, the deployment still
+    succeeds with a warning - a missing root/health route is never a
+    deployment failure and the user is never told to add one. Only a
+    dead/crash-looping service, connection refused after the full
+    budget, or persistent 5xx fails (Doctor diagnostics then classify).
+    """
     if not ctx.host_port:
         raise Skip("The plan published no host port, so there is no endpoint to probe.")
-    url = f"http://127.0.0.1:{ctx.host_port}{ctx.health_path}"
+    base = f"http://127.0.0.1:{ctx.host_port}"
+    url = f"{base}{ctx.health_path}"
+    candidates = " ".join(quote(path) for path in ctx.health_candidates)
     svc = quote(ctx.service) if ctx.service else ""
-    # Early exit on a dead service: polling the full 30 attempts (~62s+)
-    # when systemd already knows the unit failed/inactive, or is
-    # crash-looping in auto-restart, only delays the Doctor repair that
-    # follows. A genuinely slow-but-alive app (active/activating, no
-    # restarts) still gets the full budget.
     dead_check = (
         f"state=$(systemctl is-active {svc} 2>/dev/null || true); "
         f"sub=$(systemctl show {svc} --no-pager --property=SubState --value 2>/dev/null || true); "
@@ -924,18 +949,47 @@ def _verify_health(ctx: StepContext) -> str:
         f"(auto-restart, $restarts restarts) after $attempt health attempt(s); "
         f"not waiting out the health budget\"; dead=1; break; fi; "
     ) if svc else ""
+    service_active = (
+        f"[ \"$(systemctl is-active {svc} 2>/dev/null || true)\" = active ]"
+        if svc else "true"
+    )
     return (
-        f"dead=0; attempt=0; "
+        f"dead=0; attempt=0; last_code=000; "
+        f"probe() {{ curl -sS -m 5 -o /dev/null -w '%{{http_code}}' \"{base}$1\" 2>/dev/null || echo 000; }}; "
         f"for attempt in $(seq 1 30); do "
-        f"if curl -fsS -m 5 -o /dev/null {quote(url)}; then echo 'healthy after '$attempt' attempt(s)'; exit 0; fi; "
+        f"code=$(probe {quote(ctx.health_path)}); last_code=$code; "
+        f"case \"$code\" in "
+        f"2*|3*) echo \"healthy after $attempt attempt(s) on {ctx.health_path} (HTTP $code)\"; exit 0 ;; "
+        f"401|403) echo \"AI Doctor: application is running and answering HTTP $code on "
+        f"{ctx.health_path} (authentication required) - treating as healthy; "
+        f"LAUNCHFORGE_HEALTH_PATH_DISCOVERED={ctx.health_path}\"; exit 0 ;; "
+        f"404|405) "
+        # Auto-discovery: approved read-only probes only.
+        f"echo \"AI Doctor fixing: health path {ctx.health_path} answered HTTP $code; "
+        f"auto-discovering the application's health endpoint\"; "
+        f"found=''; saw_client_error=0; saw_server_error=0; "
+        f"for candidate in {candidates}; do "
+        f"ccode=$(probe \"$candidate\"); "
+        f"case \"$ccode\" in "
+        f"2*|3*) found=\"$candidate\"; echo \"AI Doctor verifying: $candidate answered HTTP $ccode\"; break ;; "
+        f"401|403) found=\"$candidate\"; echo \"AI Doctor verifying: $candidate answered HTTP $ccode (auth required, app is up)\"; break ;; "
+        f"4*) saw_client_error=1 ;; "
+        f"5*) saw_server_error=1 ;; "
+        f"esac; done; "
+        f"if [ -n \"$found\" ]; then "
+        f"echo \"healthy after $attempt attempt(s) on $found; "
+        f"LAUNCHFORGE_HEALTH_PATH_DISCOVERED=$found\"; exit 0; fi; "
+        f"if [ \"$saw_client_error\" = 1 ] && [ \"$saw_server_error\" = 0 ] && {service_active}; then "
+        f"echo \"AI Doctor: application is running and answering HTTP requests, but no health "
+        f"route was found (probed: {' '.join(ctx.health_candidates)}); root may return 404. "
+        f"Deployment continues - no route needs to be added. "
+        f"LAUNCHFORGE_HEALTH_NO_ROUTE=1\"; exit 0; fi ;; "
+        f"esac; "
         + dead_check
         + f"sleep 2; done; "
-        # Name what the endpoint actually did (connection refused vs HTTP
-        # 404/500) and attach the service evidence, instead of a bare
-        # "no healthy response". Journal last, everything on stdout.
         f"if [ \"$dead\" = 1 ]; then echo 'service died during health check; "
         f"journal evidence below drives the AI Doctor repair'; "
-        f"else echo 'no healthy response from {url} after 30 attempts'; fi; "
+        f"else echo \"no healthy response from {url} after 30 attempts (last HTTP $last_code)\"; fi; "
         f"echo '=== HEALTH PROBE ==='; "
         f"curl -sS -m 5 -i {quote(url)} 2>&1 | head -n 20; "
         f"echo '=== PORT {ctx.host_port} ==='; "
@@ -946,7 +1000,6 @@ def _verify_health(ctx: StepContext) -> str:
            f"journalctl -u {svc} -n 100 --no-pager 2>&1 || true; " if svc else "")
         + f"exit 1"
     )
-
 
 def _attach_proxy(ctx: StepContext) -> str:
     # Reconfiguring a reverse proxy this platform does not own could take
@@ -1691,6 +1744,41 @@ def run_plan(
                         "tried_fixes": list(tried_fixes),
                     })
                 note = progress_summary and f"Installed {progress_summary}."
+                if step_id == "VERIFY_HEALTH":
+                    discovered = re.search(
+                        r"LAUNCHFORGE_HEALTH_PATH_DISCOVERED=(/[A-Za-z0-9._/-]*)",
+                        command_result.stdout or "")
+                    if discovered:
+                        # Persist into the plan resources; the pipeline
+                        # writes the plan back to the database so future
+                        # deploys probe the discovered endpoint first.
+                        resources = plan.setdefault("resources", {})
+                        if isinstance(resources, dict):
+                            resources["health_check_path"] = discovered.group(1)
+                            candidates = resources.get("health_candidates")
+                            merged = [discovered.group(1)] + [
+                                c for c in (candidates if isinstance(candidates, list) else [])
+                                if c != discovered.group(1)]
+                            resources["health_candidates"] = merged
+                        note = (f"Application healthy on auto-discovered health "
+                                f"endpoint {discovered.group(1)} (saved for future deploys).")
+                        notify("doctor.fixed", step_id, {
+                            "message": (
+                                f"AI Doctor fixed 'Verify application health': "
+                                f"auto-discovered health endpoint {discovered.group(1)}; "
+                                "the deployment continues in the same run."),
+                            "health_path": discovered.group(1),
+                        })
+                    elif "LAUNCHFORGE_HEALTH_NO_ROUTE=1" in (command_result.stdout or ""):
+                        note = ("Application is running and answering HTTP requests, but no "
+                                "health route was found; deployment continues with a "
+                                "warning - no route needs to be added.")
+                        notify("doctor.fixed", step_id, {
+                            "message": (
+                                "AI Doctor: application is running; no health route "
+                                "exists, so health was verified from its HTTP responses "
+                                "and the deployment continues in the same run."),
+                        })
                 outcome = StepResult(**base, outcome=StepOutcome.SUCCEEDED, note=note or "")
                 break
             if (

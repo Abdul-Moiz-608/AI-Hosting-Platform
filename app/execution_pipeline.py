@@ -532,6 +532,16 @@ def execute_run(run_id: str) -> None:
             if transfer is not None and transfer.outcome is not CheckOutcome.FAIL:
                 _save(db, run, transfer=redact(transfer.model_dump(mode="json")))
                 execution = _run_steps(transfer)
+        # Persist any health endpoint auto-discovered during VERIFY_HEALTH
+        # back into the stored plan, so future deploys probe it first and
+        # never re-discover (or fail on a missing root route) again.
+        try:
+            if plan_record is not None and plan_record.plan != plan:
+                plan_record.plan = plan
+                db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Could not persist auto-discovered health path")
         # The environment report gains the generated file's path and mode.
         _save_report(db, run, "environment", environment)
         _save_report(db, run, "execution", execution)
