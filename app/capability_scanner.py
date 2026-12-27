@@ -59,6 +59,13 @@ echo "venv=$(python3 -c 'import venv, ensurepip' >/dev/null 2>&1 && echo present
 echo "ca_certs=$( ([ -f /etc/ssl/certs/ca-certificates.crt ] || [ -f /etc/pki/tls/certs/ca-bundle.crt ]) && echo present || echo '')"
 echo "node=$(node --version 2>/dev/null | tr -d v)"
 echo "npm=$(npm --version 2>/dev/null)"
+echo "pnpm=$(pnpm --version 2>/dev/null)"
+echo "yarn=$(yarn --version 2>/dev/null)"
+echo "bun=$(bun --version 2>/dev/null)"
+echo "corepack=$(corepack --version 2>/dev/null)"
+echo "poetry=$(poetry --version 2>/dev/null | head -n1)"
+echo "pipenv=$(pipenv --version 2>/dev/null | head -n1)"
+echo "uv=$(uv --version 2>/dev/null | head -n1)"
 echo "go=$(go version 2>/dev/null | grep -o 'go[0-9.]*' | head -n1 | tr -d 'go')"
 echo "java=$(java -version 2>&1 | head -n1 | grep -o '[0-9][0-9._]*' | head -n1)"
 echo "mvn=$(mvn --version 2>/dev/null | head -n1 | grep -o '[0-9][0-9.]*' | head -n1)"
@@ -89,10 +96,21 @@ echo "selinux=$(getenforce 2>/dev/null)"
 
 _PACKAGE_MANAGER_PROBE: dict[str, tuple[str, str]] = {
     "npm": ("npm", "npm"),
-    "yarn": ("npm", "npm (yarn falls back to the npm registry client)"),
-    "pnpm": ("npm", "npm (pnpm falls back to the npm registry client)"),
+    "yarn": ("yarn", "yarn (corepack/npm fallback)"),
+    "pnpm": ("pnpm", "pnpm (corepack/npm fallback)"),
+    "bun": ("bun", "bun (npm fallback)"),
+    "corepack": ("corepack", "corepack"),
     "pip": ("pip3", "pip"),
-    "poetry": ("python3", "Python 3 (poetry is installed by the runtime step)"),
+    "poetry": ("poetry", "poetry (pip fallback)"),
+    "pipenv": ("pipenv", "pipenv (pip fallback)"),
+    "uv": ("uv", "uv (pip fallback)"),
+    "composer": ("composer", "composer"),
+    "bundler": ("ruby", "bundler"),
+    "cargo": ("cargo", "cargo"),
+    "go": ("go", "go"),
+    "maven": ("mvn", "maven"),
+    "gradle": ("gradle", "gradle"),
+    "dotnet": ("dotnet", ".NET SDK"),
 }
 
 _GPU_HINTS = ("cuda", "gpu", "nvidia", "torch", "tensorflow", "pytorch", "onnxruntime-gpu")
@@ -138,6 +156,8 @@ def _check(
 # for the fix to be possible at all.
 AUTO_FIXABLE_KEYS = frozenset({
     "pkgmgr_pip3", "pkgmgr_npm", "pkgmgr_python3", "python_venv",
+    "pkgmgr_pnpm", "pkgmgr_yarn", "pkgmgr_bun", "pkgmgr_corepack",
+    "pkgmgr_poetry", "pkgmgr_pipenv", "pkgmgr_uv",
     "tar", "curl", "ca_certificates", "systemd", "release_permissions",
     "tool_caddy", "tool_nginx", "tool_git", "tool_curl", "tool_tar",
     "tool_php", "tool_ruby", "tool_dotnet", "tool_cargo", "tool_maven",
@@ -149,6 +169,9 @@ AUTO_FIXABLE_RUNTIMES = frozenset({"python", "node.js", "java", "kotlin", "scala
 
 
 def _fixable(key: str, facts: dict[str, str]) -> bool:
+    if key in {"pkgmgr_pnpm", "pkgmgr_yarn", "pkgmgr_bun", "pkgmgr_corepack",
+               "pkgmgr_poetry", "pkgmgr_pipenv", "pkgmgr_uv"}:
+        return True  # corepack/npm-global/pip strategy chain
     return key in AUTO_FIXABLE_KEYS and bool(facts.get("pkg"))
 
 
@@ -388,15 +411,26 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
                 "Use a server image with apt, dnf, yum, or apk.",
             ))
         manager = str(detection.get("package_manager") or "").strip().lower()
+        if manager in {"", "unknown", "missing"}:
+            try:
+                from .package_managers import default_manager_for_runtime
+            except ImportError:
+                from package_managers import default_manager_for_runtime
+            manager = default_manager_for_runtime(str(detection.get("runtime") or ""))
         pkg_probe = _PACKAGE_MANAGER_PROBE.get(manager)
         if pkg_probe:
             probe_key, display = pkg_probe
+            check_key = f"pkgmgr_{manager}" if manager in {
+                "pnpm", "yarn", "bun", "corepack", "poetry", "pipenv", "uv"} else f"pkgmgr_{probe_key}"
             checks.append(_check(
-                f"pkgmgr_{probe_key}", f"{display} available", "installed", facts.get(probe_key, ""),
+                check_key, f"{display} available", "installed", facts.get(probe_key, ""),
                 bool(facts.get(probe_key)),
                 f"{display} is not installed yet. LaunchForge installs it automatically so the "
                 "dependency step can install from the committed lockfile.",
-                auto_fixable=_fixable(f"pkgmgr_{probe_key}", facts),
+                # Preferred managers with a fallback chain never block:
+                # Doctor ensures them, install falls back to npm/pip.
+                blocking=manager not in {"pnpm", "yarn", "bun", "poetry", "pipenv", "uv"},
+                auto_fixable=_fixable(check_key, facts),
                 remediation=f"install {display}",
             ))
         # A Python deployment builds a virtualenv before anything else; on a
@@ -433,7 +467,10 @@ def build_checks(plan: dict[str, Any], facts: dict[str, str]) -> list[Capability
                       "mvn": "mvn", "gradle": "gradle", "composer": "composer",
                       "node": "node", "npm": "npm", "python3": "python3",
                       "python": "python3", "pip3": "pip3", "pip": "pip3",
-                      "java": "java", "go": "go", "systemctl": "systemd"}
+                      "java": "java", "go": "go", "systemctl": "systemd",
+                      "pnpm": "pnpm", "yarn": "yarn", "bun": "bun",
+                      "corepack": "corepack", "poetry": "poetry",
+                      "pipenv": "pipenv", "uv": "uv"}
         for tool in _required_system_tools(plan, detection):
             key = _TOOLS[tool]
             if any(c.key == key for c in checks):

@@ -21,7 +21,7 @@ PLAN = {"strategy": {"strategy": "NATIVE"}, "detection": {"runtime": "Node.js"},
 def test_missing_package_manager_auto_fix_human():
     d = classify_failure("BUILD_APPLICATION",
         '[{"type":"MISSING_PACKAGE_MANAGER","severity":"MEDIUM","component":"package-manager","evidence":["unknown"],"ownerHint":"INFRA"}]', PLAN)
-    assert d and d.remediation_id == "INSTALL_SYSTEM_TOOL" and d.owner != "USER"
+    assert d and d.remediation_id == "ENSURE_PACKAGE_MANAGER" and d.owner != "USER"
     assert "AI Doctor" in d.next_action and "{" not in d.root_cause
 
 def test_no_route_classifies_static_root_repair():

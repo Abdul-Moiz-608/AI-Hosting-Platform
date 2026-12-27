@@ -196,7 +196,8 @@ def test_every_remediation_renders_only_from_its_template():
             "REPAIR_ENTRYPOINT": {"service": "launchforge-site",
                                   "release": "/opt/launchforge/site/releases/abc",
                                   "slug": "site", "port": 30500},
-            "INSTALL_PYTHON_PACKAGE": {"release": "/opt/launchforge/site/releases/abc",
+            "ENSURE_PACKAGE_MANAGER": {"manager": "pnpm"},
+                "INSTALL_PYTHON_PACKAGE": {"release": "/opt/launchforge/site/releases/abc",
                                        "package": "PyYAML"},
             "REPAIR_DEPENDENCY_INSTALL": {
                 "release": "/opt/launchforge/site/releases/abc",

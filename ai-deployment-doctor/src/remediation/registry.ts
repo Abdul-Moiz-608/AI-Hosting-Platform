@@ -80,6 +80,7 @@ export const REMEDIATION_REGISTRY: ReadonlyMap<string, RemediationDefinition> = 
   ["RETRY_TRANSIENT_NETWORK", safe("RETRY_TRANSIENT_NETWORK", "Retry transient network operation", "Retry a bounded transient network operation.")],
   ["REFRESH_DEPLOYMENT_STATE", safe("REFRESH_DEPLOYMENT_STATE", "Refresh deployment state", "Reconcile server and orchestrator state before retry.")],
   ["INSTALL_SYSTEM_TOOL", safe("INSTALL_SYSTEM_TOOL", "Install known system tool", "Install a known system tool (caddy, nginx, node, ...) from distribution packages.")],
+  ["ENSURE_PACKAGE_MANAGER", safe("ENSURE_PACKAGE_MANAGER", "Ensure package manager", "Ensure/verify the project package manager via its strategy chain (corepack/npm-global or pip); fall back to npm/pip if needed.")],
   ["REINSTALL_VENV_TOOL", safe("REINSTALL_VENV_TOOL", "Reinstall venv tool", "Reinstall declared dependencies into the release virtualenv (uvicorn/gunicorn).")],
   ["REPAIR_PERMISSIONS", safe("REPAIR_PERMISSIONS", "Repair permissions", "Repair deployment directory ownership for the service identity.")],
   ["CLEAN_DISK", safe("CLEAN_DISK", "Clean disk", "Free LaunchForge scratch, apt cache and journal space.")],

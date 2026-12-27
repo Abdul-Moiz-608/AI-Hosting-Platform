@@ -39,7 +39,7 @@ try:
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         is_evidence_line, meaningful_error_line,
     )
-    from .doctor_loop import Evidence, best_diagnosis, load_knowledge, record_outcome
+    from .doctor_loop import Evidence, best_diagnosis, load_knowledge, rank_hypotheses, record_outcome
     from .execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
@@ -65,7 +65,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
         is_evidence_line, meaningful_error_line,
     )
-    from doctor_loop import Evidence, best_diagnosis, load_knowledge, record_outcome
+    from doctor_loop import Evidence, best_diagnosis, load_knowledge, rank_hypotheses, record_outcome
     from execution_models import (
         CheckOutcome, ExecutionReport, StepDiagnostics, StepOutcome, StepResult,
     )
@@ -533,16 +533,28 @@ def _node_install(include_dev: bool) -> str:
     )
     # npm ci ignores legacy-peer-deps function override args ordering; the
     # function above converts any npm invocation to the repair install.
+    # Strategy chain per lockfile: manager -> corepack prepare -> npm-global
+    # install -> npm fallback (--package-lock=false, lockfile never mutated).
+    # Deployment never dies because the preferred manager is unavailable.
+    npm_fallback = ("npm install " + ("" if include_dev else "--omit=dev ")
+                    + "--package-lock=false --no-audit --no-fund")
+    bun = "bun install --frozen-lockfile" if include_dev else "bun install --production --frozen-lockfile"
     return marker + (
         f"if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then {npm}; "
         f"elif [ -f yarn.lock ]; then "
         f"if command -v yarn >/dev/null 2>&1; then {yarn}; "
-        f"elif command -v corepack >/dev/null 2>&1; then corepack enable && corepack yarn {yarn[5:]}; "
-        f"else echo 'yarn.lock is present but Yarn/Corepack is unavailable' >&2; exit 1; fi; "
+        f"elif command -v corepack >/dev/null 2>&1 && corepack enable >/dev/null 2>&1 && corepack prepare yarn@stable --activate >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1; then {yarn}; "
+        f"elif npm install -g yarn --no-audit --no-fund >/dev/null 2>&1 && command -v yarn >/dev/null 2>&1; then {yarn}; "
+        f"else echo '[launchforge] AI Doctor: yarn unavailable; falling back to npm (lockfile untouched)'; {npm_fallback}; fi; "
         f"elif [ -f pnpm-lock.yaml ]; then "
         f"if command -v pnpm >/dev/null 2>&1; then {pnpm}; "
-        f"elif command -v corepack >/dev/null 2>&1; then corepack enable && corepack pnpm {pnpm[5:]}; "
-        f"else echo 'pnpm-lock.yaml is present but pnpm/Corepack is unavailable' >&2; exit 1; fi; "
+        f"elif command -v corepack >/dev/null 2>&1 && corepack enable >/dev/null 2>&1 && corepack prepare pnpm@latest --activate >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1; then {pnpm}; "
+        f"elif npm install -g pnpm --no-audit --no-fund >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1; then {pnpm}; "
+        f"else echo '[launchforge] AI Doctor: pnpm unavailable; falling back to npm (lockfile untouched)'; {npm_fallback}; fi; "
+        f"elif [ -f bun.lockb ] || [ -f bun.lock ]; then "
+        f"if command -v bun >/dev/null 2>&1; then {bun}; "
+        f"elif npm install -g bun --no-audit --no-fund >/dev/null 2>&1 && command -v bun >/dev/null 2>&1; then {bun}; "
+        f"else echo '[launchforge] AI Doctor: bun unavailable; falling back to npm (lockfile untouched)'; {npm_fallback}; fi; "
         f"else echo 'no lockfile is committed; installing from package.json'; {fallback}; fi"
     )
 
@@ -567,7 +579,11 @@ def _python_install(interpreter: str) -> str:
         ".venv/bin/python -m pip install --quiet --upgrade pip && "
         'PATH="$PWD/.venv/bin:$PATH"; export PATH; '
         'VIRTUAL_ENV="$PWD/.venv"; export VIRTUAL_ENV; '
-        "if [ -f uv.lock ] && command -v uv >/dev/null 2>&1; then uv sync --frozen; "
+        "if [ -f uv.lock ]; then "
+        "command -v uv >/dev/null 2>&1 || .venv/bin/python -m pip install --quiet uv || true; "
+        "if command -v uv >/dev/null 2>&1; then uv sync --frozen; "
+        "elif [ -f pyproject.toml ]; then echo '[launchforge] AI Doctor: uv unavailable; falling back to pip'; .venv/bin/python -m pip install --progress-bar off .; "
+        "elif [ -f requirements.txt ]; then .venv/bin/python -m pip install --progress-bar off -r requirements.txt; fi; "
         "elif [ -f poetry.lock ] || grep -q '\\[tool.poetry\\]' pyproject.toml 2>/dev/null; then "
         ".venv/bin/python -m pip install --quiet poetry && "
         ".venv/bin/poetry config virtualenvs.create false --local && "
@@ -1273,8 +1289,8 @@ _RETRYABLE_STEPS = frozenset({
 # across the whole run so a crash-looping app cannot loop forever; only
 # unfixable/serious causes (user-code traceback, dependency conflict,
 # unknown process on the port, credentials, hardware) stop the run.
-_MAX_DOCTOR_ROUNDS_PER_STEP = 3
-_MAX_DOCTOR_ROUNDS_PER_RUN = 8
+_MAX_DOCTOR_ROUNDS_PER_STEP = 5
+_MAX_DOCTOR_ROUNDS_PER_RUN = 12
 
 # Transient markers worth one more attempt: network and lock contention only.
 _TRANSIENT_MARKERS = (
@@ -1679,16 +1695,58 @@ def run_plan(
             # with fresh evidence. See app/doctor_loop.py.
             evidence = Evidence(step_id=step_id, step_output=step_output,
                                 sections=sections)
-            diagnosis = best_diagnosis(evidence, plan, load_knowledge())
+            hypotheses = rank_hypotheses(evidence, plan, load_knowledge())
+            # Escalation discipline: try every ranked strategy (primary +
+            # fallback chains), not only the single best hypothesis.
+            diagnosis = None
+            for hyp in hypotheses:
+                cand = hyp.diagnosis
+                if not cand.remediation_id:
+                    continue
+                cand_sig = f"{cand.remediation_id}:{sorted(cand.params.items())}"
+                if cand_sig not in tried_remediations:
+                    diagnosis = cand
+                    break
+            evidence_lines = [ln.strip()[:200] for ln in evidence.text.splitlines()
+                              if any(k in ln.lower() for k in
+                                     ("error", "not found", "failed", "missing", "cannot"))][-3:]
+            notify("doctor.diagnosing", step_id, {
+                "message": (
+                    f"AI Doctor diagnosing '{title}': "
+                    + (f"found {diagnosis.root_cause or diagnosis.classification} "
+                       f"(confidence {int(diagnosis.confidence * 100)}%); "
+                       f"attempt {remediation_rounds + 1} of {_MAX_DOCTOR_ROUNDS_PER_STEP}."
+                       if diagnosis else
+                       "no approved fix matches the evidence; gathering the exact cause.")),
+                "classification": diagnosis.classification if diagnosis else "UNKNOWN",
+                "confidence": diagnosis.confidence if diagnosis else 0,
+                "root_cause": diagnosis.root_cause if diagnosis else "",
+                "evidence_lines": evidence_lines,
+                "hypotheses": [{"remediation_id": h.diagnosis.remediation_id,
+                                "score": h.score, "source": h.source}
+                               for h in hypotheses],
+                "attempt": remediation_rounds + 1,
+                "max_attempts": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                "tried_fixes": list(tried_fixes),
+            })
             if not diagnosis or not diagnosis.remediation_id:
                 # User-code traceback, dependency conflict, unknown process
                 # on the port, missing credentials, unknown cause: stop
                 # with the exact next action; never mutate, never kill.
+                if tried_fixes:
+                    notify("doctor.escalated", step_id, {
+                        "message": (f"AI Doctor escalated '{title}' after "
+                                    f"{len(tried_fixes)} approved strateg"
+                                    f"{'y' if len(tried_fixes) == 1 else 'ies'}; "
+                                    "see the report for each fix tried and its result."),
+                        "tried_fixes": list(tried_fixes),
+                        "evidence_lines": evidence_lines,
+                        "attempt": remediation_rounds,
+                        "max_attempts": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                    })
                 return False
             signature = (f"{diagnosis.remediation_id}:"
                          f"{sorted(diagnosis.params.items())}")
-            if signature in tried_remediations:
-                return False
             try:
                 spec, params = validate_request(diagnosis.request())
             except PolicyViolation as violation:
@@ -1718,6 +1776,11 @@ def run_plan(
                 "root_cause": diagnosis.root_cause,
                 "round": remediation_rounds,
                 "max_rounds": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                "attempt": remediation_rounds,
+                "max_attempts": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                "confidence": diagnosis.confidence,
+                "evidence_lines": evidence_lines,
+                "tried_fixes": list(tried_fixes),
             }
             notify("doctor.fixing", step_id, fixing)
             # Legacy event name the dashboard already renders.
@@ -1759,6 +1822,11 @@ def run_plan(
                     "remediation_id": spec.id,
                     "classification": diagnosis.classification,
                     "round": remediation_rounds,
+                    "max_rounds": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                    "attempt": remediation_rounds,
+                    "max_attempts": _MAX_DOCTOR_ROUNDS_PER_STEP,
+                    "root_cause": diagnosis.root_cause,
+                    "confidence": diagnosis.confidence,
                 })
             # Retry the same step either way: on success it verifies the
             # fix; on failure its fresh evidence is re-classified (the

@@ -111,6 +111,9 @@ KNOWN_SYSTEM_TOOLS: dict[str, str] = {
     "make": "tool_build",
     "gcc": "tool_build",
     "g++": "tool_build",
+    "pnpm": "pkgmgr_pnpm", "yarn": "pkgmgr_yarn", "bun": "pkgmgr_bun",
+    "corepack": "pkgmgr_corepack", "poetry": "pkgmgr_poetry",
+    "pipenv": "pkgmgr_pipenv", "uv": "pkgmgr_uv",
     "uvicorn": "tool_uvicorn",
     "gunicorn": "tool_gunicorn",
 }
@@ -144,6 +147,14 @@ class RemediationSpec:
     # install_mode | package (allowlisted Python distribution)
     params: dict[str, str] = field(default_factory=dict)
     builder: Callable[[dict[str, Any], dict[str, Any]], str] | None = None
+
+
+def _ensure_package_manager(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    try:
+        from .package_managers import ensure_manager_command
+    except ImportError:
+        from package_managers import ensure_manager_command
+    return ensure_manager_command(params["manager"])
 
 
 def _install_tool_command(params: dict[str, Any], plan: dict[str, Any]) -> str:
@@ -1257,6 +1268,11 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
     for spec in (
         RemediationSpec("INSTALL_SYSTEM_TOOL", "Install a known system tool from distribution packages",
                         True, {"tool": "tool"}, _install_tool_command),
+        RemediationSpec("ENSURE_PACKAGE_MANAGER",
+                        "Ensure/verify the project package manager via its strategy chain "
+                        "(corepack -> npm global; pip -> poetry/pipenv/uv); deployment "
+                        "falls back to npm/pip if the preferred manager cannot be provided",
+                        True, {"manager": "manager"}, _ensure_package_manager),
         RemediationSpec("REINSTALL_VENV_TOOL", "Reinstall declared dependencies into the release venv",
                         True, {"tool": "tool", "release": "path"}, _reinstall_venv_tool),
         RemediationSpec("REPAIR_PERMISSIONS", "Create/repair the deployment directory and service ownership",
@@ -1391,6 +1407,14 @@ def _validate_param(kind: str, name: str, value: Any) -> Any:
                     return distribution
         raise PolicyViolation(
             f"parameter '{name}' is not an allowlisted Python package: {value!r}")
+    if kind == "manager":
+        try:
+            from .package_managers import ALL_MANAGERS
+        except ImportError:
+            from package_managers import ALL_MANAGERS
+        if not isinstance(value, str) or value not in ALL_MANAGERS or value in {"unknown", "none"}:
+            raise PolicyViolation(f"parameter '{name}' is not an approved package manager: {value!r}")
+        return value
     if kind == "install_mode":
         if value not in INSTALL_REPAIR_MODES:
             raise PolicyViolation(f"parameter '{name}' is not an approved install mode: {value!r}")
@@ -1910,19 +1934,40 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                                      "in the same run."))
 
     # ── Missing package manager (auto-provision, never escalate) ──
-    if "missing_package_manager" in low or "missing package manager" in low or "package manager" in low and ("not found" in low or "unknown" in low):
-        # Default tool by runtime hints in plan detection
+    _manager_match = re.search(
+        r"\b(pnpm|yarn|bun|corepack|poetry|pipenv|uv|npm|pip3?|composer|bundle|cargo|mvn|gradle)"
+        r"(?::|\s+is)?\s*(?:command not found|not found|not installed|unavailable|missing)", low)
+    if ("missing_package_manager" in low or "missing package manager" in low
+            or "package manager" in low and ("not found" in low or "unknown" in low
+                                             or "not detected" in low or "unavailable" in low)
+            or _manager_match
+            or "corepack is unavailable" in low or "yarn/corepack is unavailable" in low
+            or "pnpm/corepack is unavailable" in low):
         det = plan.get("detection") or {}
-        runtime = str(det.get("runtime") or "").lower()
-        tool = "npm" if "node" in runtime else "pip" if "python" in runtime else "npm"
-        if tool not in KNOWN_SYSTEM_TOOLS:
-            tool = "npm"
-        return diag("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL", {"tool": tool},
-                    root_cause=("The package manager for this project was not detected/installed; "
-                                "LaunchForge provisions the default package manager automatically."),
-                    signature="missing-package-manager",
-                    next_action=("AI Doctor installs/ensures the package manager from distribution "
-                                 "packages, verifies it, and continues in the same run; "
+        try:
+            from .package_managers import normalize_manager
+        except ImportError:
+            from package_managers import normalize_manager
+        manager = (_manager_match.group(1) if _manager_match else
+                   normalize_manager(str(det.get("package_manager") or ""),
+                                     str(det.get("runtime") or "")))
+        if manager == "pip3":
+            manager = "pip"
+        if manager == "bundle":
+            manager = "bundler"
+        if manager == "mvn":
+            manager = "maven"
+        if manager in {"unknown", "none"}:
+            manager = "npm"
+        return diag("RUNTIME", "INFRA", 0.95, "ENSURE_PACKAGE_MANAGER",
+                    {"manager": manager},
+                    root_cause=(f"The package manager '{manager}' for this project was not "
+                                "detected or is not installed on the server; LaunchForge "
+                                "ensures it via its strategy chain (corepack/npm-global or "
+                                "pip) and falls back to npm/pip if needed."),
+                    signature=f"missing-package-manager:{manager}",
+                    next_action=("AI Doctor ensures the package manager automatically, "
+                                 "verifies it, and continues in the same run; "
                                  "no manual action is needed."))
 
     # ── systemd exec / identity / namespace / chdir (journal signatures) ──

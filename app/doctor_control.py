@@ -168,6 +168,29 @@ def _apply_approved_remediation(db, job_id: str, remediation_id: str,
             session.close()
         diagnosis = classify_failure(
             step_id, diagnostics_text(failure_text, sections), record.plan)
+    if (diagnosis is None or diagnosis.remediation_id != remediation_id) and remediation_id in {
+            "ENSURE_PACKAGE_MANAGER", "INSTALL_SYSTEM_TOOL"}:
+        # Package-manager gate: derive from the plan's detection (lockfile
+        # manager or runtime default) instead of deadlocking on evidence
+        # text that may not contain the classification phrase.
+        from .command_policy import Diagnosis as _Diag
+        from .package_managers import normalize_manager as _norm
+        _det = (record.plan or {}).get("detection") or {}
+        _manager = _norm(str(_det.get("package_manager") or ""),
+                         str(_det.get("runtime") or ""))
+        if _manager in {"unknown", "none"}:
+            _manager = "npm"
+        if remediation_id == "ENSURE_PACKAGE_MANAGER":
+            diagnosis = _Diag("RUNTIME", "INFRA", 0.95, "ENSURE_PACKAGE_MANAGER",
+                              {"manager": _manager},
+                              root_cause=f"Ensuring package manager {_manager} via strategy chain.",
+                              signature=f"missing-package-manager:{_manager}")
+        else:
+            _tool = {"pip": "pip", "bundler": "bundle", "maven": "mvn"}.get(_manager, _manager)
+            diagnosis = _Diag("RUNTIME", "INFRA", 0.95, "INSTALL_SYSTEM_TOOL",
+                              {"tool": _tool},
+                              root_cause=f"Installing package manager tool {_tool}.",
+                              signature=f"missing-package-manager:{_manager}")
     if diagnosis is None or diagnosis.remediation_id != remediation_id:
         diagnostics = build_step_diagnostics(
             record.plan, step_id, failure_text, sections)
@@ -187,7 +210,7 @@ def _apply_approved_remediation(db, job_id: str, remediation_id: str,
         return {"succeeded": False, "remediationId": remediation_id,
                 "summary": f"Refused by strict policy: {violation}"}
     timeout = (get_settings().execution_remediation_timeout_seconds
-               if remediation_id in {"INSTALL_SYSTEM_TOOL", "REINSTALL_VENV_TOOL",
+               if remediation_id in {"INSTALL_SYSTEM_TOOL", "ENSURE_PACKAGE_MANAGER", "REINSTALL_VENV_TOOL",
                                      "REINSTALL_PYTHON_DEPENDENCIES",
                                      "REINSTALL_NODE_DEPENDENCIES", "ADD_SWAP"}
                else 180)

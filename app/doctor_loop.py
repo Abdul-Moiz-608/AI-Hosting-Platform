@@ -77,6 +77,8 @@ ERROR_TAXONOMY: tuple[dict[str, str], ...] = (
      "handling": "auto: REPAIR_LAUNCHER strips CRLF, fixes exec bit"},
     {"class": "native-deps", "examples": "node-gyp, gcc missing, psycopg2 build, exec format arch",
      "handling": "auto: install build toolchain; user: wrong-arch committed binary"},
+    {"class": "package-manager", "examples": "pnpm/yarn/poetry not found, manager undetected, corepack unavailable",
+     "handling": "auto: ENSURE_PACKAGE_MANAGER strategy chain (corepack/npm-global/pip), npm/pip install fallback, never escalates"},
     {"class": "dependency-install", "examples": "peer deps, cache corruption, registry 5xx, lockfile drift",
      "handling": "auto: REPAIR_DEPENDENCY_INSTALL modes, in-run retry"},
     {"class": "health-route", "examples": "root 404, health path mismatch, app on wrong port",
@@ -177,8 +179,76 @@ def rank_hypotheses(evidence: Evidence, plan: dict[str, Any],
             )
             hypotheses.append(Hypothesis(llm_diag, llm_diag.confidence - 0.05, "llm"))
 
+    # Fallback strategy chains: one fix failing must not escalate while a
+    # different approved strategy exists for the same root cause.
+    if hypotheses:
+        primary = hypotheses[0].diagnosis
+        for fallback in _fallback_diagnoses(primary, plan):
+            if not any(h.diagnosis.remediation_id == fallback.remediation_id
+                       and h.diagnosis.params == fallback.params for h in hypotheses):
+                hypotheses.append(Hypothesis(
+                    fallback, round(max(0.81, primary.confidence - 0.07), 3),
+                    "fallback-chain"))
     hypotheses.sort(key=lambda h: h.score, reverse=True)
     return hypotheses
+
+
+def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagnosis]:
+    """Alternative approved strategies for the same failure class."""
+    rid, params = primary.remediation_id, dict(primary.params or {})
+    out: list[Diagnosis] = []
+
+    def add(remediation_id: str, new_params: dict[str, Any], note: str) -> None:
+        out.append(Diagnosis(
+            classification=primary.classification, owner=primary.owner,
+            confidence=max(0.81, primary.confidence - 0.05),
+            remediation_id=remediation_id, params=new_params,
+            root_cause=(primary.root_cause or "") + f" Fallback strategy: {note}.",
+            signature=(primary.signature or "unknown") + ":fallback:" + remediation_id.lower(),
+            next_action=primary.next_action))
+
+    det = plan.get("detection") or {}
+    resources = plan.get("resources") or {}
+    release = str(resources.get("release_directory") or "")
+    if rid == "ENSURE_PACKAGE_MANAGER":
+        manager = str(params.get("manager") or "npm")
+        if manager in {"pnpm", "yarn", "bun", "corepack"}:
+            add("ENSURE_PACKAGE_MANAGER", {"manager": "npm"},
+                "ensure npm and install with the npm fallback")
+            if release:
+                add("REPAIR_DEPENDENCY_INSTALL",
+                    {"release": release, "mode": "lockfile-fallback"},
+                    "arm lockfile-fallback install mode")
+        elif manager in {"poetry", "pipenv", "uv"}:
+            add("ENSURE_PACKAGE_MANAGER", {"manager": "pip"},
+                "ensure pip and install into the venv")
+    elif rid == "INSTALL_SYSTEM_TOOL":
+        tool = str(params.get("tool") or "")
+        if tool in {"pnpm", "yarn", "bun", "corepack", "poetry", "pipenv", "uv", "npm", "pip"}:
+            add("ENSURE_PACKAGE_MANAGER",
+                {"manager": "pip" if tool == "pip" else tool},
+                "package-manager strategy chain instead of distribution package")
+    elif rid == "REPAIR_DEPENDENCY_INSTALL" and release:
+        for mode in ("legacy-peer-deps", "clean-cache", "registry-retry",
+                     "lockfile-fallback", "low-memory"):
+            if mode != params.get("mode"):
+                add("REPAIR_DEPENDENCY_INSTALL", {"release": release, "mode": mode},
+                    f"install repair mode {mode}")
+    elif rid in {"RESTART_OWNED_SERVICE", "RESET_FAILED_SERVICE"}:
+        service = str(params.get("service") or resources.get("service_name") or "")
+        slug = str(resources.get("app_slug") or resources.get("slug") or "")
+        if service and release and slug:
+            add("REINSTALL_SERVICE_UNIT",
+                {"release": release, "service": service, "slug": slug},
+                "reinstall the generated unit, then restart")
+    elif rid in {"REPAIR_CADDY_CONFIG", "REPAIR_NGINX_CONFIG"}:
+        add("RELOAD_PROXY", {}, "reload the managed proxy")
+    elif rid == "REPAIR_ENTRYPOINT":
+        service = str(params.get("service") or resources.get("service_name") or "")
+        if service:
+            add("RESET_FAILED_SERVICE", {"service": service},
+                "clear failed state and restart after entrypoint repair")
+    return out
 
 
 def best_diagnosis(evidence: Evidence, plan: dict[str, Any],

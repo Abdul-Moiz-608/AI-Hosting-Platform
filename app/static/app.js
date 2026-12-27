@@ -169,7 +169,7 @@ function diagList(value) {
   return items.map(item => {
     if (typeof item === 'string') return item.trim();
     if (item && typeof item === 'object') {
-      const main = diagText(item.description, item.action, item.message, item.name, item.fix, item.id);
+      const main = diagText(item.description, item.action, item.message, item.name, item.fix, item.remediation_id, item.remediationId, item.id);
       const result = diagText(item.result, item.outcome, item.status);
       return main && result && !main.includes(result) ? `${main} — ${result}` : main;
     }
@@ -207,6 +207,11 @@ function extractDiagnostics(...sources) {
     mode: diagText(merged.doctor_mode, merged.doctorMode, merged.diagnosis_mode, merged.mode),
     provider: diagText(merged.llm_provider, merged.provider_name, merged.provider, merged.model),
     exitCode: merged.exit_code ?? merged.exitCode ?? merged.returncode ?? null,
+    confidence: (typeof merged.confidence === 'number') ? merged.confidence : null,
+    evidenceLines: [
+      ...diagList(merged.evidence_lines), ...diagList(merged.evidenceLines),
+      ...diagList(merged.root_cause_lines), ...diagList(merged.rootCauseLines),
+    ].slice(0, 3),
   };
   diag.hasAny = Boolean(diag.rootCause || diag.classification || diag.journal ||
     diag.triedFixes.length || diag.nextAction || diag.summary || diag.escalationReason);
@@ -261,6 +266,14 @@ function diagnosticsHtml(diag, { journalOpen = false } = {}) {
   if (diag.classification) {
     parts.push(`<div class="diag-row"><span class="diag-label">Classification</span>` +
       `<span class="diag-chip">${escapeHtml(diag.classification.replaceAll('_', ' '))}</span></div>`);
+  }
+  if (diag.confidence !== null && diag.confidence !== undefined) {
+    parts.push(`<div class="diag-row"><span class="diag-label">Doctor confidence</span>` +
+      `<span class="diag-chip">${Math.round(diag.confidence * 100)}%</span></div>`);
+  }
+  if (diag.evidenceLines?.length) {
+    parts.push(`<div class="diag-block"><span class="diag-label">Evidence</span><ul class="diag-list">` +
+      diag.evidenceLines.map(line => `<li>${escapeHtml(line)}</li>`).join('') + '</ul></div>');
   }
   if (diag.summary && diag.summary !== diag.rootCause) {
     parts.push(`<p class="diag-summary">${escapeHtml(diag.summary)}</p>`);
@@ -2912,7 +2925,7 @@ function doctorRepairInfoFrom(source, fallbackMessage = '') {
     typeof merged.remediation === 'string' ? merged.remediation : '',
     typeof merged.fix === 'string' ? merged.fix : '',
   );
-  const attemptNo = merged.attempt ?? merged.attempt_number ?? merged.attemptNumber ?? merged.round;
+  const attemptNo = merged.attempt ?? merged.attempt_number ?? merged.attemptNumber ?? merged.round ?? merged.rounds;
   const attemptMax = merged.max_attempts ?? merged.maxAttempts ?? merged.max_rounds;
   return {
     rootCause: diag.rootCause || '',
@@ -3025,7 +3038,12 @@ function showDoctorRepair(phase, info = {}) {
     const rootWrap = document.querySelector('#doctor-repair-root-wrap');
     rootWrap.classList.toggle('d-none', !doctorRepair.rootCause);
     if (doctorRepair.rootCause) {
-      document.querySelector('#doctor-repair-root-cause').textContent = doctorRepair.rootCause;
+      const conf = info.diag?.confidence;
+      const ev = info.diag?.evidenceLines?.[0];
+      document.querySelector('#doctor-repair-root-cause').textContent =
+        doctorRepair.rootCause +
+        (conf !== null && conf !== undefined ? ` (confidence ${Math.round(conf * 100)}%)` : '') +
+        (ev ? ` Evidence: ${ev}` : '');
     }
     const fixWrap = document.querySelector('#doctor-repair-fix-wrap');
     fixWrap.classList.toggle('d-none', !doctorRepair.fix);
@@ -3625,6 +3643,15 @@ function applyEvent(event) {
       }
       break;
     }
+    case 'doctor.diagnosing':
+    case 'doctor.audit':
+    case 'step.diagnostics': {
+      const info = doctorRepairInfoFrom(event, event.message);
+      if (event.type === 'doctor.diagnosing' || doctorRepair.active) {
+        showDoctorRepair('fixing', { ...info, stepId: event.step_id || info.stepId });
+      }
+      break;
+    }
     case 'doctor.fixing':
     case 'doctor.repairing':
     case 'doctor.repair.start':
@@ -3899,7 +3926,7 @@ function subscribeRun(runId) {
    'validation.remediation.start', 'validation.remediation.end',
    'execution.start', 'step.start', 'step.retry', 'step.end',
    'doctor.status', 'doctor.result', 'doctor.fixing', 'doctor.verifying', 'doctor.fixed',
-   'doctor.escalated', 'doctor.failed', 'doctor.diagnosing', 'doctor.repairing',
+   'doctor.escalated', 'doctor.failed', 'doctor.diagnosing', 'doctor.audit', 'step.diagnostics', 'doctor.repairing',
    'doctor.recovered', 'doctor.retrying', 'doctor.repair.start', 'doctor.repair.end',
    'done', 'error', 'blocked',
   ].forEach(name => execStream.addEventListener(name, handle));

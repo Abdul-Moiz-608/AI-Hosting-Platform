@@ -182,6 +182,23 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
                 "python3 -m ensurepip --upgrade >/dev/null 2>&1 || true"
             )
 
+    # Package-manager strategy chains (corepack -> npm global; pip -> tool).
+    # Failure here is non-fatal: generated install commands fall back to
+    # npm/pip, so deployment never dies on the preferred manager.
+    try:
+        from .package_managers import ensure_manager_command
+    except ImportError:
+        from package_managers import ensure_manager_command
+    for key in keys:
+        if key.startswith("pkgmgr_") and key not in {"pkgmgr_npm", "pkgmgr_pip3", "pkgmgr_python3"}:
+            manager = key.removeprefix("pkgmgr_")
+            try:
+                parts.append(ensure_manager_command(manager) + " || echo "
+                             f"'[launchforge] AI Doctor: {manager} unavailable; "
+                             "install will fall back automatically'")
+            except ValueError:
+                pass
+
     if "tool_caddy" in keys:
         parts.append(_CADDY_INSTALL.strip())
 
@@ -234,7 +251,7 @@ def scan_and_remediate(
     """
     settings = get_settings()
     rounds = max_rounds if max_rounds is not None else settings.execution_remediation_max_rounds
-    rounds = max(0, min(rounds, 2))  # hard bound: never loop on a broken host
+    rounds = max(0, min(rounds, 3))  # hard bound: never loop on a broken host
     emit = on_event or (lambda *_args: None)
 
     report = scan_fn(session, plan, server_id)
@@ -401,7 +418,9 @@ def install_capability_command(keys: list[str], plan: dict[str, Any]) -> str:
     a provisionable runtime) produce a command; anything else raises, so an
     unregistered tool can never become an ad-hoc install.
     """
-    known = [k for k in keys if k in _PACKAGES or k == "tool_caddy" or k in _RUNTIME_KEYS]
+    known = [k for k in keys if k in _PACKAGES or k == "tool_caddy" or k in _RUNTIME_KEYS
+             or k in {"pkgmgr_pnpm", "pkgmgr_yarn", "pkgmgr_bun", "pkgmgr_corepack",
+                      "pkgmgr_poetry", "pkgmgr_pipenv", "pkgmgr_uv"}]
     if len(known) != len(keys) or not keys:
         raise ValueError(f"no fixed package set registered for: {sorted(set(keys) - set(known))}")
     checks = [

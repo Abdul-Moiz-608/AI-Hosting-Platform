@@ -320,8 +320,8 @@ def test_repair_rounds_bounded_per_step():
     session = FakeSession(journals, fixes_needed=99)
     report, events = run_steps(session, ("VERIFY_HEALTH",))
     assert report.outcome is CheckOutcome.FAIL
-    assert len(session.fix_commands) == 3  # bounded, never loops forever
-    assert sum(1 for k, _, _ in events if k == "doctor.fixing") == 3
+    assert len(session.fix_commands) == 5  # pro budget: bounded, never loops forever
+    assert sum(1 for k, _, _ in events if k == "doctor.fixing") == 5
     assert report.steps[0].diagnostics is not None  # panel, not bare failure
 
 

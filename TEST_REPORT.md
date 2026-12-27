@@ -777,3 +777,27 @@ Pinggy free tier now uses explicit `free@a.pinggy.io` with BatchMode/password-au
   loop); live E2E root-main/src-app/backend-server FastAPI layouts HTTP 200;
   legacy wrong-entrypoint unit self-repaired via REPAIR_ENTRYPOINT template
   and launcher served HTTP 200. Suites: 511 Python + 80 Doctor passing.
+
+## Doctor pro: package-manager intelligence + escalation discipline (2026-12-27)
+
+- Root cause: undetected package manager (lockfile in subdirectory / no
+  lockfile / pyproject-only) deadlocked the Doctor gate
+  (MISSING_PACKAGE_MANAGER -> remediation refused/failed -> escalated,
+  4 transparency events).
+- Detection (`app/package_managers.py`): lockfiles/manifests in root and
+  subdirectories, `packageManager` pin, pyproject tool tables; no lockfile
+  defaults by runtime — never "unknown" for a known runtime. TS audit no
+  longer flags a defaultable manager.
+- Ensure/fallback: `ENSURE_PACKAGE_MANAGER` approved remediation with
+  strategy chains (pnpm/yarn: corepack -> npm-global -> npm install fallback
+  `--package-lock=false`; bun -> npm; poetry/pipenv/uv -> pip venv).
+  Capability checks for preferred managers are non-blocking warnings with
+  auto-fix; generated Node/Python install commands carry the same chain.
+- Escalation discipline: ranked hypotheses include fallback strategies;
+  Doctor tries every strategy (5 rounds/step, 12/run), emits
+  `doctor.diagnosing` (found/confidence/evidence/attempt n/m) and
+  `doctor.escalated` with tried-fix report; frontend renders confidence,
+  evidence lines, and What the Doctor tried (key-mismatch bug fixed).
+- Proof: 521 Python + 80 Doctor tests passing (10 new). E2E installs with
+  no pnpm/yarn/corepack preinstalled: pnpm, yarn, no-lockfile, monorepo
+  subdir all HTTP 200; poetry install exit 0.

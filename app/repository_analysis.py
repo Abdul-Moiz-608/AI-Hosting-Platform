@@ -28,6 +28,7 @@ try:
         best_entrypoint, is_assumed_default_start, start_command_for,
     )
     from .env_schema import classify as classify_environment, discover_environment_schema
+    from .package_managers import detect_package_manager, normalize_manager
     from .runtime_requirements import detect_runtime_requirements
 except ImportError:
     from config import get_settings
@@ -35,6 +36,7 @@ except ImportError:
         best_entrypoint, is_assumed_default_start, start_command_for,
     )
     from env_schema import classify as classify_environment, discover_environment_schema
+    from package_managers import detect_package_manager, normalize_manager
     from runtime_requirements import detect_runtime_requirements
 
 logger = logging.getLogger(__name__)
@@ -167,9 +169,11 @@ def _load_manifests(root: Path) -> tuple[dict[str, str], str, list[str]]:
     total = 0
     manifests: dict[str, str] = {}
     selected_names = {
-        "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "pyproject.toml",
-        "requirements.txt", "Pipfile", "poetry.lock", "composer.json", "Cargo.toml", "go.mod",
-        "Gemfile", "pom.xml", "build.gradle", "Dockerfile", "docker-compose.yml", "docker-compose.yaml",
+        "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock",
+        "pyproject.toml", "requirements.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock",
+        "composer.json", "composer.lock", "Cargo.toml", "Cargo.lock", "go.mod",
+        "Gemfile", "Gemfile.lock", "pom.xml", "build.gradle", "build.gradle.kts",
+        "Dockerfile", "docker-compose.yml", "docker-compose.yaml",
         "Procfile", "README", "README.md", "README.rst", "README.txt",
     }
     for path in files:
@@ -306,30 +310,13 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
     elif "index.html" in [p.name for p in files]:
         framework, language, runtime, port = "Static HTML", "HTML", "static", 8080
 
-    if "pnpm-lock.yaml" in manifests:
-        package_manager = "pnpm"
-    elif "yarn.lock" in manifests:
-        package_manager = "yarn"
-    elif "package-lock.json" in manifests or "package.json" in manifests:
-        # No lockfile still means npm installs the dependencies; reporting
-        # "unknown" hid the npm requirement from the capability scan.
-        package_manager = "npm"
-    elif "poetry.lock" in manifests:
-        package_manager = "poetry"
-    elif "Pipfile" in manifests:
-        package_manager = "pipenv"
-    elif "requirements.txt" in manifests:
-        package_manager = "pip"
-    elif "composer.json" in manifests:
-        package_manager = "composer"
-    elif "Cargo.toml" in manifests:
-        package_manager = "cargo"
-    elif "go.mod" in manifests:
-        package_manager = "go"
-    elif "Gemfile" in manifests:
-        package_manager = "bundler"
-    elif runtime == "static":
-        package_manager = "none"
+    # Package-manager intelligence: lockfiles/manifests in root AND
+    # subdirectories (monorepo), packageManager pin, pyproject tables;
+    # no lockfile defaults by runtime — never "unknown" for a known runtime,
+    # which previously deadlocked the Doctor gate (MISSING_PACKAGE_MANAGER).
+    _pm = detect_package_manager(
+        [path.relative_to(root).as_posix() for path in files], manifests, runtime)
+    package_manager = _pm["manager"]
 
     build_cmd = str(scripts.get("build")) if scripts.get("build") else None
     start_cmd = str(scripts.get("start")) if scripts.get("start") else None
@@ -352,7 +339,7 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
     if monorepo or conflicts:
         confidence = min(confidence, 0.65)
     detection = Detection(runtime=runtime, framework=framework, language=language, package_manager=package_manager, build_cmd=build_cmd, start_cmd=start_cmd, port=port, services=services, env_vars_required=env_vars, confidence=confidence)
-    context = {"tree": tree, "manifests": manifests, "readme": manifests.get("README", ""), "monorepo": monorepo, "conflicts": conflicts, "needs_llm": confidence < CONFIDENCE_THRESHOLD or monorepo or conflicts or manifest_count == 0 or framework == "unknown"}
+    context = {"tree": tree, "manifests": manifests, "readme": manifests.get("README", ""), "monorepo": monorepo, "conflicts": conflicts, "package_manager_evidence": _pm["evidence"], "package_manager_directory": _pm["directory"], "needs_llm": confidence < CONFIDENCE_THRESHOLD or monorepo or conflicts or manifest_count == 0 or framework == "unknown"}
     return detection, context
 
 
@@ -683,6 +670,23 @@ def _apply_deterministic_findings(detection: Detection, root: Path) -> Detection
     """
     settings = get_settings()
     payload = detection.model_dump()
+    # Package manager is deterministic (lockfiles/defaults), never LLM-guessed
+    # and never "unknown" for a known runtime.
+    try:
+        _manifests, _tree, _files = _load_manifests(root)
+        _pm = detect_package_manager(
+            [f.relative_to(root).as_posix() for f in _files], _manifests,
+            str(payload.get("runtime") or ""))
+        if _pm["manager"] != "unknown":
+            payload["package_manager"] = _pm["manager"]
+        else:
+            payload["package_manager"] = normalize_manager(
+                str(payload.get("package_manager") or ""),
+                str(payload.get("runtime") or ""))
+    except Exception:
+        payload["package_manager"] = normalize_manager(
+            str(payload.get("package_manager") or ""),
+            str(payload.get("runtime") or ""))
     try:
         payload["health_path"] = detect_health_path(root)
         payload["routes"] = detect_routes(root)

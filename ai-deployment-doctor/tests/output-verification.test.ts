@@ -380,7 +380,7 @@ test("OUTPUT: authorizeAction rejects foreign resource IDs", () => {
 // ═══════════════════════════════════════════════════════════════
 
 test("OUTPUT: all remediation IDs are registered and structurally valid", () => {
-  assert.equal(REMEDIATION_REGISTRY.size, 43, "must have exactly 43 registered remediations");
+  assert.equal(REMEDIATION_REGISTRY.size, 44, "must have exactly 44 registered remediations");
   for (const [id, def] of REMEDIATION_REGISTRY) {
     assert.equal(def.id, id, `remediation ${id} id must match key`);
     assert.ok(typeof def.title === "string" && def.title.length > 0, `${id} must have title`);
@@ -413,7 +413,7 @@ test("OUTPUT: getRemediation returns undefined for unknown IDs", () => {
 });
 
 test("OUTPUT: APPROVED_REMEDIATION_IDS contains all IDs", () => {
-  assert.equal(APPROVED_REMEDIATION_IDS.length, 43);
+  assert.equal(APPROVED_REMEDIATION_IDS.length, 44);
   assert.ok(APPROVED_REMEDIATION_IDS.includes("VERIFY_RUNTIME_REQUIREMENT"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("RESTART_OWNED_SERVICE"));
   assert.ok(APPROVED_REMEDIATION_IDS.includes("COLLECT_PORT_HEALTH_EVIDENCE"));
