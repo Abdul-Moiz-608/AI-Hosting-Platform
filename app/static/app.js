@@ -3084,6 +3084,15 @@ function syncDoctorRepairFromRun(run) {
 
 function resetExecutionView({ preserveLog = false } = {}) {
   clearDoctorRepairState();
+  latestRunStatus = null;
+  document.querySelector('#live-card')?.classList.add('d-none');
+  document.querySelector('#doctor-diagnostics')?.classList.add('d-none');
+  const doctorReport = document.querySelector('#doctor-report');
+  if (doctorReport) doctorReport.innerHTML = '';
+  const blockedTitle = document.querySelector('#exec-blocked-title');
+  if (blockedTitle) blockedTitle.textContent = '';
+  const blockedMsg = document.querySelector('#exec-blocked-message');
+  if (blockedMsg) blockedMsg.textContent = '';
   STAGE_ORDER.forEach(stage => setStage(stage, null, 'Waiting'));
   document.querySelector('#exec-blocked').classList.add('d-none');
   document.querySelector('#exec-blocked-list').innerHTML = '';
@@ -3136,6 +3145,8 @@ function setRunStatus(status) {
 
 /* ── Blocked gate: the actionable reason, never just "failed" ── */
 function renderBlocked(title, message, items, diagnostics) {
+  if (latestRunStatus === 'SUCCEEDED') return;
+  document.querySelector('#live-card')?.classList.add('d-none');
   const host = document.querySelector('#exec-blocked');
   const diag = diagnostics?.hasAny !== undefined ? diagnostics : extractDiagnostics(diagnostics);
   document.querySelector('#exec-blocked-title').textContent = title;
