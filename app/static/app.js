@@ -977,36 +977,90 @@ let loadServersInFlight = false;
 let loadServersLastErrorAt = 0;
 let knownServerHosts = []; // from GET /api/servers, for the IP-history dropdown
 
-/* ── Multi-project dashboard: isolated projects, per-project controls ── */
+/* ── Multi-project dashboard: verified-live deployed vs history ──
+   Deployed = latest run succeeded on a connected server AND its URL
+   just answered the health probe; only those cards get a green live
+   link. Failed/stale attempts are history: status + reason, no link. */
 async function loadProjects() {
   const list = document.querySelector('#project-list');
+  const historyList = document.querySelector('#history-list');
   if (!list) return;
   try {
-    const res = await fetchWithTimeout('/api/projects', {}, 15000);
-    const projects = await res.json().catch(() => []);
-    if (!res.ok || !Array.isArray(projects) || !projects.length) {
-      list.innerHTML = '<p class="dash-empty">No projects deployed yet. Deploy a repository and it appears here with its own port and live link.</p>';
-      return;
-    }
-    list.innerHTML = projects.map(pr => `
+    const res = await fetchWithTimeout('/api/projects?verify=true', {}, 30000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(apiErrorMessage(data, 'Could not load projects.'));
+    const deployed = Array.isArray(data.deployed) ? data.deployed : [];
+    const history = Array.isArray(data.history) ? data.history : [];
+    list.innerHTML = deployed.length ? deployed.map(pr => `
       <article class="server-card">
         <div class="server-name">${escapeHtml(pr.name)}</div>
         <div class="server-host">${escapeHtml(pr.repository_url || '')}</div>
         <div class="server-facts">
           <span class="fact-chip">Server · ${escapeHtml(pr.server_host || '—')}</span>
           <span class="fact-chip">Port · ${pr.port || '—'}</span>
-          <span class="fact-chip">Status · ${escapeHtml(pr.status || '—')}</span>
+          <span class="fact-chip">Health · ${pr.is_live ? 'Live ✓' : 'Not responding'}</span>
         </div>
-        ${pr.live_url ? `<div class="server-live-link"><span class="live-dot"></span><a href="${escapeHtml(pr.live_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(pr.live_url)}</a></div>` : ''}
+        ${pr.is_live && pr.live_url ? `<div class="server-live-link"><span class="live-dot"></span><a href="${escapeHtml(pr.live_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(pr.live_url)}</a></div>`
+          : `<p class="dash-empty">${escapeHtml(pr.history_reason || 'Not verified live right now — no live link shown.')}</p>`}
         <div class="server-card-actions">
           ${['start','stop','restart','logs','health'].map(a =>
             `<button class="button button-ghost button-sm" type="button" data-project-action="${a}" data-project-id="${escapeHtml(pr.id)}"><span>${a[0].toUpperCase()+a.slice(1)}</span></button>`).join('')}
           <button class="button button-ghost button-sm server-action-danger" type="button" data-project-action="delete" data-project-id="${escapeHtml(pr.id)}"><span>Delete</span></button>
         </div>
-      </article>`).join('');
-  } catch (e) { list.innerHTML = `<p class="dash-empty">Could not load projects: ${escapeHtml(e.message)}</p>`; }
+      </article>`).join('')
+      : '<p class="dash-empty">No verified live projects yet. Only a project you explicitly select and deploy appears here, after its live URL is verified.</p>';
+    if (historyList) {
+      historyList.innerHTML = history.length ? history.map(pr => `
+        <article class="server-card is-history">
+          <div class="server-name">${escapeHtml(pr.name)}</div>
+          <div class="server-host">${escapeHtml(pr.repository_url || '')}</div>
+          <div class="server-facts">
+            <span class="fact-chip">Server · ${escapeHtml(pr.server_host || '—')}</span>
+            <span class="fact-chip">Port · ${pr.port || '—'}</span>
+            <span class="fact-chip">Status · ${escapeHtml(pr.status || '—')} — not live</span>
+          </div>
+          <p class="dash-empty">${escapeHtml(pr.history_reason || pr.reason || 'Not deployed.')}</p>
+          <div class="server-card-actions">
+            <button class="button button-ghost button-sm server-action-danger" type="button" data-history-delete="${escapeHtml(pr.run_id)}"><span>Delete entry</span></button>
+          </div>
+        </article>`).join('')
+        : '<p class="dash-empty">No failed or stale deployment attempts.</p>';
+    }
+  } catch (e) {
+    list.innerHTML = `<p class="dash-empty">Could not load projects: ${escapeHtml(e.message)}</p>`;
+    if (historyList) historyList.innerHTML = '';
+  }
 }
+document.querySelector('#projects-refresh')?.addEventListener('click', loadProjects);
+document.querySelector('#history-clear-failed')?.addEventListener('click', async (event) => {
+  if (!confirm('Delete all failed/blocked/cancelled history entries? Live projects are not touched.')) return;
+  const btn = event.currentTarget; btn.disabled = true;
+  try {
+    const res = await fetchWithTimeout('/api/projects/history/clear-failed',
+      { method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({confirm: true}) }, 30000);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(apiErrorMessage(data, 'Could not clear history.'));
+    showToast(`Cleared ${data.deleted || 0} failed history entr${data.deleted === 1 ? 'y' : 'ies'}`, 'trash-2');
+    loadProjects();
+  } catch (e) { alert(e.message); } finally { btn.disabled = false; }
+});
 document.addEventListener('click', async (event) => {
+  const historyBtn = event.target.closest('[data-history-delete]');
+  if (historyBtn) {
+    if (!confirm('Delete this history entry? Nothing on any server is touched.')) return;
+    historyBtn.disabled = true;
+    try {
+      const res = await fetchWithTimeout(
+        `/api/projects/history/${encodeURIComponent(historyBtn.dataset.historyDelete)}/delete`,
+        { method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({confirm: true}) }, 30000);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiErrorMessage(data, 'Could not delete history entry.'));
+      loadProjects();
+    } catch (e) { alert(e.message); } finally { historyBtn.disabled = false; }
+    return;
+  }
   const btn = event.target.closest('[data-project-action]');
   if (!btn) return;
   const action = btn.dataset.projectAction, id = btn.dataset.projectId;
@@ -1052,6 +1106,7 @@ async function loadServers() {
   syncBootstrapWithServers(servers);
   // Registered hosts feed the IP-history dropdown (host strings only).
   knownServerHosts = servers.map(s => String(s.host || '').trim()).filter(Boolean);
+  populateDeployServers(servers);
   // Same host:port registered more than once — flag it so the user can
   // remove the extra card themselves; nothing is deleted automatically.
   const hostCounts = {};
@@ -1697,10 +1752,53 @@ document.querySelectorAll('.copy').forEach(button => {
    DEPLOY PAGE — Repository validation & deployment
    (Original logic — preserved exactly)
 ═══════════════════════════════════════════════════════════════ */
+/* ── Strict deployment selection: repo + branch + server + confirm ── */
+let deployServers = [];
+let repositoryMetadata = null;
+function populateDeployServers(servers) {
+  deployServers = Array.isArray(servers) ? servers : [];
+  const select = document.querySelector('#deploy-server');
+  if (!select) return;
+  const current = select.value;
+  select.innerHTML = '<option value="">Select a connected server…</option>' +
+    deployServers.map(s => {
+      const status = s.connection_status || s.status;
+      const ready = status === 'READY';
+      return `<option value="${escapeHtml(s.id)}" ${ready ? '' : 'disabled'}>${escapeHtml(s.label || s.host)} · ${escapeHtml(s.host)} · ${escapeHtml(status)}${ready ? '' : ' (not connected)'}</option>`;
+    }).join('');
+  if (current && deployServers.some(s => s.id === current)) select.value = current;
+  updateSelectionSummary();
+}
+function selectedDeployment() {
+  const serverId = document.querySelector('#deploy-server')?.value || '';
+  const server = deployServers.find(s => s.id === serverId) || null;
+  return {
+    repository: repositoryMetadata,
+    branch: (document.querySelector('#deploy-branch')?.value || '').trim(),
+    server,
+    confirmed: Boolean(document.querySelector('#selection-confirmed')?.checked),
+  };
+}
+function updateSelectionSummary() {
+  const box = document.querySelector('#selection-summary');
+  if (!box) return;
+  const sel = selectedDeployment();
+  if (!sel.repository?.url) { box.textContent = ''; return; }
+  box.innerHTML =
+    `<strong>Deployment summary</strong><br>` +
+    `Repository: ${escapeHtml(sel.repository.owner)}/${escapeHtml(sel.repository.repo)}<br>` +
+    `Branch: ${escapeHtml(sel.branch || sel.repository.default_branch || '—')}<br>` +
+    `Target server: ${sel.server ? `${escapeHtml(sel.server.label || sel.server.host)} (${escapeHtml(sel.server.host)})` : 'not selected'}<br>` +
+    `Port: auto-allocated at plan time (existing project port is reused on redeploy). ` +
+    `Only this selected repository will be deployed.`;
+}
+['#deploy-branch', '#deploy-server', '#selection-confirmed'].forEach(sel =>
+  document.querySelector(sel)?.addEventListener('change', updateSelectionSummary));
+document.querySelector('#deploy-branch')?.addEventListener('input', updateSelectionSummary);
+
 const repositoryForm  = document.querySelector('#repository-form');
 const repositoryCard  = document.querySelector('#repository-card');
 const repositoryError = document.querySelector('#repository-error');
-let repositoryMetadata = null;
 
 function repositoryUrlLooksValid(value) {
   return (
@@ -1724,6 +1822,8 @@ repositoryForm.addEventListener('submit', async event => {
   document.querySelector('#deployment-result').classList.add('d-none');
   document.querySelector('#repository-loading').classList.add('d-none');
   repositoryMetadata = null;
+  const confirmBox = document.querySelector('#selection-confirmed');
+  if (confirmBox) confirmBox.checked = false;
   setButtonLoading(button, 'Checking…', true);
 
   try {
@@ -1773,6 +1873,10 @@ repositoryForm.addEventListener('submit', async event => {
       `${data.archived ? 'Archived' : 'Active'} · ${data.empty_repo ? 'Empty repository' : 'Files detected'} · ${data.visibility || 'Public'}`;
 
     repositoryCard.classList.remove('d-none');
+    const branchInput = document.querySelector('#deploy-branch');
+    if (branchInput) branchInput.value = data.default_branch || '';
+    if (!deployServers.length) loadServers().catch(() => {});
+    updateSelectionSummary();
     document.querySelector('#deployment-selection').classList.remove('d-none');
     refreshIcons();
     showToast('Repository connected', 'check-circle-2');
@@ -1990,6 +2094,22 @@ async function startDeployment(strategy, optionButton) {
     showToast('Reconnect the repository before starting a new deployment.', 'circle-alert');
     return;
   }
+  const selection = selectedDeployment();
+  if (!selection.branch) {
+    showToast('Enter the branch to deploy.', 'circle-alert');
+    document.querySelector('#deploy-branch')?.focus();
+    return;
+  }
+  if (!selection.server) {
+    showToast('Select the target server for this deployment.', 'circle-alert');
+    document.querySelector('#deploy-server')?.focus();
+    return;
+  }
+  if (!selection.confirmed) {
+    showToast('Confirm the deployment summary before deploying.', 'circle-alert');
+    document.querySelector('#selection-confirmed')?.focus();
+    return;
+  }
   const result   = document.querySelector('#job-result');
   goWizardStep(2, { unlock: true });
   const progress = document.querySelector('#deployment-progress');
@@ -2008,18 +2128,30 @@ async function startDeployment(strategy, optionButton) {
   renderDeploymentProgress('QUEUED');
 
   try {
-    const response = await fetchWithTimeout('/api/deployment-jobs', {
+    const createJob = (redeployExisting) => fetchWithTimeout('/api/deployment-jobs', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({
         repository_url:      repositoryMetadata.url,
         repository_metadata: repositoryMetadata,
         strategy:            strategy,
+        branch:              selection.branch,
+        server_id:           selection.server.id,
+        confirmed:           true,
+        redeploy_existing:   Boolean(redeployExisting),
       }),
     }, 30000);
-    const data = await response.json().catch(() => ({}));
+    let response = await createJob(false);
+    let data = await response.json().catch(() => ({}));
+    if (!response.ok && data.detail?.code === 'DUPLICATE_PROJECT') {
+      const ok = confirm(`${data.detail.message}\n\nRedeploy the existing project? Cancel stops here — nothing will be deployed.`);
+      if (!ok) throw new Error('Deployment cancelled. Nothing was deployed.');
+      response = await createJob(true);
+      data = await response.json().catch(() => ({}));
+    }
     if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not queue deployment.'));
     rememberDeploymentJob(data.jobId);
+    sessionStorage.setItem('launchforge-target-server-id', selection.server.id);
 
     let finished = false;
     const pollDeadline = Date.now() + 15 * 60 * 1000;
@@ -3882,7 +4014,7 @@ async function startExecution(url, button, loadingText) {
     const response = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
+      body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-target-server-id') || sessionStorage.getItem('launchforge-connected-server-id') || null }),
     }, 60000);
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -3971,7 +4103,7 @@ execPreflightBtn?.addEventListener('click', async () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-connected-server-id') || null }),
+        body: JSON.stringify({ server_id: sessionStorage.getItem('launchforge-target-server-id') || sessionStorage.getItem('launchforge-connected-server-id') || null }),
       },
       240000,
     );

@@ -646,3 +646,25 @@ and the target answering HTTP 200. Suite: 374 Python + 77 Doctor passing.
 - Each project: unique slug dir /opt/launchforge/<slug>, unique never-reassigned host port, unique systemd service/user, own env, own Caddy snippet validated before reload.
 - Dashboard Projects list (name/repo/server/port/status/live link) with per-project Start/Stop/Restart/Logs/Health/Delete (confirm; deletes only that project).
 - Acceptance E2E (real systemd+Caddy): alpha :30266 and beta :30179 both HTTP 200; restart/stop/start/delete beta — alpha stayed 200 with same PID throughout; beta dir removed, alpha untouched. Cleaned up.
+
+## 2026-12-27 Project-list truthfulness + strict repository selection
+- Deployed Projects now lists only latest-per-(server,project) runs that
+  SUCCEEDED on a currently connected server; the green live link shows
+  only after a fresh health probe verifies it (Refresh health re-probes).
+  Failed/blocked/cancelled/superseded/stale-server attempts are a separate
+  Deployment history section: status + reason, never a live link.
+- History cleanup: delete one entry or clear all failed history (both
+  confirmed); succeeded deployments are refused by history deletion.
+- Strict selection: a deployment job is created ONLY from an explicitly
+  selected repository + branch + READY target server with the summary
+  confirmed. Metadata/branch existence are re-verified server-side
+  (client metadata never trusted); empty/archived repos and missing
+  branches are rejected before any job exists; duplicate project on the
+  same server requires an explicit redeploy choice (409 otherwise);
+  execution cannot retarget to a different server than confirmed.
+  Analysis clones exactly the selected branch; transfer pins its commit.
+- Proof: tests/test_project_truth_selection.py (7 tests: seeded
+  succeeded/failed/stale multi-server split, unreachable has no live
+  link, dedupe, selection rejections create nothing, valid selection
+  summary, duplicate gate, history cleanup). Suite: 390 Python +
+  77 Doctor passing; node --check + ID cross-check clean.

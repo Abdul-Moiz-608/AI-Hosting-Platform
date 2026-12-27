@@ -3127,3 +3127,11 @@ body.is-locked .topbar,body.is-locked .site-footer{display:none}
 .live-card-actions{display:flex;gap:10px;flex-wrap:wrap}
 .server-live-link{display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:600;word-break:break-all}
 @media (prefers-reduced-motion:reduce){.live-card{animation:none}}
+
+/* Strict deployment selection + truthful project history */
+.selection-fields{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}
+@media (max-width:640px){.selection-fields{grid-template-columns:1fr}}
+.selection-fields input,.selection-fields select{width:100%;padding:11px 13px;border-radius:12px;border:1px solid var(--border-subtle,rgba(255,255,255,.14));background:rgba(255,255,255,.04);color:inherit}
+.selection-summary{font-size:.85rem;line-height:1.55;opacity:.92;margin:10px 0}
+.selection-confirm{display:flex;gap:10px;align-items:flex-start;margin:10px 0 16px;cursor:pointer;font-size:.9rem}
+.server-card.is-history{opacity:.82}

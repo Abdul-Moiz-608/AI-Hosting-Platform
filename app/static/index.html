@@ -275,9 +275,15 @@
             <span class="server-count-badge" id="server-count">—</span>
           </div>
           <div class="server-list-header" style="margin-top:28px;">
-            <span class="list-label">Deployed projects — each isolated, own port &amp; live link</span>
+            <span class="list-label">Deployed projects — verified live, each isolated with own port &amp; link</span>
+            <button class="button button-ghost button-sm" type="button" id="projects-refresh"><span>Refresh health</span></button>
           </div>
           <div id="project-list" class="server-grid"><p class="dash-empty">Loading projects…</p></div>
+          <div class="server-list-header" style="margin-top:28px;">
+            <span class="list-label">Deployment history — failed or stale attempts, not live</span>
+            <button class="button button-ghost button-sm" type="button" id="history-clear-failed"><span>Clear failed history</span></button>
+          </div>
+          <div id="history-list" class="server-grid"><p class="dash-empty">Loading history…</p></div>
           <pre id="project-output" class="d-none" style="white-space:pre-wrap;max-height:300px;overflow:auto;"></pre>
           <div id="server-list" class="server-grid">
             <div class="skeleton-server glass-card"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div>
@@ -422,6 +428,23 @@
               <p>Select how you want to deploy this repository</p>
             </div>
           </div>
+          <div class="selection-fields">
+            <div class="field-group">
+              <label for="deploy-branch">Branch to deploy</label>
+              <input id="deploy-branch" name="branch" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="main">
+            </div>
+            <div class="field-group">
+              <label for="deploy-server">Target server</label>
+              <select id="deploy-server" name="server_id" required>
+                <option value="">Select a connected server…</option>
+              </select>
+            </div>
+          </div>
+          <div id="selection-summary" class="selection-summary" aria-live="polite"></div>
+          <label class="selection-confirm">
+            <input type="checkbox" id="selection-confirmed">
+            <span>I confirm deploying exactly this repository and branch to this server.</span>
+          </label>
           <div class="deployment-options">
             <button class="deployment-option" data-strategy="native">
               <div class="option-icon"><i data-lucide="server-cog"></i></div>

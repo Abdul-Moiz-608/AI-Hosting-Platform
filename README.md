@@ -152,12 +152,23 @@ older message implying a Kimi key is required, update and hard-refresh.
 
 ## Deploy an application
 
-1. Paste a GitHub repository URL.
-2. LaunchForge detects framework, runtime, package manager, build/start
+1. Paste a GitHub repository URL and validate it.
+2. Select the **branch** and the **target server**, review the deployment
+   summary, and confirm it. Only that selected repository, branch and
+   server will ever be deployed — nothing deploys from history
+   automatically. If the same project already exists on that server,
+   you explicitly choose redeploy or cancel.
+3. LaunchForge detects framework, runtime, package manager, build/start
    commands, port, services, and required environment variables.
-3. Review the plan and fill in required environment values.
-4. Click **Native** deploy.
+4. Review the plan, fill in required environment values, approve, deploy.
 5. Watch live step events, health checks, and the final live URL.
+
+**Deployed projects** (Servers page) lists only projects whose latest
+deployment succeeded on a currently connected server, and shows the
+green live link only after a fresh health probe verifies it. Failed,
+blocked or stale attempts appear separately under **Deployment
+history** with their reason and no live link; history entries can be
+deleted or cleared in bulk (live projects are never touched).
 
 Generated deployment files are created only when missing; existing user files
 are never overwritten.

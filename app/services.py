@@ -58,7 +58,9 @@ def process_deployment_job(job_id: str) -> None:
         db.commit()
         with tempfile.TemporaryDirectory(prefix="repo-analysis-") as temp:
             root = Path(temp) / "repository"
-            commit_sha = shallow_clone(job.repository_url, root, get_settings().analysis_timeout_seconds)
+            selected_branch = (job.repository_metadata or {}).get("selected_branch")
+            commit_sha = shallow_clone(job.repository_url, root, get_settings().analysis_timeout_seconds,
+                                       branch=selected_branch)
             # Part D plans against this checkout. Both reads are bounded and
             # happen here so the repository is never cloned a second time.
             inventory = repository_inventory(root)

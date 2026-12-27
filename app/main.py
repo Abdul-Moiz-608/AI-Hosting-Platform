@@ -22,8 +22,8 @@ import uvicorn
 try:
     from .config import get_settings
     from .database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
-    from .models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
-    from .github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, RepositoryNotFound, RepositoryUrlError, fetch_metadata, parse_repository_url
+    from .models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
+    from .github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, BranchNotFound, RepositoryNotFound, RepositoryUrlError, fetch_branch, fetch_metadata, parse_repository_url
     from .deployment_queue import QueueUnavailable, enqueue_job
     from .deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from .security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
@@ -42,8 +42,8 @@ try:
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
     from database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
-    from models import DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
-    from github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, RepositoryNotFound, RepositoryUrlError, fetch_metadata, parse_repository_url
+    from models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
+    from github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, BranchNotFound, RepositoryNotFound, RepositoryUrlError, fetch_branch, fetch_metadata, parse_repository_url
     from deployment_queue import QueueUnavailable, enqueue_job
     from deployment_planner import DeploymentPlanningError, latest_plan_for_job, latest_plan_for_repository, plan_repository
     from security import LocalVault, generate_ssh_keypair, new_bootstrap_token, token_digest
@@ -422,6 +422,13 @@ class DeploymentRequest(BaseModel):
     repository_metadata: dict | None = None
     # Optional. When omitted the planner keeps its automatic strategy detection.
     strategy: str | None = Field(default=None, max_length=32)
+    # Strict explicit selection: a deployment job is created ONLY for the
+    # repository + branch + target server the user selected and confirmed
+    # in the wizard. Nothing is ever deployed from history automatically.
+    branch: str | None = Field(default=None, max_length=200)
+    server_id: str | None = Field(default=None, max_length=36)
+    confirmed: bool = False
+    redeploy_existing: bool = False
 
 
 class PlanRequest(BaseModel):
@@ -821,31 +828,78 @@ def repository_metadata(payload: RepositoryRequest):
 
 @app.post("/api/deployment-jobs", status_code=202)
 def create_deployment_job(payload: DeploymentRequest, db: Session = Depends(get_db)):
+    """Create a job ONLY from an explicit, confirmed user selection.
+
+    Strict selection contract: the user must have selected this exact
+    repository, branch and target server and confirmed the summary.
+    Metadata and branch existence are re-verified server-side (client
+    metadata is never trusted), the server must be READY, and an
+    existing project for the same repo+server requires an explicit
+    redeploy choice. Nothing from history is ever deployed automatically.
+    """
     try:
         repository = parse_repository_url(payload.repository_url)
     except RepositoryUrlError as exc:
         logger.warning("Rejected invalid GitHub repository URL for deployment")
         raise HTTPException(422, str(exc)) from exc
-
-    # The browser normally sends metadata obtained by the intake endpoint. A
-    # direct caller may omit it; in that case, fetch it before creating a job.
-    metadata = payload.repository_metadata
-    if not metadata:
-        try:
-            
-            metadata = fetch_metadata(repository)
-        except RepositoryNotFound as exc:
-            logger.info("GitHub repository not found during deployment intake")
-            raise HTTPException(404, str(exc)) from exc
-        except GitHubRateLimitError as exc:
-            logger.warning("GitHub API rate limit reached during deployment intake")
-            raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
-        except GitHubTimeoutError as exc:
-            logger.warning("GitHub metadata request timed out during deployment intake")
-            raise HTTPException(504, str(exc)) from exc
-        except GitHubFetchError as exc:
-            logger.warning("GitHub metadata fetch failed during deployment intake")
-            raise HTTPException(502, str(exc)) from exc
+    if not payload.confirmed:
+        raise HTTPException(422, "Confirm the deployment summary (repository, branch and target server) before deploying.")
+    if not payload.server_id:
+        raise HTTPException(422, "Select the target server for this deployment.")
+    server = db.get(Server, payload.server_id)
+    if not server:
+        raise HTTPException(404, "Selected server not found.")
+    if connection_status(server) != "READY":
+        raise HTTPException(409, f"{server.label} ({server.host}) is not connected ({connection_status(server)}). Reconnect it before deploying.")
+    try:
+        metadata = fetch_metadata(repository)
+    except RepositoryNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except GitHubRateLimitError as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
+    except GitHubTimeoutError as exc:
+        raise HTTPException(504, str(exc)) from exc
+    except GitHubFetchError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    if metadata.get("empty_repo"):
+        raise HTTPException(422, "This repository is empty; there is nothing to deploy.")
+    if metadata.get("archived"):
+        raise HTTPException(422, "This repository is archived on GitHub and cannot be deployed.")
+    branch = (payload.branch or metadata.get("default_branch") or "").strip()
+    if not branch:
+        raise HTTPException(422, "Select a branch to deploy.")
+    try:
+        branch_info = fetch_branch(repository, branch)
+    except BranchNotFound as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except GitHubRateLimitError as exc:
+        raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
+    except GitHubFetchError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    # Duplicate project on the same server: explicit redeploy choice only.
+    existing = None
+    for group in list_projects(db, verify=False).values():
+        for project in group:
+            if (project["repository_url"] == repository.normalized_url
+                    and project["server_id"] == server.id):
+                existing = project
+                break
+    if existing and not payload.redeploy_existing:
+        raise HTTPException(409, {
+            "code": "DUPLICATE_PROJECT",
+            "message": (f"{repository.owner}/{repository.repo} already has a project "
+                        f"on {server.host} (port {existing.get('port')}, status "
+                        f"{existing.get('status')}). Confirm redeploying the existing "
+                        "project, or cancel."),
+            "project": {k: existing.get(k) for k in
+                        ("id", "name", "port", "status", "server_host")},
+        })
+    metadata = {**metadata,
+                "selected_branch": branch_info["branch"],
+                "branch_commit_sha": branch_info["commit_sha"],
+                "target_server_id": server.id,
+                "target_server_host": server.host,
+                "selection_confirmed": True}
 
     try:
         duplicate = db.query(DeploymentJob).filter(
@@ -891,7 +945,13 @@ def create_deployment_job(payload: DeploymentRequest, db: Session = Depends(get_
         logger.exception("Could not record enqueue timestamp for job %s", job.id)
         # The job is already in Redis; the worker can still safely use its ID.
         raise HTTPException(503, "The deployment job was queued but could not be finalized.") from exc
-    return {"jobId": job.id, "status": "QUEUED"}
+    return {"jobId": job.id, "status": "QUEUED", "selection": {
+        "repository": f"{repository.owner}/{repository.repo}",
+        "branch": branch_info["branch"],
+        "commit_sha": branch_info["commit_sha"],
+        "server_id": server.id, "server_host": server.host,
+        "existing_port": existing.get("port") if existing else None,
+    }}
 
 
 @app.get("/api/deployment-jobs/{job_id}")
@@ -1302,7 +1362,12 @@ def _start_run(db: Session, job_id: str, server_id: str | None) -> dict:
     if not record.valid:
         raise HTTPException(422, "Resolve the deployment plan errors before executing it.")
 
-    server = _resolve_execution_server(db, server_id)
+    # The target server was explicitly selected at job creation; execution
+    # may not silently retarget to a different server.
+    selected_server_id = (job.repository_metadata or {}).get("target_server_id")
+    if selected_server_id and server_id and server_id != selected_server_id:
+        raise HTTPException(409, "This deployment was confirmed for a different target server. Start a new deployment to change servers.")
+    server = _resolve_execution_server(db, server_id or selected_server_id)
     try:
         run = create_run(db, job, server, record)
     except GateClosed as exc:
@@ -1555,9 +1620,57 @@ def list_servers(db: Session = Depends(get_db)):
 
 
 @app.get("/api/projects")
-def api_list_projects(db: Session = Depends(get_db)):
-    """All deployed projects across servers — each fully isolated."""
-    return list_projects(db)
+def api_list_projects(verify: bool = True, db: Session = Depends(get_db)):
+    """Deployed (verified live) projects + separate deployment history.
+
+    Failed/stale attempts are history only and never carry a live link.
+    ``verify`` probes each candidate live URL right now so the status
+    pill reflects current health, not the last run's outcome.
+    """
+    return list_projects(db, verify=verify)
+
+
+@app.post("/api/projects/history/clear-failed")
+def api_clear_failed_history(payload: dict | None = None,
+                             db: Session = Depends(get_db)):
+    """Delete failed/blocked/cancelled history entries (confirmed only).
+
+    Active/succeeded deployments are never touched by this cleanup.
+    """
+    if not (payload or {}).get("confirm"):
+        raise HTTPException(400, "Clearing failed history requires confirmation.")
+    runs = (db.query(DeploymentRun)
+            .filter(DeploymentRun.status.in_(["FAILED", "BLOCKED", "CANCELLED"]))
+            .all())
+    run_ids = [run.id for run in runs]
+    if run_ids:
+        db.query(DeploymentEvent).filter(
+            DeploymentEvent.run_id.in_(run_ids)).delete(synchronize_session=False)
+        for run in runs:
+            db.delete(run)
+        db.commit()
+    return {"deleted": len(run_ids)}
+
+
+@app.post("/api/projects/history/{run_id}/delete")
+def api_delete_history_entry(run_id: str, payload: dict | None = None,
+                             db: Session = Depends(get_db)):
+    """Delete one history entry (confirmed). Succeeded runs are refused:
+    an active project is deleted only via its project Delete control."""
+    if not (payload or {}).get("confirm"):
+        raise HTTPException(400, "Deleting a history entry requires confirmation.")
+    run = db.get(DeploymentRun, run_id)
+    if not run:
+        raise HTTPException(404, "History entry not found.")
+    if run.status == "SUCCEEDED":
+        raise HTTPException(409, "This is a successful deployment. Delete the project itself from Deployed projects.")
+    if run.status in {"PENDING", "RUNNING"}:
+        raise HTTPException(409, "This deployment is still in progress.")
+    db.query(DeploymentEvent).filter(
+        DeploymentEvent.run_id == run.id).delete(synchronize_session=False)
+    db.delete(run)
+    db.commit()
+    return {"deleted": run_id}
 
 
 @app.post("/api/projects/{project_id}/{action}")

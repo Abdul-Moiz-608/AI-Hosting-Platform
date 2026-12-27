@@ -619,13 +619,18 @@ def analyze_repository_with_source(root: Path) -> tuple[Detection, str]:
     return _apply_deterministic_findings(detection, root), "groq" if use_ai else "rule_engine"
 
 
-def shallow_clone(repository_url: str, destination: Path, timeout_seconds: int) -> str:
+def shallow_clone(repository_url: str, destination: Path, timeout_seconds: int, branch: str | None = None) -> str:
     if not shutil.which("git"):
         raise RepositoryAnalysisError("Git is not installed on the worker.")
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        subprocess.run(["git", "clone", "--depth", "1", "--single-branch", "--no-tags", repository_url, str(destination)], check=True, capture_output=True, text=True, timeout=timeout_seconds, env=env)
+        clone_cmd = ["git", "clone", "--depth", "1", "--single-branch", "--no-tags"]
+        if branch:
+            # Only the branch the user explicitly selected and validated.
+            clone_cmd += ["--branch", branch]
+        clone_cmd += [repository_url, str(destination)]
+        subprocess.run(clone_cmd, check=True, capture_output=True, text=True, timeout=timeout_seconds, env=env)
         result = subprocess.run(["git", "-C", str(destination), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, timeout=10, env=env)
     except subprocess.TimeoutExpired as exc:
         raise AnalysisTimeout("Repository analysis timed out while cloning.") from exc

@@ -45,6 +45,10 @@ class RepositoryNotFound(LookupError):
     pass
 
 
+class BranchNotFound(LookupError):
+    pass
+
+
 class GitHubRateLimitError(RuntimeError):
     pass
 
@@ -175,14 +179,67 @@ def fetch_metadata(repository: RepositoryRef) -> dict:
     return {
         "owner": repository.owner,
         "repo": repository.repo,
+        "description": data.get("description"),
         "language": data.get("language") or "Unknown",
         "stars": int(data.get("stargazers_count") or 0),
+        "forks": int(data.get("forks_count") or 0),
+        "size": int(data.get("size") or 0),
+        "default_branch": data.get("default_branch"),
         "last_commit": data.get("pushed_at") or data.get("updated_at"),
         "visibility": data.get("visibility") or ("private" if data.get("private") else "public"),
         "archived": bool(data.get("archived")),
         "empty_repo": empty_repo,
         "url": repository.normalized_url,
     }
+
+
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
+
+
+def validate_branch_name(branch: str) -> str:
+    """Reject anything that is not a plain git branch name."""
+    branch = str(branch or "").strip()
+    if (not _BRANCH.match(branch) or ".." in branch or branch.endswith("/")
+            or branch.endswith(".lock") or "//" in branch):
+        raise BranchNotFound("Enter a valid branch name, such as main.")
+    return branch
+
+
+def fetch_branch(repository: RepositoryRef, branch: str) -> dict:
+    """Verify the explicitly selected branch exists; return its commit.
+
+    Deployment must never silently fall back to another branch: a
+    missing branch is a hard validation error before any job exists.
+    """
+    branch = validate_branch_name(branch)
+    settings = get_settings()
+    api_url = (f"https://api.github.com/repos/{quote(repository.owner)}/"
+               f"{quote(repository.repo)}/branches/{quote(branch, safe='')}")
+    headers = {"Accept": "application/vnd.github+json",
+               "User-Agent": "AI-Hosting-Platform"}
+    if settings.github_token.strip():
+        headers["Authorization"] = f"Bearer {settings.github_token.strip()}"
+    timeout = max(5, settings.github_timeout_seconds)
+    try:
+        with urlopen(Request(api_url, headers=headers), timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise BranchNotFound(
+                f"Branch '{branch}' does not exist in "
+                f"{repository.owner}/{repository.repo}.") from exc
+        if exc.code == 403 and exc.headers.get("X-RateLimit-Remaining") == "0":
+            raise GitHubRateLimitError(
+                "GitHub API rate limit reached. Try again later or configure GITHUB_TOKEN.") from exc
+        raise GitHubFetchError("GitHub could not verify the selected branch.") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise GitHubFetchError("GitHub could not be reached to verify the branch.") from exc
+    except json.JSONDecodeError as exc:
+        raise GitHubFetchError("GitHub returned an invalid branch response.") from exc
+    sha = ((data.get("commit") or {}).get("sha") or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GitHubFetchError("GitHub returned no commit for the selected branch.")
+    return {"branch": branch, "commit_sha": sha}
 
 
 def _repository_is_empty(repository: RepositoryRef, default_branch: str | None, headers: dict[str, str], timeout: int = 30) -> bool:
