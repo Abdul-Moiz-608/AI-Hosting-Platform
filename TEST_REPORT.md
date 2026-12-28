@@ -825,3 +825,23 @@ from the access log at `LOG_LEVEL=info` (default); POSTs and errors stay
 visible; `LOG_LEVEL=debug` shows everything. Verified with a real local
 start/stop cycle (exit 0, no tracebacks, polling 200s suppressed, 401s
 visible) plus 15 new tests. Suites: 543 Python + 80 Doctor passing.
+
+## 2026-12-28 — Relentless Doctor until verified live link (Caddy loop)
+
+- Generated proxy config is http-only for non-public `*.apps.local` hosts
+  (no ACME/TLS attempt); real domains keep automatic HTTPS.
+- `REPAIR_CADDY_CONFIG` modes validate/minimal/bypass: reads real
+  `caddy validate` output + config as evidence, regenerates minimal
+  known-good config when the generated one is invalid (committed user
+  Caddyfile never rewritten, bypassed instead), validates whole main
+  config before reload, prints `LAUNCHFORGE_FIX_VERIFIED` only after
+  validate+reload. Fallback chain: minimal -> bypass (direct IP:port)
+  -> static-root repair -> `SERVE_STATIC_FALLBACK` (python http.server,
+  HTTP-probe verified) -> proxy reload. ATTACH_PROXY failure after
+  health verification no longer fails deployment (direct live link).
+- Fix labeling: APPLIED until postcondition marker or retried step
+  passes, then FIXED. Budgets 8/step, 20/run. Caddy info JSON
+  (tls.cache.maintenance) excluded from error evidence.
+- Proof: corrupt generated Caddyfile shell E2E with real caddy validate
+  regenerated minimal http-only config and verified; 550 Python +
+  80 Doctor tests passing. His Linode retry remains final proof.

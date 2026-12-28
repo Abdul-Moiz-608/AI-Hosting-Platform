@@ -328,7 +328,8 @@ _ERROR_LINE = re.compile(
     r"status=\d+/|result '|exit-code|core dump|segfault", re.I)
 _HEADER_LINE = re.compile(r"^=+\s.*\s=+$")
 _CONFIG_LINE = re.compile(r"^(ExecStart|WorkingDirectory|Environment|User|Group|Restart|"
-                          r"Description|After|Wants|Type|EnvironmentFile)=")
+                          r"Description|After|Wants|Type|EnvironmentFile|StandardOutput|"
+                          r"StandardError|SyslogIdentifier)=")
 
 # Lines that are evidence *context*, never the exact error. A resource
 # snapshot sits at the end of the combined diagnostics text, so without
@@ -353,6 +354,11 @@ _NON_EVIDENCE_LINE = re.compile(
     r"(?:[dlcbps-][rwxStTs-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\b.*|total\s+\d+)|"
     # LaunchForge's own notices/heartbeats are progress, not errors
     r"\[launchforge\].*|"
+    # Caddy info-level JSON (tls.cache.maintenance etc.) is routine
+    # background noise, never the exact error.
+    r".*\"level\"\s*:\s*\"(?:info|debug)\"|"
+    r".*tls\.cache\.maintenance.*|"
+    r".*started background certificate maintenance.*|"
     r".*\binstall heartbeat\b.*"
     r")$", re.I)
 
@@ -363,7 +369,9 @@ _PREFERRED_ERROR_LINE = re.compile(
     r"npm (?:ERR!|error\b)|gyp ERR!|yarn error\b|pnpm (?:ERR!|error\b)|"
     r"^\s*ERROR[:\s]|pip.*\bERROR\b|"
     r"out of memory|oom[- ]?kill|killed process|memory cgroup out of memory|"
-    r"cannot allocate memory|ENOMEM\b|JavaScript heap out of memory", re.I)
+    r"cannot allocate memory|ENOMEM\b|JavaScript heap out of memory|"
+    r"\"level\"\s*:\s*\"(?:error|fatal)\"|adapting config.*error|"
+    r"LAUNCHFORGE_CADDY_(?:CONFIG|MAIN)_INVALID|LAUNCHFORGE_USER_CADDYFILE_INVALID", re.I)
 
 EMPTY_STEP_LOG_LINE = (
     "The step log was empty: the process produced no error output before "

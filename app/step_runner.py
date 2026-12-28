@@ -1289,8 +1289,8 @@ _RETRYABLE_STEPS = frozenset({
 # across the whole run so a crash-looping app cannot loop forever; only
 # unfixable/serious causes (user-code traceback, dependency conflict,
 # unknown process on the port, credentials, hardware) stop the run.
-_MAX_DOCTOR_ROUNDS_PER_STEP = 5
-_MAX_DOCTOR_ROUNDS_PER_RUN = 12
+_MAX_DOCTOR_ROUNDS_PER_STEP = 8
+_MAX_DOCTOR_ROUNDS_PER_RUN = 20
 
 # Transient markers worth one more attempt: network and lock contention only.
 _TRANSIENT_MARKERS = (
@@ -1794,10 +1794,17 @@ def run_plan(
                 fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-500:]
             except Exception as exc:  # transport drop etc.
                 fix_ok, fix_detail = False, str(exc)
+            # A fix command exiting 0 is not proof: it is APPLIED until
+            # its postcondition marker printed or the retried step passes
+            # (then upgraded to FIXED). Screenshot bug: REPAIR_CADDY_CONFIG
+            # showed FIXED while health still failed.
+            verified = fix_ok and "LAUNCHFORGE_FIX_VERIFIED" in (
+                (fix_result.stdout or "") + (fix_result.stderr or "")) \
+                if 'fix_result' in locals() else False
             tried_fixes.append({
                 "remediation_id": spec.id,
                 "classification": diagnosis.classification,
-                "result": "FIXED" if fix_ok else "FAILED",
+                "result": "FIXED" if verified else ("APPLIED" if fix_ok else "FAILED"),
                 "detail": fix_detail,
                 "signature": diagnosis.signature or evidence.fingerprint(),
             })
@@ -1812,7 +1819,7 @@ def run_plan(
                 **audit_entry(
                     spec, params, classification=diagnosis.classification,
                     confidence=diagnosis.confidence,
-                    result="FIXED" if fix_ok else "FAILED"),
+                    result="FIXED" if verified else ("APPLIED" if fix_ok else "FAILED")),
             })
             if fix_ok:
                 notify("doctor.verifying", step_id, {
@@ -1938,6 +1945,8 @@ def run_plan(
                     # Verified: the step passed after Doctor fixes. Learn
                     # signature -> fix so it is tried first next time.
                     for fix in tried_fixes:
+                        if fix.get("result") == "APPLIED":
+                            fix["result"] = "FIXED"  # step retry verified it
                         if fix.get("result") == "FIXED":
                             record_outcome(str(fix.get("signature") or ""),
                                            str(fix.get("remediation_id") or ""),
@@ -2059,6 +2068,18 @@ def run_plan(
             break
 
         assert outcome is not None
+        if step_id == "ATTACH_PROXY" and outcome.outcome is StepOutcome.FAILED:
+            # Relentless rule: the proxy is optional routing. If every
+            # Doctor strategy failed but the app already verified healthy
+            # on its direct port, deployment succeeds with the direct
+            # IP:port live link instead of dying on proxy config.
+            outcome = StepResult(
+                **{**base, "exit_code": outcome.exit_code},
+                outcome=StepOutcome.SKIPPED,
+                note=("Reverse proxy could not be attached after AI Doctor "
+                      "repair strategies; application remains live and "
+                      f"health-verified on direct host port {ctx.host_port}."),
+                diagnostics=outcome.diagnostics)
         stopped = finish(outcome, step)
         if stopped is not None:
             return stopped

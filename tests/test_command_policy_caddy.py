@@ -118,7 +118,7 @@ def test_step_failure_auto_installs_caddy_and_retries_step():
     assert "step.remediation" in kinds and "doctor.audit" in kinds
     audit = next(d for k, d in events if k == "doctor.audit")
     assert audit["remediation_id"] == "INSTALL_SYSTEM_TOOL"
-    assert audit["params"] == {"tool": "caddy"} and audit["result"] == "FIXED"
+    assert audit["params"] == {"tool": "caddy"} and audit["result"] == "APPLIED"  # FIXED only after step verifies
 
 
 # ── Strict policy ────────────────────────────────────────────────────────────
@@ -185,8 +185,10 @@ def test_every_remediation_renders_only_from_its_template():
                                         "slug": "site", "port": 30500},
         "REINSTALL_PYTHON_DEPENDENCIES": {"release": "/opt/launchforge/site/releases/abc"},
         "REINSTALL_NODE_DEPENDENCIES": {"release": "/opt/launchforge/site/releases/abc"},
-        "REPAIR_CADDY_CONFIG": {"release": "/opt/launchforge/site/releases/abc", "slug": "site"},
+        "REPAIR_CADDY_CONFIG": {"release": "/opt/launchforge/site/releases/abc", "slug": "site", "mode": "validate"},
         "REPAIR_NGINX_CONFIG": {"release": "/opt/launchforge/site/releases/abc", "slug": "site"},
+        "SERVE_STATIC_FALLBACK": {"service": "launchforge-site",
+                                   "release": "/opt/launchforge/site/releases/abc", "port": 30500},
         "REPAIR_ENV_FILE": {"path": "/opt/launchforge/site/shared/.env",
                             "user": "launchforge-site"},
         "REPAIR_DNS": {},

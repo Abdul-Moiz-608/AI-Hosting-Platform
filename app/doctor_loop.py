@@ -241,7 +241,31 @@ def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagno
             add("REINSTALL_SERVICE_UNIT",
                 {"release": release, "service": service, "slug": slug},
                 "reinstall the generated unit, then restart")
-    elif rid in {"REPAIR_CADDY_CONFIG", "REPAIR_NGINX_CONFIG"}:
+    elif rid == "REPAIR_CADDY_CONFIG":
+        # Relentless chain: minimal known-good config -> bypass proxy
+        # (direct IP:port live link) -> static-root repair -> python
+        # http.server fallback. Deployment ends only when a verified
+        # HTTP 200 live URL exists or every strategy is exhausted.
+        service = str(resources.get("service_name") or "")
+        slug = str(params.get("slug") or resources.get("app_slug") or "application")
+        port = resources.get("host_port") if isinstance(resources.get("host_port"), int) else 0
+        rel = str(params.get("release") or release)
+        if params.get("mode") != "minimal":
+            add("REPAIR_CADDY_CONFIG",
+                {"release": rel, "slug": slug, "mode": "minimal"},
+                "regenerate minimal known-good http-only Caddy config")
+        add("REPAIR_CADDY_CONFIG",
+            {"release": rel, "slug": slug, "mode": "bypass"},
+            "bypass proxy; app live on direct IP:port")
+        if service and rel and port:
+            add("REPAIR_STATIC_ROOT",
+                {"service": service, "release": rel, "port": int(port)},
+                "repair static serving root with SPA fallback")
+            add("SERVE_STATIC_FALLBACK",
+                {"service": service, "release": rel, "port": int(port)},
+                "python3 http.server fallback, HTTP-verified")
+        add("RELOAD_PROXY", {}, "reload the managed proxy")
+    elif rid == "REPAIR_NGINX_CONFIG":
         add("RELOAD_PROXY", {}, "reload the managed proxy")
     elif rid == "REPAIR_ENTRYPOINT":
         service = str(params.get("service") or resources.get("service_name") or "")

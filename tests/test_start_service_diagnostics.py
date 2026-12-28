@@ -273,7 +273,7 @@ def test_fix_exhausted_reports_tried_fixes_and_exact_next_action():
     assert session.start_attempts == 2, "bounded: one fix, one retry, no loop"
     assert len(session.fix_commands) == 1
     assert step.diagnostics.tried_fixes[0]["remediation_id"] == "INSTALL_PYTHON_PACKAGE"
-    assert step.diagnostics.tried_fixes[0]["result"] == "FIXED"
+    assert step.diagnostics.tried_fixes[0]["result"] == "APPLIED"  # not FIXED: step never verified
     assert "add flask to requirements.txt" in step.diagnostics.next_action
     assert "flask" in step.note and "exit code 1" in step.note
 
