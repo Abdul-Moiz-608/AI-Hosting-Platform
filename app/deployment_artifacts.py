@@ -149,7 +149,10 @@ class TemplateContext:
         }
         if self.framework.lower() in {"react", "vue", "angular", "svelte"}:
             out = str(self.detection.get("static_output_dir") or self.resources.static_output_dir or "dist").strip("/")
-            if out not in {"dist", "build", "out", "public"}:
+            # Allow a safe nested build output (monorepo frontend/dist);
+            # anything with traversal/absolute/shell characters falls back.
+            if not out or ".." in out.split("/") or any(
+                    ch in out for ch in " \t;|&$`'\"\\"):
                 out = "dist"
             return f"caddy file-server --listen :${{PORT}} --root {out}"
         if self.framework.lower() == "flask":

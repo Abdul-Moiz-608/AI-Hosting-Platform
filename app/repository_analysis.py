@@ -83,8 +83,16 @@ _FRAMEWORK_INDICATORS = {
 }
 
 
+# Bump when detection logic changes: cached analyses from older
+# analyzers must never be reused after a platform upgrade (live
+# 2026-12-28: nested-SPA fix never applied because the pre-fix Static
+# HTML detection was cached for the same commit).
+ANALYSIS_VERSION = 2
+
+
 class Detection(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    analysis_version: int = ANALYSIS_VERSION
     runtime: str = "unknown"
     framework: str = "unknown"
     language: str = "unknown"
@@ -111,6 +119,9 @@ class Detection(BaseModel):
     routes: list[str] = Field(default_factory=list)
     # Build-output dir for SPA frameworks (dist/build/out/public or "").
     static_output_dir: str = ""
+    # Nested application directory (monorepo frontend/client) when the
+    # deployable app does not live at the repository root; "" = root.
+    app_directory: str = ""
     # Application entrypoint discovered deterministically from the
     # repository's own files (AST / package.json, never executed): module,
     # attribute, working/PYTHONPATH subdir and the derived start command.
@@ -264,6 +275,38 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
             package = json.loads(package_raw)
         except json.JSONDecodeError:
             logger.warning("Invalid package.json; continuing with other manifests")
+    # Nested SPA (monorepo): no root package.json, but a frontend/client
+    # package with a build script (rejs-testing: inventory-node-react/
+    # frontend, Vite). Root-only analysis classified it Static HTML and
+    # served the unbuilt source index.html. Select the nested app so it
+    # is installed, built, and its dist/ served instead.
+    app_directory = ""
+    if not package:
+        candidates = []
+        for rel, raw in manifests.items():
+            if not rel.endswith("/package.json"):
+                continue
+            try:
+                nested = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(nested, dict):
+                continue
+            nested_deps = _deps(nested)
+            nested_scripts = nested.get("scripts") if isinstance(
+                nested.get("scripts"), dict) else {}
+            spa = bool(nested_deps & {"vite", "react-scripts", "vue",
+                                      "@angular/core", "svelte", "react"})
+            if not spa or not nested_scripts.get("build"):
+                continue
+            directory = rel.rsplit("/", 1)[0]
+            leaf = directory.rsplit("/", 1)[-1].lower()
+            rank = (0 if leaf in {"frontend", "client", "web", "ui", "app"}
+                    else 1, directory.count("/"), directory)
+            candidates.append((rank, directory, nested))
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            _rank, app_directory, package = candidates[0]
     deps = _deps(package)
     pydeps = _python_dependencies(manifests)
     scripts = package.get("scripts", {}) if isinstance(package.get("scripts"), dict) else {}
@@ -320,6 +363,19 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
 
     build_cmd = str(scripts.get("build")) if scripts.get("build") else None
     start_cmd = str(scripts.get("start")) if scripts.get("start") else None
+    if app_directory:
+        # Build inside the nested app; serve its build output, never the
+        # unbuilt source tree. Manager from the lockfile beside it.
+        manager_cmd = "npm"
+        for lock, name in (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+                           ("bun.lockb", "bun"), ("bun.lock", "bun")):
+            if f"{app_directory}/{lock}" in manifests:
+                manager_cmd = name
+                break
+        out = "build" if "react-scripts" in deps else "dist"
+        build_cmd = f"cd {app_directory} && {manager_cmd} run build"
+        start_cmd = (f"caddy file-server --listen :${{PORT}} "
+                     f"--root {app_directory}/{out}")
     if framework == "Next.js" and not start_cmd:
         start_cmd = "npm run start"
     if framework == "FastAPI" and not start_cmd:
@@ -338,7 +394,7 @@ def analyze_rules(root: Path) -> tuple[Detection, dict[str, Any]]:
     confidence = 0.92 if framework != "unknown" else (0.62 if manifest_count else 0.3)
     if monorepo or conflicts:
         confidence = min(confidence, 0.65)
-    detection = Detection(runtime=runtime, framework=framework, language=language, package_manager=package_manager, build_cmd=build_cmd, start_cmd=start_cmd, port=port, services=services, env_vars_required=env_vars, confidence=confidence)
+    detection = Detection(runtime=runtime, framework=framework, language=language, package_manager=package_manager, build_cmd=build_cmd, start_cmd=start_cmd, port=port, services=services, env_vars_required=env_vars, confidence=confidence, app_directory=app_directory)
     context = {"tree": tree, "manifests": manifests, "readme": manifests.get("README", ""), "monorepo": monorepo, "conflicts": conflicts, "package_manager_evidence": _pm["evidence"], "package_manager_directory": _pm["directory"], "needs_llm": confidence < CONFIDENCE_THRESHOLD or monorepo or conflicts or manifest_count == 0 or framework == "unknown"}
     return detection, context
 
@@ -507,8 +563,25 @@ def detect_static_output_dir(root: Path, framework: str = "") -> str:
         pass
     if "react-scripts" in pkg:
         return "build"
-    if "vite" in pkg or "vite.config.js" in names or "vite.config.ts" in names:
+    if "vite" in pkg or (root / "vite.config.js").is_file() \
+            or (root / "vite.config.ts").is_file():
         return "dist"
+    # Nested SPA: vite config / package.json below the root.
+    for path in _repository_files(root):
+        rel = path.relative_to(root).as_posix()
+        if path.name in {"vite.config.js", "vite.config.ts",
+                         "vite.config.mjs"} and "/" in rel:
+            return rel.rsplit("/", 1)[0] + "/dist"
+        if path.name == "package.json" and "/" in rel:
+            try:
+                nested = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            directory = rel.rsplit("/", 1)[0]
+            if "react-scripts" in nested:
+                return directory + "/build"
+            if '"vite"' in nested:
+                return directory + "/dist"
     if framework.lower() in {"react", "vue", "angular", "svelte"}:
         return "dist"
     if "index.html" in names:

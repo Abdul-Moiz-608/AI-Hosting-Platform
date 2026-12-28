@@ -435,6 +435,7 @@ def execute_run(run_id: str) -> None:
         # retried, bounded to 2 rounds. Only genuine project errors block
         # with "fix the project".
         validation = validate_project(session, plan)
+        validation_deferred = False
         for _round in range(2):
             infra = validation.infrastructure_failures
             if not infra or validation.project_failures:
@@ -459,27 +460,36 @@ def execute_run(run_id: str) -> None:
                      level=EventLevel.ERROR if check.outcome is CheckOutcome.FAIL else EventLevel.WARN,
                      data={"location": check.location, "output": check.output,
                            "category": check.category})
-        if not validation.passed:
-            if validation.infrastructure_failures and not validation.project_failures:
-                message = (
-                    "Preflight validation was blocked by the server environment, not by your "
-                    "project. The AI Doctor tried to repair it automatically and retried; the "
-                    "remaining items below need attention on the server. Nothing was built and "
-                    "no service was started."
-                )
-            else:
-                message = (
-                    "Preflight validation failed. The transferred project has errors, so nothing was built "
-                    "and no service was started. Fix the project and retry."
-                )
+        if not validation.passed and validation.infrastructure_failures \
+                and not validation.project_failures:
+            # Infrastructure-only preflight failure (e.g. package index
+            # unreachable through a proxy) must not dead-end the deploy:
+            # the install step is authoritative, may succeed from cache,
+            # and its Doctor loop owns network repair/retry with full
+            # evidence. Live 2026-12-28: todo app blocked here while the
+            # wheels were already in the server pip cache.
+            emit(run_id, "validation.end", (
+                "Preflight could not fully verify dependencies because of "
+                "the server environment (not your project). Continuing: "
+                "the install step will verify for real and the AI Doctor "
+                "will repair/retry there if needed."
+            ), phase=RunPhase.VALIDATION.value, level=EventLevel.WARN,
+                data={"failures": validation.failures})
+            validation_deferred = True
+        if not validation.passed and not validation_deferred:
+            message = (
+                "Preflight validation failed. The transferred project has errors, so nothing was built "
+                "and no service was started. Fix the project and retry."
+            )
             emit(run_id, "validation.end", message, phase=RunPhase.VALIDATION.value, level=EventLevel.ERROR,
                  data={"failures": validation.failures})
             _block(db, run, RunPhase.VALIDATION, message, validation.failures)
             return
-        emit(run_id, "validation.end", (
-            f"Preflight validation passed ({sum(1 for c in validation.checks if c.outcome is CheckOutcome.PASS)}"
-            f"/{len(validation.checks)} checks satisfied). The application has not been built yet."
-        ), phase=RunPhase.VALIDATION.value)
+        if not validation_deferred:
+            emit(run_id, "validation.end", (
+                f"Preflight validation passed ({sum(1 for c in validation.checks if c.outcome is CheckOutcome.PASS)}"
+                f"/{len(validation.checks)} checks satisfied). The application has not been built yet."
+            ), phase=RunPhase.VALIDATION.value)
 
         # ── Stage 5: step runner ─────────────────────────────────────────
         _save(db, run, phase=RunPhase.EXECUTION.value)

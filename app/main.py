@@ -603,6 +603,32 @@ def host_reachable(host: str, port: int, timeout: float = REACHABILITY_TIMEOUT_S
     return isinstance(last_error, (ConnectionRefusedError, ConnectionResetError))
 
 
+def refresh_server_contact(db: Session, server: Server) -> str:
+    """Connection status, revived by a live SSH-port probe when stale.
+
+    The heartbeat cron does nothing on minimal images without a cron
+    daemon, so a perfectly reachable server flipped to DISCONNECTED
+    30 minutes after bootstrap and deployments were refused (live
+    2026-12-28). A successful TCP connect to the SSH port is direct
+    evidence the server is up: refresh last_seen and allow the deploy.
+    Only the timestamp changes; registration/status are untouched.
+    """
+    status = connection_status(server)
+    if status != "DISCONNECTED":
+        return status
+    try:
+        with socket.create_connection(
+                (server.host, server.ssh_port or 22), timeout=3) as conn:
+            conn.settimeout(3)
+            if not conn.recv(4).startswith(b"SSH-"):
+                return status
+    except OSError:
+        return status
+    server.last_seen_at = datetime.utcnow()
+    db.commit()
+    return connection_status(server)
+
+
 def issue_bootstrap_token(server: Server, db: Session) -> str:
     """Rotate the server's bootstrap token and return the plaintext for the command."""
     token, digest = new_bootstrap_token()
@@ -900,7 +926,7 @@ def create_deployment_job(payload: DeploymentRequest, db: Session = Depends(get_
     server = db.get(Server, payload.server_id)
     if not server:
         raise HTTPException(404, "Selected server not found.")
-    if connection_status(server) != "READY":
+    if refresh_server_contact(db, server) != "READY":
         raise HTTPException(409, f"{server.label} ({server.host}) is not connected ({connection_status(server)}). Reconnect it before deploying.")
     try:
         metadata = fetch_metadata(repository)
@@ -1380,7 +1406,7 @@ def _resolve_execution_server(db: Session, server_id: str | None) -> Server:
         server = db.get(Server, server_id)
         if not server:
             raise HTTPException(404, "Server not found")
-        if connection_status(server) != "READY":
+        if refresh_server_contact(db, server) != "READY":
             raise HTTPException(409, (
                 f"{server.label} is not connected ({connection_status(server)}). Reconnect it before deploying."
             ))

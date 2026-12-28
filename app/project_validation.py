@@ -122,6 +122,15 @@ _INFRA_MARKERS = (
     "econnreset",
     "econnrefused",
     "no space left on device",
+    # pip/urllib proxy + retry exhaustion (live 2026-12-28 todo app:
+    # ProxyError to files.pythonhosted.org was blamed on the project).
+    "proxyerror",
+    "cannot connect to proxy",
+    "max retries exceeded",
+    "httpsconnectionpool",
+    "newconnectionerror",
+    "connection aborted",
+    "remote end closed connection",
 )
 
 # Markers that mean the declared dependencies genuinely cannot be resolved:
@@ -266,6 +275,11 @@ def _validate_python(session: Session, release: str, detection: dict, timeout: i
 
 def _validate_node(session: Session, release: str, detection: dict, timeout: int) -> list[ValidationCheck]:
     checks: list[ValidationCheck] = []
+    # Nested monorepo app: validate inside its directory, not the root
+    # (which legitimately has no package.json).
+    app_directory = str(detection.get("app_directory") or "").strip("/")
+    if app_directory and ".." not in app_directory.split("/"):
+        release = posixpath.join(release, app_directory)
     if not _exists(session, posixpath.join(release, "package.json")):
         checks.append(_check(
             "node_manifest", "package.json", False, "",

@@ -636,8 +636,15 @@ def _install_dependencies(ctx: StepContext) -> str:
 
     if runtimes.has("node.js"):
         node_is_primary = primary is not None and primary.id == "node.js"
-        install = _node_install(include_dev=not node_is_primary)
-        if node_is_primary:
+        # A build step needs devDependencies (vite/tsc live there).
+        needs_build = bool(str(ctx.detection.get("build_cmd") or "").strip())
+        install = _node_install(include_dev=not node_is_primary or needs_build)
+        app_directory = str(ctx.detection.get("app_directory") or "").strip("/")
+        if app_directory and ".." not in app_directory.split("/"):
+            # Nested monorepo app: install inside it, not at the root
+            # (which has no package.json to install from).
+            parts.append(f"( cd {quote(app_directory)} && {install} )")
+        elif node_is_primary:
             # Single-runtime Node keeps its existing root-only production install.
             parts.append(install)
         else:
@@ -1104,8 +1111,18 @@ def _verify_health(ctx: StepContext) -> str:
         f"for attempt in $(seq 1 30); do "
         f"code=$(probe {quote(ctx.health_path)}); last_code=$code; "
         f"case \"$code\" in "
-        f"2*|3*) echo \"healthy after $attempt attempt(s) on {ctx.health_path} (HTTP $code)\"; exit 0 ;; "
-        f"401|403) echo \"AI Doctor: application is running and answering HTTP $code on "
+        # The live URL is the root: a healthy /api/health with a 500 root
+        # is not live (2026-12-28 testing-repo static/index.html missing).
+        # Fail with journal evidence so Doctor repairs the root in-run.
+        + ((f"2*|3*) root_code=$(probe /); case \"$root_code\" in "
+            f"5*) echo \"LAUNCHFORGE_ROOT_5XX: health {ctx.health_path} HTTP $code "
+            f"but root / HTTP $root_code; journal evidence drives AI Doctor\"; "
+            + (f"journalctl -u {svc} -n 100 --no-pager 2>&1 || true; " if svc else "")
+            + f"exit 1 ;; esac; "
+            f"echo \"healthy after $attempt attempt(s) on {ctx.health_path} (HTTP $code, root HTTP $root_code)\"; exit 0 ;; ")
+           if ctx.health_path != "/" else
+           f"2*|3*) echo \"healthy after $attempt attempt(s) on {ctx.health_path} (HTTP $code)\"; exit 0 ;; ")
+        + f"401|403) echo \"AI Doctor: application is running and answering HTTP $code on "
         f"{ctx.health_path} (authentication required) - treating as healthy; "
         f"LAUNCHFORGE_HEALTH_PATH_DISCOVERED={ctx.health_path}\"; exit 0 ;; "
         f"404|405) "

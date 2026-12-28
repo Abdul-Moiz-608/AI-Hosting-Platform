@@ -13,7 +13,8 @@ try:
     from .ai_doctor_bridge import start_ai_doctor
     from .config import get_settings
     from .repository_analysis import (
-        AnalysisTimeout, RepositoryAnalysisError, analyze_repository_with_source,
+        ANALYSIS_VERSION, AnalysisTimeout, RepositoryAnalysisError,
+        analyze_repository_with_source,
         shallow_clone, repository_inventory
     )
     from .deployment_artifacts import collect_existing_artifacts
@@ -24,7 +25,8 @@ except ImportError:
     from ai_doctor_bridge import start_ai_doctor
     from config import get_settings
     from repository_analysis import (
-        AnalysisTimeout, RepositoryAnalysisError, analyze_repository_with_source,
+        ANALYSIS_VERSION, AnalysisTimeout, RepositoryAnalysisError,
+        analyze_repository_with_source,
         shallow_clone, repository_inventory
     )
     from deployment_artifacts import collect_existing_artifacts
@@ -65,7 +67,8 @@ def process_deployment_job(job_id: str) -> None:
             # happen here so the repository is never cloned a second time.
             inventory = repository_inventory(root)
             existing_contents = collect_existing_artifacts(root, inventory)
-            if cached and cached.commit_sha == commit_sha:
+            if cached and cached.commit_sha == commit_sha and int(
+                    (cached.detection or {}).get("analysis_version") or 0) >= ANALYSIS_VERSION:
                 analysis = cached
                 if not cached.inventory:
                     cached.inventory = inventory
@@ -75,8 +78,17 @@ def process_deployment_job(job_id: str) -> None:
                 job.updated_at = datetime.utcnow()
                 db.commit()
                 detection, analysis_source = analyze_repository_with_source(root)
-                analysis = RepositoryAnalysis(id=str(uuid4()), job_id=job.id, repository_url=job.repository_url, commit_sha=commit_sha, detection=detection.model_dump(), inventory=inventory, analysis_source=analysis_source)
-                db.add(analysis)
+                if cached and cached.commit_sha == commit_sha:
+                    # Stale-analyzer cache for the same commit: update in
+                    # place (unique repo+commit), never insert a duplicate.
+                    cached.job_id = job.id
+                    cached.detection = detection.model_dump()
+                    cached.inventory = inventory
+                    cached.analysis_source = analysis_source
+                    analysis = cached
+                else:
+                    analysis = RepositoryAnalysis(id=str(uuid4()), job_id=job.id, repository_url=job.repository_url, commit_sha=commit_sha, detection=detection.model_dump(), inventory=inventory, analysis_source=analysis_source)
+                    db.add(analysis)
         job.state = "TEMPLATE_SELECTED"
         job.updated_at = datetime.utcnow()
         db.commit()

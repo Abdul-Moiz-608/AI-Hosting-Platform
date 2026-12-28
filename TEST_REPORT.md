@@ -855,3 +855,38 @@ intervening strategy, repair failure output is surfaced as evidence,
 document root is discovered recursively (nested/case-variant) with
 candidate evidence, permissions repaired, and index.html is verified
 before service start. Python suite: 564 passed; Doctor TS: 80 passed.
+
+## Live mission 2026-12-28: three real repos on one VM target
+
+Deployed through the real pipeline (bootstrap → analysis → transfer →
+environment → preflight → steps → Doctor → health → proxy) to this VM
+as target server (sshd:2222, systemd, Caddy), deterministic Doctor:
+
+| Project | Port | Root | Health |
+| --- | --- | --- | --- |
+| rejs-testing (nested Vite React) | 30443 | 200 built assets | 200 |
+| testing-repo (FastAPI) | 30219 | 200 | /api/health 200 |
+| todo-codewithmoiz (Flask) | 30439 | 200 MyTodo | 200 |
+
+All three live simultaneously; restart/stop/start of todo left the
+other two at HTTP 200 with unchanged PIDs (multi-project isolation).
+
+Doctor/platform causes found live and fixed in-run or by redeploy:
+npm repair chain (corepack → nodejs reinstall → distro npm), nested
+SPA monorepo detection + build + dist serving, Caddy admin-off in
+static repair, analysis cache versioning, nested preflight/install,
+static-root finder scoring/IFS bugs, auto-generated platform secrets
+(VAULT_MASTER_KEY), runtime env including already-provided names,
+CREATE_MISSING_DIRECTORY (StaticFiles dir, traceback-placeholder
+match), pip proxy errors classified infrastructure, infrastructure-only
+preflight deferred to install step, stale-heartbeat DISCONNECTED
+revived by SSH-banner probe, INITIALIZE_APP_DATABASE (missing SQLite
+tables via db.create_all), root-5xx health gate, and
+RESTORE_MISSING_STATIC_FILE (root index.html → static/index.html).
+
+VM-only caveat: pip over SSH could not use this VM's authenticated
+egress proxy, so wheels were seeded into a local wheelhouse for the
+todo/testing installs. A real VPS with direct internet does not need
+this. His Linode/Windows path remains to be re-verified by him.
+
+Suites after fixes: Python 577 passed, Doctor TS 80 passed.

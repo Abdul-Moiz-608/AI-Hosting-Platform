@@ -117,6 +117,41 @@ fi
 command -v caddy >/dev/null 2>&1 && echo '[launchforge] AI Doctor: caddy is installed' || { echo 'caddy could not be installed from distribution or official packages' >&2; exit 1; }
 """
 
+# npm repair chain. The distribution `npm` package conflicts with a
+# NodeSource Node ("held broken packages", reproduced live 2026-12-28
+# deploying rejs-testing: static plan, so no Node runtime provisioning
+# owned the repair and apt npm was attempted beside Node 24). Node
+# distributions bundle npm, so: corepack first, then reinstall the
+# nodejs package (restores bundled npm at the same major), and only
+# then the distribution npm package as a last resort.
+_NPM_INSTALL = r"""
+if ! command -v npm >/dev/null 2>&1; then
+  echo '[launchforge] AI Doctor: repairing npm'
+  if command -v corepack >/dev/null 2>&1; then
+    corepack enable npm >/dev/null 2>&1 || true
+    corepack prepare npm@latest --activate >/dev/null 2>&1 || true
+  fi
+fi
+if ! command -v npm >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+  case "$(launchforge_pkg)" in
+    apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall \
+           -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+           -o Acquire::Retries=2 nodejs || \
+         { launchforge_apt_update && DEBIAN_FRONTEND=noninteractive \
+           apt-get install -y -qq --reinstall nodejs; } || true ;;
+    dnf) dnf reinstall -y -q nodejs || dnf install -y -q nodejs || true ;;
+    yum) yum reinstall -y -q nodejs || yum install -y -q nodejs || true ;;
+    apk) apk add --no-cache --force-overwrite nodejs npm || true ;;
+  esac
+fi
+if ! command -v npm >/dev/null 2>&1; then
+  launchforge_try_install npm || true
+fi
+command -v npm >/dev/null 2>&1 && npm --version >/dev/null 2>&1 && \
+  echo "[launchforge] AI Doctor: npm $(npm --version) is ready" || \
+  { echo 'npm could not be repaired (corepack, nodejs reinstall and distribution package all failed)' >&2; exit 1; }
+"""
+
 # Capability runtime check key -> runtime id, for version/missing-runtime
 # fixes delegated to the existing provisioning machinery.
 _RUNTIME_KEYS = {
@@ -150,8 +185,12 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
     runtime_ids = [_RUNTIME_KEYS[key] for key in keys if key in _RUNTIME_KEYS]
     runtime_set = normalize_runtimes(plan.get("detection") or {})
     wanted = [r for r in runtime_set.runtimes if r.id in runtime_ids]
+    # npm always uses its repair chain below, never the merged package
+    # transaction: apt npm beside a NodeSource Node is unresolvable
+    # even when no Node runtime provisioning is planned (static plans
+    # still need npm for nested frontend builds).
     package_keys = [key for key in keys if key in _PACKAGES
-                    and not (key == "pkgmgr_npm" and wanted)]
+                    and key != "pkgmgr_npm"]
     if package_keys:
         by_manager: dict[str, list[str]] = {}
         for manager in ("apt", "dnf", "yum", "apk"):
@@ -198,6 +237,9 @@ def _install_command(checks: list[CapabilityCheck], plan: dict[str, Any]) -> str
                              "install will fall back automatically'")
             except ValueError:
                 pass
+
+    if "pkgmgr_npm" in keys:
+        parts.append(_NPM_INSTALL.strip())
 
     if "tool_caddy" in keys:
         parts.append(_CADDY_INSTALL.strip())

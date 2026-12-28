@@ -135,7 +135,8 @@ def client(monkeypatch):
 
     db = _db()
     server = _server(db, "139.162.156.106")
-    stale = _server(db, "161.35.229.50", fresh=False)
+    # Unroutable TEST-NET host: stale heartbeat + SSH unreachable.
+    stale = _server(db, "192.0.2.1", fresh=False)
 
     def override_db():
         yield db

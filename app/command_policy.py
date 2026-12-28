@@ -690,15 +690,21 @@ def _static_root_finder_shell(release: str) -> str:
         "if [ -n \"$found_list\" ]; then echo \"$found_list\" | sed 's/^/  found: /'; fi; "
         "if [ -z \"$root_abs\" ] && [ -n \"$found_list\" ]; then "
         "best=''; best_score=9999; "
-        "old_ifs=$IFS; IFS=$(printf '\\n'); "
-        "for f in $found_list; do rel=${f#$release_dir/}; dir=${rel%/*}; "
+        # Read line-by-line via a temp file: IFS word-splitting split
+        # paths and corrupted score arithmetic (live 2026-12-28).
+        "tmp_list=$(mktemp); printf '%s\\n' \"$found_list\" > \"$tmp_list\"; "
+        "while IFS= read -r f; do [ -n \"$f\" ] || continue; "
+        "rel=${f#$release_dir/}; dir=${rel%/*}; "
         "[ \"$dir\" = \"$rel\" ] && dir=.; "
         "depth=$(printf '%s' \"$dir\" | awk -F/ '{print NF}'); score=$((depth * 10)); "
-        "case \"/$dir/\" in */dist/*|*/build/*|*/out/*|*/public/*) score=$((score - 5));; esac; "
+        # Build output beats a shallower source tree; an index.html
+        # referencing /src/ is unbuilt Vite source, never the root.
+        "case \"/$dir/\" in */dist/*|*/build/*|*/out/*) score=$((score - 25));; esac; "
+        "grep -q '/src/' \"$f\" 2>/dev/null && score=$((score + 50)); "
         "for a in assets static _next js css; do "
         "[ -d \"$release_dir/$dir/$a\" ] && score=$((score - 3)); done; "
-        "if [ \"$score\" -lt \"$best_score\" ]; then best_score=$score; best=$f; fi; done; "
-        "IFS=$old_ifs; "
+        "if [ \"$score\" -lt \"$best_score\" ]; then best_score=$score; best=$f; fi; "
+        "done < \"$tmp_list\"; rm -f \"$tmp_list\"; "
         "if [ -n \"$best\" ]; then rel=${best#$release_dir/}; root_rel=${rel%/*}; "
         "[ \"$root_rel\" = \"$rel\" ] && root_rel=.; index_name=${rel##*/}; "
         "root_abs=$(cd \"$release_dir/$root_rel\" 2>/dev/null && pwd -P); fi; fi; "
@@ -731,10 +737,21 @@ def _build_static_output(params, plan):
     release = params["release"]
     return (
         f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        # Nested monorepo frontend: find its package.json (frontend/
+        # client leaf preferred) instead of failing at the root.
+        "build_dir=.; if [ ! -f package.json ]; then "
+        "for cand in $(find . -maxdepth 4 -name package.json "
+        "-not -path '*/node_modules/*' -not -path './.git/*' "
+        "-print 2>/dev/null | sort); do "
+        "case \"$cand\" in */frontend/package.json|*/client/package.json|"
+        "*/web/package.json|*/ui/package.json) build_dir=$(dirname \"$cand\"); break;; esac; "
+        "[ \"$build_dir\" = . ] && build_dir=$(dirname \"$cand\"); done; fi; "
+        "cd \"$build_dir\" || exit 1; "
         "if [ ! -f package.json ]; then "
         "echo 'LAUNCHFORGE_BUILD_NOT_AVAILABLE: no package.json in release' >&2; exit 1; fi; "
         "if ! grep -q '\"build\"[[:space:]]*:' package.json; then "
         "echo 'LAUNCHFORGE_BUILD_NOT_AVAILABLE: package.json has no build script' >&2; exit 1; fi; "
+        "[ -d node_modules ] || npm install --no-audit --no-fund >/dev/null 2>&1 || true; "
         "export CI=true; "
         "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then mgr='pnpm run build'; "
         "elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then mgr='yarn build'; "
@@ -802,6 +819,95 @@ def _repair_env_file(params: dict[str, Any], plan: dict[str, Any]) -> str:
         f"mkdir -p \"$(dirname {quote(path)})\" && touch {quote(path)} && chmod 600 {quote(path)} && "
         f"if id -u {quote(user)} >/dev/null 2>&1; then chown {quote(user + ':' + user)} {quote(path)}; fi && "
         "echo '[launchforge] AI Doctor: runtime environment file recreated with mode 600'"
+    )
+
+
+def _create_missing_directory(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Create a directory the app requires at startup (e.g. FastAPI
+    StaticFiles 'static/' absent from the repo), inside the release
+    only, then restart the owned service. Live 2026-12-28 testing-repo:
+    RuntimeError: Directory '.../static' does not exist."""
+    service, release, path = params["service"], params["release"], params["path"]
+    if not (path == release or path.startswith(release.rstrip("/") + "/")):
+        raise PolicyViolation("missing directory must be inside the release")
+    return (
+        f"mkdir -p {quote(path)} && chmod 755 {quote(path)} && "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} && "
+        f"echo '[launchforge] AI Doctor: created missing directory {path} "
+        "and restarted the service'; echo 'LAUNCHFORGE_FIX_VERIFIED missing-directory'"
+    )
+
+
+def _restore_missing_static_file(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Copy a same-named file from elsewhere in the release to the path
+    the app expects (e.g. root index.html -> static/index.html), plus
+    sibling web assets, then restart. Live 2026-12-28 testing-repo."""
+    service, release, path = params["service"], params["release"], params["path"]
+    if not path.startswith(release.rstrip("/") + "/"):
+        raise PolicyViolation("missing file must be inside the release")
+    return (
+        f"lf_base=$(basename {quote(path)}); lf_dir=$(dirname {quote(path)}); "
+        f"mkdir -p \"$lf_dir\" && "
+        f"lf_src=$(find {quote(release)} -maxdepth 3 -name \"$lf_base\" -type f "
+        f"-not -path \"$lf_dir/*\" -not -path '*/.venv/*' -not -path '*/node_modules/*' "
+        f"2>/dev/null | head -n 1); "
+        f"if [ -n \"$lf_src\" ]; then cp \"$lf_src\" {quote(path)} && "
+        f"echo \"[launchforge] AI Doctor: restored $lf_base from $lf_src\"; "
+        f"for lf_asset in app.js styles.css style.css main.js; do "
+        f"[ -f {quote(release)}/\"$lf_asset\" ] && [ ! -f \"$lf_dir/$lf_asset\" ] && "
+        f"cp {quote(release)}/\"$lf_asset\" \"$lf_dir/$lf_asset\" || true; done; "
+        f"else echo \"no same-named file in release for $lf_base\" >&2; exit 1; fi; "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} && "
+        f"echo 'LAUNCHFORGE_FIX_VERIFIED restore-static-file'"
+    )
+
+
+def _initialize_app_database(params: dict[str, Any], plan: dict[str, Any]) -> str:
+    """Create missing SQLite tables via the app's own ORM metadata.
+
+    Live 2026-12-28 todo app: instance/todo.db is withheld from transfer
+    (database files are never shipped) and the app never calls
+    db.create_all(), so every request 500s 'no such table: todo'.
+    The fix runs the app's own SQLAlchemy metadata create_all inside
+    its venv, as the service user, then restarts the owned service.
+    No user code is modified; only the missing schema is created.
+    """
+    service, release = params["service"], params["release"]
+    script = (
+        "import importlib, os, sys\n"
+        "os.chdir(sys.argv[1])\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "for name in ('app', 'main', 'wsgi', 'run'):\n"
+        "    try:\n"
+        "        module = importlib.import_module(name)\n"
+        "    except Exception:\n"
+        "        continue\n"
+        "    db = getattr(module, 'db', None)\n"
+        "    app = getattr(module, 'app', None)\n"
+        "    if db is not None and hasattr(db, 'create_all'):\n"
+        "        if app is not None and hasattr(app, 'app_context'):\n"
+        "            with app.app_context():\n"
+        "                db.create_all()\n"
+        "        else:\n"
+        "            db.create_all()\n"
+        "        print('[launchforge] AI Doctor: database tables created via', name)\n"
+        "        break\n"
+        "else:\n"
+        "    raise SystemExit('no SQLAlchemy db object found in app/main/wsgi/run')\n"
+    )
+    return (
+        f"cd {quote(release)} && "
+        f"lf_user=$(systemctl show -p User --value {quote(service)} 2>/dev/null); "
+        f"lf_py={quote(release)}/.venv/bin/python; "
+        f"[ -x \"$lf_py\" ] || lf_py=python3; "
+        f"if [ -n \"$lf_user\" ] && [ \"$lf_user\" != root ]; then "
+        f"sudo -u \"$lf_user\" \"$lf_py\" -c {quote(script)} {quote(release)}; "
+        f"else \"$lf_py\" -c {quote(script)} {quote(release)}; fi && "
+        f"systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
+        f"systemctl restart {quote(service)} && "
+        f"echo 'LAUNCHFORGE_FIX_VERIFIED initialize-database'"
     )
 
 
@@ -912,7 +1018,10 @@ def _repair_static_root(params, plan):
         + "caddy_bin=$(command -v caddy || echo /usr/bin/caddy); "
         "if [ ! -x \"$caddy_bin\" ]; then echo 'caddy binary not found for static serving' >&2; exit 1; fi; "
         f"mkdir -p {quote(release + '/deploy')}; "
-        f"printf ':%s {{\\n\\troot * %s\\n\\t@spa not file\\n\\trewrite @spa /%s\\n\\tfile_server\\n}}\\n' "
+        # admin off: the per-app Caddy must not bind the admin endpoint
+        # :2019, or the system reverse-proxy Caddy cannot start
+        # (reproduced live 2026-12-28: ATTACH_PROXY bind conflict).
+        f"printf '{{\\n\\tadmin off\\n}}\\n:%s {{\\n\\troot * %s\\n\\t@spa not file\\n\\trewrite @spa /%s\\n\\tfile_server\\n}}\\n' "
         f"{quote(str(port))} \"$root_abs\" \"$index_name\" > {quote(cfg)}; "
         f"\"$caddy_bin\" validate --config {quote(cfg)} --adapter caddyfile "
         f">/tmp/lf-static-validate.log 2>&1 || "
@@ -1560,6 +1669,21 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
         RemediationSpec("REPAIR_ENV_FILE",
                         "Recreate the runtime environment file with mode 600 (EnvironmentFile missing)",
                         True, {"path": "path", "user": "user"}, _repair_env_file),
+        RemediationSpec("CREATE_MISSING_DIRECTORY",
+                        "Create a startup-required directory inside the release "
+                        "(StaticFiles/static/uploads) and restart the owned service",
+                        True, {"service": "service", "release": "path",
+                               "path": "path"}, _create_missing_directory),
+        RemediationSpec("RESTORE_MISSING_STATIC_FILE",
+                        "Copy a same-named file from elsewhere in the "
+                        "release to the path the app expects and restart",
+                        True, {"service": "service", "release": "path",
+                               "path": "path"}, _restore_missing_static_file),
+        RemediationSpec("INITIALIZE_APP_DATABASE",
+                        "Create missing SQLite tables via the app's own "
+                        "SQLAlchemy metadata (db.create_all) and restart",
+                        True, {"service": "service", "release": "path"},
+                        _initialize_app_database),
         RemediationSpec("REPAIR_DNS",
                         "Configure DNS resolvers when none are configured",
                         True, {}, _repair_dns),
@@ -2815,6 +2939,64 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     signature="node-version-mismatch",
                     next_action=("AI Doctor provisions the required Node runtime "
                                  "and retries in the same run."))
+
+    # ── Missing static file the app serves (FileResponse path) ───────────
+    missing_file_path = next((m for m in re.finditer(
+        r"[Ff]ile at path (\S+) does not exist", text)
+        if safe_release and m.group(1).startswith(
+            safe_release.rstrip("/") + "/")), None)
+    if missing_file_path and service and _SAFE_SERVICE.match(service):
+        return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.92,
+                    "RESTORE_MISSING_STATIC_FILE",
+                    {"service": service, "release": safe_release,
+                     "path": missing_file_path.group(1)},
+                    root_cause=(f"The application serves "
+                                f"{missing_file_path.group(1)}, which is not "
+                                "at that path in the release."),
+                    signature="missing-static-file",
+                    next_action=("AI Doctor restores the file from elsewhere "
+                                 "in the release, restarts and verifies "
+                                 "health in the same run; no manual action "
+                                 "is needed."))
+
+    # ── Missing database table (SQLite schema never created) ─────────────
+    if "no such table" in low and service and _SAFE_SERVICE.match(service) \
+            and safe_release:
+        return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.92,
+                    "INITIALIZE_APP_DATABASE",
+                    {"service": service, "release": safe_release},
+                    root_cause=("The application's database tables do not "
+                                "exist yet (the database file is not shipped "
+                                "with the repository and the app does not "
+                                "create its schema on startup)."),
+                    signature="missing-database-table",
+                    next_action=("AI Doctor creates the tables through the "
+                                 "app's own ORM metadata, restarts the "
+                                 "service and verifies health in the same "
+                                 "run; no manual action is needed."))
+
+    # ── Missing startup directory inside the release ─────────────────────
+    # The traceback source line matches first with a '{directory}'
+    # placeholder; scan every match for a real in-release path.
+    missing_dir = next((m for m in re.finditer(
+        r"[Dd]irectory ['\"]([^'\"]+)['\"] does not exist", text)
+        if safe_release and m.group(1).startswith(
+            safe_release.rstrip("/") + "/")), None)
+    if missing_dir and service and _SAFE_SERVICE.match(service) \
+            and safe_release and missing_dir.group(1).startswith(
+                safe_release.rstrip("/") + "/"):
+        return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.93,
+                    "CREATE_MISSING_DIRECTORY",
+                    {"service": service, "release": safe_release,
+                     "path": missing_dir.group(1)},
+                    root_cause=(f"The application requires directory "
+                                f"{missing_dir.group(1)} at startup, but it "
+                                "is not in the repository."),
+                    signature="missing-startup-directory",
+                    next_action=("AI Doctor creates the missing directory "
+                                 "inside the release, restarts the service "
+                                 "and verifies health in the same run; no "
+                                 "manual action is needed."))
 
     # ── File not found: generated file vs user file ───────────────────────
     if "filenotfounderror" in low or "no such file or directory" in low:

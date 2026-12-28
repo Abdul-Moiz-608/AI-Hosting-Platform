@@ -58,6 +58,26 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
 
 logger = logging.getLogger(__name__)
 
+# Secrets the platform can safely generate itself: the app only needs a
+# strong random value, nobody external must know it. External-service
+# credentials (OPENAI_API_KEY, DATABASE_URL, passwords) are never in
+# this set — those genuinely need the user. Live 2026-12-28:
+# testing-repo blocked on VAULT_MASTER_KEY, which LaunchForge can mint.
+_GENERATABLE_SECRET = __import__("re").compile(
+    r"^(VAULT_MASTER_KEY|MASTER_KEY|ENCRYPTION_KEY|APP_KEY|SECRET_KEY|"
+    r"SESSION_SECRET|JWT_SECRET|SIGNING_KEY|AUTH_SECRET|COOKIE_SECRET|"
+    r"CSRF_SECRET|PASSWORD_SALT|SALT|FERNET_KEY)$")
+
+
+def _generate_secret(name: str) -> str:
+    import base64
+    import secrets as _secrets
+    if name in {"VAULT_MASTER_KEY", "MASTER_KEY", "ENCRYPTION_KEY",
+                "FERNET_KEY"}:
+        # Fernet-compatible: urlsafe base64 of 32 random bytes.
+        return base64.urlsafe_b64encode(_secrets.token_bytes(32)).decode()
+    return _secrets.token_urlsafe(48)
+
 
 # ── Validation ─────────────────────────────────────────────────────────────
 
@@ -119,13 +139,36 @@ def validate_environment(db, plan: dict[str, Any], repository_url: str) -> Envir
         ))
 
     missing = sorted(item.name for item in variables if item.required and not item.provided)
+    # Auto-generate platform-mintable secrets instead of stopping the
+    # deployment for a value only the app itself needs.
+    generated = [name for name in missing if _GENERATABLE_SECRET.match(name)]
+    if generated:
+        try:
+            env_store.set_values(
+                db, repository_url,
+                {name: _generate_secret(name) for name in generated},
+                confirmed=generated)
+            db.commit()
+            for item in variables:
+                if item.name in generated:
+                    item.provided = True
+            missing = [name for name in missing if name not in generated]
+            logger.info("AI Doctor auto-generated %s secret(s) for %s: %s",
+                        len(generated), repository_url, ", ".join(generated))
+        except Exception:
+            db.rollback()
+            logger.exception("Could not auto-generate secrets for %s",
+                             repository_url)
+            generated = []
     report = EnvironmentReport(
         reliable=bool(discovery.get("reliable")),
         variables=variables,
         missing=missing,
         awaiting_confirmation=[],
         review_only=[],
-        notes=[str(note) for note in (discovery.get("notes") or [])],
+        notes=[str(note) for note in (discovery.get("notes") or [])] + (
+            [f"AI Doctor auto-generated {', '.join(generated)} "
+             "(stored encrypted; no action needed)."] if generated else []),
         outcome=CheckOutcome.FAIL if missing else CheckOutcome.PASS,
     )
     if missing:
@@ -206,7 +249,12 @@ def write_runtime_env(
     resolved = report or validate_environment(db, plan, repository_url)
     # Every variable with an approved value is written, not only the required
     # ones: an optional variable the user chose to set is a deliberate override.
-    names = [item.name for item in resolved.variables if item.provided]
+    # validate_environment omits already-provided variables from the
+    # report, so the store is the authority on what to write (live
+    # 2026-12-28: auto-generated VAULT_MASTER_KEY stored but the
+    # runtime env file was written empty and the app crash-looped).
+    names = sorted(set(env_store.provided_names(db, repository_url))
+                   | {item.name for item in resolved.variables if item.provided})
     try:
         values = env_store.resolve_values(db, repository_url, names)
     except env_store.EnvironmentStoreError as exc:
