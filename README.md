@@ -93,7 +93,11 @@ previously entered hosts. Bootstrap tokens remain single-use, 10 minutes.
 
 - **"LaunchForge is already running (port 8000 is in use)"** — an old
   instance is still running in another terminal. Stop it there with
-  Ctrl+C, then rerun `.\start.ps1` (or `./start.sh`). The start script
+  Ctrl+C, then rerun `.\start.ps1` (or `./start.sh`). Ctrl+C stops
+  LaunchForge, the Doctor and the tunnel cleanly (exit 0, no tracebacks).
+  Terminal logging is quiet by default: successful dashboard polling
+  requests are hidden, deployment events and errors stay visible.
+  Set `LOG_LEVEL=debug` in `.env` to see every request. The start script
   never kills processes for you.
 - **".env is locked by another process"** — something (an old instance,
   an editor with `.env` open, antivirus) is holding the file while the

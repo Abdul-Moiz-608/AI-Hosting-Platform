@@ -20,4 +20,17 @@ function loadLocalEnv(): void {
 loadLocalEnv();
 const host = process.env.DOCTOR_HOST ?? "127.0.0.1";
 const port = Number(process.env.DOCTOR_PORT ?? 8010);
-createDoctorServer().listen(port, host, () => console.log(`AI Deployment Doctor listening on http://${host}:${port}`));
+const server = createDoctorServer();
+server.listen(port, host, () => console.log(`AI Deployment Doctor listening on http://${host}:${port}`));
+
+// Clean shutdown on Ctrl+C / SIGTERM from the start scripts: stop
+// accepting connections, let in-flight requests finish briefly, exit 0.
+let shuttingDown = false;
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
+}

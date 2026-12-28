@@ -811,3 +811,17 @@ needed; optional GITHUB_TOKEN hidden prompt in start scripts.
 New tests: `tests/test_github_rate_limit_git_first.py` (7). E2E: real
 public repo metadata + branch resolved via git with the API simulated
 rate-limited. Full suites re-run before push (see commit report).
+
+## Clean shutdown + log noise (2026-12-28)
+
+Ctrl+C no longer dumps KeyboardInterrupt/CancelledError tracebacks or a
+final 500: lifespan cancellation is handled, in-flight polling requests
+close with a quiet 503, uvicorn runs with `--timeout-graceful-shutdown 5`,
+the Doctor closes its HTTP server on SIGINT/SIGTERM, and both start
+scripts stop API + Doctor + tunnel, print "LaunchForge stopped cleanly."
+and exit 0. Successful dashboard polling GETs (`/api/health`,
+`/api/tunnel`, `/api/servers`, `/api/projects?verify=true`) are suppressed
+from the access log at `LOG_LEVEL=info` (default); POSTs and errors stay
+visible; `LOG_LEVEL=debug` shows everything. Verified with a real local
+start/stop cycle (exit 0, no tracebacks, polling 200s suppressed, 401s
+visible) plus 15 new tests. Suites: 543 Python + 80 Doctor passing.

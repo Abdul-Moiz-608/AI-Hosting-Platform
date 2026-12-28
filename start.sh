@@ -186,27 +186,44 @@ EOF
 
 DOCTOR_PID=""
 API_PID=""
-stop_doctor() {
+SHUTDOWN_REQUESTED=0
+stop_all() {
   local status=$?
+  trap - EXIT INT TERM
+  # Ctrl+C / SIGTERM is a clean stop, not a failure: report success.
+  [ "$SHUTDOWN_REQUESTED" = "1" ] && status=0
   # uvicorn runs in the background under `wait` so INT/TERM traps fire
   # immediately instead of being deferred until the foreground child exits.
   if [ -n "$API_PID" ] && kill -0 "$API_PID" 2>/dev/null; then
-    kill "$API_PID" 2>/dev/null || true
+    echo "Stopping LaunchForge..."
+    kill -TERM "$API_PID" 2>/dev/null || true
+    # Bounded graceful wait, then escalate so shutdown never hangs.
+    local waited=0
+    while kill -0 "$API_PID" 2>/dev/null && [ "$waited" -lt 20 ]; do
+      sleep 0.25; waited=$((waited + 1))
+    done
+    kill -TERM "$API_PID" 2>/dev/null || true
     wait "$API_PID" 2>/dev/null || true
   fi
   if [ -n "$DOCTOR_PID" ] && kill -0 "$DOCTOR_PID" 2>/dev/null; then
     echo "Stopping AI Doctor (pid $DOCTOR_PID)..."
-    kill "$DOCTOR_PID" 2>/dev/null || true
+    kill -TERM "$DOCTOR_PID" 2>/dev/null || true
+    local waited=0
+    while kill -0 "$DOCTOR_PID" 2>/dev/null && [ "$waited" -lt 20 ]; do
+      sleep 0.25; waited=$((waited + 1))
+    done
+    kill -KILL "$DOCTOR_PID" 2>/dev/null || true
     wait "$DOCTOR_PID" 2>/dev/null || true
     if [ "$(cat data/doctor.pid 2>/dev/null || true)" = "$DOCTOR_PID" ]; then
       rm -f data/doctor.pid
     fi
   fi
+  [ "$SHUTDOWN_REQUESTED" = "1" ] && echo "LaunchForge stopped cleanly."
   exit "$status"
 }
-trap stop_doctor EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap stop_all EXIT
+trap 'SHUTDOWN_REQUESTED=1; exit 0' INT
+trap 'SHUTDOWN_REQUESTED=1; exit 0' TERM
 
 # Expected Doctor build stamp (keep in sync with DOCTOR_BUILD_STAMP in
 # ai-deployment-doctor/src/integration/http.ts and start.ps1). A healthy
@@ -362,7 +379,10 @@ start_doctor() {
 }
 start_doctor
 
-echo "LaunchForge starting at http://127.0.0.1:8000"
-./.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
+echo "LaunchForge starting at http://127.0.0.1:8000 (Ctrl+C to stop)"
+LOG_LEVEL=$(printf '%s' "${LOG_LEVEL:-info}" | tr '[:upper:]' '[:lower:]')
+case "$LOG_LEVEL" in critical|error|warning|info|debug|trace) ;; *) LOG_LEVEL=info ;; esac
+./.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+  --log-level "$LOG_LEVEL" --timeout-graceful-shutdown 5 &
 API_PID=$!
 wait "$API_PID"

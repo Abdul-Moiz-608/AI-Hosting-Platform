@@ -23,6 +23,7 @@ import uvicorn
 
 try:
     from .config import get_settings
+    from .logging_config import configure_logging
     from .database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
     from .models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
     from .github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, BranchNotFound, RepositoryNotFound, RepositoryUrlError, fetch_branch, fetch_metadata, parse_repository_url
@@ -43,6 +44,7 @@ try:
     from .doctor_control import apply_remediation as control_apply_remediation, canary as control_canary, collect_evidence as control_collect_evidence, health as control_health, postvalidate as control_postvalidate, prevalidate as control_prevalidate, restart as control_restart, resume as control_resume, rollback as control_rollback
 except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from config import get_settings
+    from logging_config import configure_logging
     from database import Base, SessionLocal, engine, ensure_doctor_schema, ensure_environment_schema, ensure_part_c_schema, ensure_part_d_schema, ensure_part_e_schema, ensure_server_schema, get_db
     from models import DeploymentEvent, DeploymentJob, DeploymentPlanRecord, DeploymentRun, RepositoryAnalysis, Server
     from github import GitHubFetchError, GitHubRateLimitError, GitHubTimeoutError, BranchNotFound, RepositoryNotFound, RepositoryUrlError, fetch_branch, fetch_metadata, parse_repository_url
@@ -63,6 +65,7 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from doctor_control import apply_remediation as control_apply_remediation, canary as control_canary, collect_evidence as control_collect_evidence, health as control_health, postvalidate as control_postvalidate, prevalidate as control_prevalidate, restart as control_restart, resume as control_resume, rollback as control_rollback
 
 settings = get_settings()
+configure_logging(getattr(settings, 'log_level', 'info'))
 logger = logging.getLogger(__name__)
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -339,11 +342,19 @@ async def lifespan(_: FastAPI):
             tunnel_health_monitor.start()
     try:
         yield
+    except asyncio.CancelledError:
+        # Ctrl+C: uvicorn cancels the lifespan task while shutting down.
+        # That is a normal stop, not an error — clean up below and finish
+        # quietly instead of dumping a CancelledError traceback.
+        logger.info("LaunchForge shutting down...")
     finally:
         if tunnel_health_monitor is not None:
             tunnel_health_monitor.stop()
             tunnel_health_monitor = None
-        tunnel_manager.stop_all()
+        try:
+            tunnel_manager.stop_all()
+        except Exception:
+            logger.debug("Tunnel cleanup during shutdown failed", exc_info=True)
 
 
 def _safe_start_tunnel():
@@ -377,6 +388,16 @@ def _bearer_token(request) -> str:
 
 @app.middleware("http")
 async def require_admin_token(request, call_next):
+    try:
+        return await _require_admin_token(request, call_next)
+    except asyncio.CancelledError:
+        # In-flight polling request cancelled by Ctrl+C shutdown: close
+        # silently with 503 instead of a traceback + 500 in the terminal.
+        return JSONResponse(status_code=503,
+                            content={"detail": "LaunchForge is shutting down."})
+
+
+async def _require_admin_token(request, call_next):
     path = request.url.path
     if not path.startswith("/api/") or path in _PUBLIC_API_PATHS:
         return await call_next(request)
@@ -2271,4 +2292,6 @@ def handshake(server_id: str, facts: FactReport, authorization: str | None = Hea
     return {"status": server.status, "server_id": server.id, "agent_token": agent_token, "heartbeat_interval_minutes": HEARTBEAT_INTERVAL_MINUTES}
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=settings.api_port)
+    uvicorn.run("main:app", host="0.0.0.0", port=settings.api_port,
+                log_level=configure_logging(getattr(settings, "log_level", "info")),
+                timeout_graceful_shutdown=5)

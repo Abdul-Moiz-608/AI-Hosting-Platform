@@ -436,13 +436,22 @@ function Start-Doctor {
 }
 Start-Doctor
 
-Write-Host "LaunchForge starting at http://127.0.0.1:8000" -ForegroundColor Green
+Write-Host "LaunchForge starting at http://127.0.0.1:8000 (Ctrl+C to stop)" -ForegroundColor Green
+$logLevel = if ($env:LOG_LEVEL) { $env:LOG_LEVEL.ToLowerInvariant() } else { "info" }
+if ($logLevel -notin @("critical","error","warning","info","debug","trace")) { $logLevel = "info" }
 try {
-  & .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+  & .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 `
+    --log-level $logLevel --timeout-graceful-shutdown 5
+} catch [System.Management.Automation.PipelineStoppedException] {
+  # Ctrl+C: a clean stop, not an error - no traceback, exit 0 below.
+  Write-Host "Stopping LaunchForge..." -ForegroundColor Cyan
 } finally {
   if ($doctorProcess -and -not $doctorProcess.HasExited) {
     Write-Host "Stopping AI Doctor (pid $($doctorProcess.Id))..." -ForegroundColor Cyan
     Stop-Process -Id $doctorProcess.Id -Force -ErrorAction SilentlyContinue
+    try { $doctorProcess.WaitForExit(5000) | Out-Null } catch { }
     Remove-Item $doctorPidFile -Force -ErrorAction SilentlyContinue
   }
+  Write-Host "LaunchForge stopped cleanly." -ForegroundColor Green
 }
+exit 0
