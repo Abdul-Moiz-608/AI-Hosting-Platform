@@ -116,6 +116,12 @@ class Settings(BaseSettings):
     # retried up to ``github_retry_attempts`` times with exponential backoff.
     github_timeout_seconds: int = 30
     github_retry_attempts: int = 3
+    # Public-repo validation/branch lookup uses git ls-remote (no REST
+    # quota); the REST API is cached optional enrichment only. Optional
+    # GITHUB_TOKEN (fine-grained, read-only) enables private repos and
+    # raises the API limit to 5000/hour; it is never logged or shown.
+    github_prefer_git: bool = True
+    github_cache_ttl_seconds: int = 3600
 
     # Part D - deployment planning. Every value below is a planning input only;
     # nothing here executes on a server.

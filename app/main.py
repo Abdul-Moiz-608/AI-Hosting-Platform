@@ -847,7 +847,7 @@ def repository_metadata(payload: RepositoryRequest):
         raise HTTPException(404, str(exc)) from exc
     except GitHubRateLimitError as exc:
         logger.warning("GitHub API rate limit reached")
-        raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(getattr(exc, "retry_after_seconds", 60))}) from exc
     except GitHubTimeoutError as exc:
         logger.warning("GitHub metadata request timed out")
         raise HTTPException(504, str(exc)) from exc
@@ -886,7 +886,7 @@ def create_deployment_job(payload: DeploymentRequest, db: Session = Depends(get_
     except RepositoryNotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     except GitHubRateLimitError as exc:
-        raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(getattr(exc, "retry_after_seconds", 60))}) from exc
     except GitHubTimeoutError as exc:
         raise HTTPException(504, str(exc)) from exc
     except GitHubFetchError as exc:
@@ -903,7 +903,7 @@ def create_deployment_job(payload: DeploymentRequest, db: Session = Depends(get_
     except BranchNotFound as exc:
         raise HTTPException(422, str(exc)) from exc
     except GitHubRateLimitError as exc:
-        raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
+        raise HTTPException(429, str(exc), headers={"Retry-After": str(getattr(exc, "retry_after_seconds", 60))}) from exc
     except GitHubFetchError as exc:
         raise HTTPException(502, str(exc)) from exc
     # Duplicate project on the same server: explicit redeploy choice only.

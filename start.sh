@@ -74,6 +74,7 @@ LLM_API_KEY_2=
 LLM_BASE_URL_2=
 LLM_MODEL_2=
 LLM_PROVIDER_NAME_2=provider-2
+GITHUB_TOKEN=
 DOCTOR_URL=http://127.0.0.1:8010
 ENV
   chmod 600 .env 2>/dev/null || true # .env holds generated secrets
@@ -151,9 +152,10 @@ prompt_llm_key() { # $1=var name $2=label
 prompt_llm_key GROQ_API_KEY "Groq API key (main)"
 prompt_llm_key GROQ_API_KEY_FALLBACK "Groq API key (fallback, optional)"
 prompt_llm_key LLM_API_KEY_2 "Second provider API key (optional)"
+prompt_llm_key GITHUB_TOKEN "GitHub token (optional, private repos / higher API limit)"
 # LLM provider-pool placeholders: add only when absent, never overwrite.
 for pair in "GROQ_API_KEY_FALLBACK=" "LLM_API_KEY_2=" "LLM_BASE_URL_2=" \
-            "LLM_MODEL_2=" "LLM_PROVIDER_NAME_2=provider-2"; do
+            "LLM_MODEL_2=" "LLM_PROVIDER_NAME_2=provider-2" "GITHUB_TOKEN="; do
   key="${pair%%=*}"
   grep -Eq "^$key=" .env 2>/dev/null || printf '%s' "$ENV_ADDITIONS" | grep -Eq "^$key=" || ENV_ADDITIONS="${ENV_ADDITIONS}$pair
 "

@@ -801,3 +801,13 @@ Pinggy free tier now uses explicit `free@a.pinggy.io` with BatchMode/password-au
 - Proof: 521 Python + 80 Doctor tests passing (10 new). E2E installs with
   no pnpm/yarn/corepack preinstalled: pnpm, yarn, no-lockfile, monorepo
   subdir all HTTP 200; poetry install exit 0.
+
+## GitHub rate-limit git-first fix (2026-12-28)
+
+Public-repo validation/branch lookup moved to `git ls-remote`; REST API
+is cached (TTL + ETag) optional enrichment that degrades on 403/429 with
+exact reset countdown; UI auto-retries with countdown when API is truly
+needed; optional GITHUB_TOKEN hidden prompt in start scripts.
+New tests: `tests/test_github_rate_limit_git_first.py` (7). E2E: real
+public repo metadata + branch resolved via git with the API simulated
+rate-limited. Full suites re-run before push (see commit report).

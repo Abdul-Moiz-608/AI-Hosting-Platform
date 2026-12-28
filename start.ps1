@@ -94,6 +94,7 @@ LLM_API_KEY_2=
 LLM_BASE_URL_2=
 LLM_MODEL_2=
 LLM_PROVIDER_NAME_2=provider-2
+GITHUB_TOKEN=
 DOCTOR_URL=http://127.0.0.1:8010
 "@
   [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot ".env"), $envText,
@@ -195,7 +196,8 @@ if (-not $doctorToken) {
 $llmKeyPrompts = @(
   @("GROQ_API_KEY", "Groq API key (main)"),
   @("GROQ_API_KEY_FALLBACK", "Groq API key (fallback, optional)"),
-  @("LLM_API_KEY_2", "Second provider API key (optional)")
+  @("LLM_API_KEY_2", "Second provider API key (optional)"),
+  @("GITHUB_TOKEN", "GitHub token (optional, private repos / higher API limit)")
 )
 foreach ($pair in $llmKeyPrompts) {
   $keyName = $pair[0]
@@ -229,7 +231,7 @@ foreach ($pair in $llmKeyPrompts) {
 # LLM provider-pool placeholders: add only when absent, never overwrite.
 foreach ($pair in @(@("GROQ_API_KEY_FALLBACK",""), @("LLM_API_KEY_2",""),
                     @("LLM_BASE_URL_2",""), @("LLM_MODEL_2",""),
-                    @("LLM_PROVIDER_NAME_2","provider-2"))) {
+                    @("LLM_PROVIDER_NAME_2","provider-2"), @("GITHUB_TOKEN",""))) {
   if (-not $envAdditions.ContainsKey($pair[0]) -and
       -not ($envLines | Where-Object { $_ -match "^$($pair[0])=" })) {
     $envAdditions[$pair[0]] = $pair[1]

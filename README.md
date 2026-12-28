@@ -200,6 +200,26 @@ lockfile-mismatch, native-build-tool, Node-version, OOM and disk errors
 are repaired in-run with approved install modes and the same step is
 retried with a fresh resume budget — no manual retry instruction.
 
+## GitHub rate limits never block deployment
+
+Public-repository validation, default-branch and branch/commit lookup use
+`git ls-remote` (the same transport as the clone), which has no REST API
+quota. The GitHub REST API is optional enrichment only (description,
+stars, language), cached for an hour with ETag conditional requests; if
+it is rate-limited (HTTP 403/429), those details degrade and deployment
+proceeds via git, with the exact quota-reset countdown shown. If an API
+call is ever truly required, the dashboard waits out the reset and
+retries automatically — a deployment never sits stuck at Queued.
+
+`GITHUB_TOKEN` is optional: it enables **private** repositories and
+raises the REST limit to 5,000/hour. Create a fine-grained read-only
+token in one screen: GitHub → Settings → Developer settings →
+Fine-grained tokens → Generate new token → repository access: the repos
+you deploy → permissions: Contents = Read-only, Metadata = Read-only →
+Generate. Paste it only at the hidden `start.ps1` / `start.sh` prompt
+(Enter skips) or into local `.env` — never chat or GitHub. It is never
+logged or displayed.
+
 ## Deploy an application
 
 1. Paste a GitHub repository URL and validate it.

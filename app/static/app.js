@@ -103,6 +103,23 @@ async function fetchWithTimeout(url, init = {}, timeoutMs = 30000, timeoutHint =
 
 /* Backend errors arrive as detail: string | {message} | [{msg}] (422) or
    error/message. Never surface "[object Object]" to the user. */
+/* GitHub rate-limit countdown: when the API is truly needed and quota is
+   exhausted, show the exact reset countdown and retry automatically.
+   Public repos normally never reach this (git-first validation). */
+async function fetchWithRateLimitRetry(url, options, timeoutMs, onWait) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = await fetchWithTimeout(url, options, timeoutMs);
+    if (response.status !== 429) return response;
+    const retryAfter = Math.min(3600, Math.max(1,
+      parseInt(response.headers.get('Retry-After') || '60', 10) || 60));
+    for (let left = retryAfter; left > 0; left--) {
+      if (onWait) onWait(left);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+  return fetchWithTimeout(url, options, timeoutMs);
+}
+
 function apiErrorMessage(data, fallback) {
   const pick = value => {
     if (typeof value === 'string' && value.trim()) return value;
@@ -1856,11 +1873,16 @@ repositoryForm.addEventListener('submit', async event => {
 
     document.querySelector('#repository-loading').classList.remove('d-none');
 
-    const response = await fetchWithTimeout('/api/repositories/metadata', {
+    const response = await fetchWithRateLimitRetry('/api/repositories/metadata', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({ repository_url: value }),
-    }, 120000);
+    }, 120000, left => {
+      repositoryError.querySelector('.alert-message').textContent =
+        `GitHub API rate limit reached. Doctor is waiting for the quota reset and will retry automatically in ${left}s — no action needed.`;
+      repositoryError.classList.remove('d-none');
+    });
+    repositoryError.classList.add('d-none');
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(apiErrorMessage(data, 'Could not fetch repository metadata.'));
 
@@ -1893,7 +1915,10 @@ repositoryForm.addEventListener('submit', async event => {
       <span><i data-lucide="clock-3"></i>${data.last_commit ? relativeTime(data.last_commit) : 'Last commit unknown'}</span>`;
 
     document.querySelector('#repository-flags').textContent =
-      `${data.archived ? 'Archived' : 'Active'} · ${data.empty_repo ? 'Empty repository' : 'Files detected'} · ${data.visibility || 'Public'}`;
+      `${data.archived ? 'Archived' : 'Active'} · ${data.empty_repo ? 'Empty repository' : 'Files detected'} · ${data.visibility || 'Public'}` +
+      (data.api_rate_limited
+        ? ` · GitHub API limit reached — validated via git, deployment proceeds (quota resets in ~${data.api_retry_after_seconds || 60}s)`
+        : data.metadata_degraded ? ' · Details via git (GitHub API unavailable)' : '');
 
     repositoryCard.classList.remove('d-none');
     const branchInput = document.querySelector('#deploy-branch');
@@ -2146,7 +2171,7 @@ async function startDeployment(strategy, optionButton) {
   renderDeploymentProgress('QUEUED');
 
   try {
-    const createJob = (redeployExisting) => fetchWithTimeout('/api/deployment-jobs', {
+    const createJob = (redeployExisting) => fetchWithRateLimitRetry('/api/deployment-jobs', {
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({
@@ -2158,7 +2183,9 @@ async function startDeployment(strategy, optionButton) {
         confirmed:           true,
         redeploy_existing:   Boolean(redeployExisting),
       }),
-    }, 30000);
+    }, 30000, left => {
+      result.textContent = `GitHub API rate limit reached. Doctor is waiting for the quota reset and will retry automatically in ${left}s — deployment is not stuck.`;
+    });
     let response = await createJob(false);
     let data = await response.json().catch(() => ({}));
     if (!response.ok && data.detail?.code === 'DUPLICATE_PROJECT') {
