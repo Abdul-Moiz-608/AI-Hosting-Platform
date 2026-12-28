@@ -510,6 +510,17 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
                 exact_health.append(clean)
     if exact_health:
         lines = exact_health[-4:] + [ln for ln in lines if ln not in exact_health]
+    # Why each repair failed is evidence, verbatim from its output.
+    for fix in tried:
+        if str(fix.get("result") or "") == "FAILED" and fix.get("detail"):
+            detail_lines = [ln.strip()[:200] for ln in str(fix["detail"]).splitlines()
+                            if any(k in ln for k in (
+                                "LAUNCHFORGE_", "candidate:", "found:",
+                                "document root:", "not found", "FAILED"))]
+            for ln in detail_lines[-4:]:
+                entry = f"{fix.get('remediation_id')} failed: {ln}"
+                if entry not in lines:
+                    lines.append(entry)
     # The step's own log tail and the resource snapshot travel as their
     # own bounded fields: context for the dashboard/Doctor, never mixed
     # into root_cause_lines where a df row once posed as the exact error.

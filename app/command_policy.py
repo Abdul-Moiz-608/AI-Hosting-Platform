@@ -668,6 +668,89 @@ def _static_root_probe_shell(service: str, port: int, label: str) -> str:
         f"journalctl --unit={quote(service)} -n 40 --no-pager >&2 2>&1 || true; exit 1; fi; "
     )
 
+def _static_root_finder_shell(release: str) -> str:
+    """Shell setting $root_abs/$root_rel/$index_name to the real document
+    root, or exiting 1 with candidate evidence. Searches conventional
+    output dirs first, then the whole release recursively (nested
+    monorepo output, case-variant Index.html), preferring shallow dirs
+    with an assets sibling. Screenshot bug: only dist/build/out/public/.
+    at release top level were checked, so nested/absent output failed
+    silently and the chain ended."""
+    return (
+        f"release_dir={quote(release)}; root_abs=''; root_rel=''; index_name='index.html'; "
+        "echo '[launchforge] static root candidates:'; "
+        "for d in dist build out public output wwwroot .; do "
+        "for n in index.html Index.html INDEX.HTML index.htm; do "
+        "if [ -f \"$release_dir/$d/$n\" ]; then echo \"  candidate: $d/$n\"; "
+        "if [ -z \"$root_abs\" ]; then root_rel=$d; index_name=$n; "
+        "root_abs=$(cd \"$release_dir/$d\" 2>/dev/null && pwd -P); fi; fi; done; done; "
+        "found_list=$(find \"$release_dir\" -maxdepth 6 "
+        "\\( -name node_modules -o -name .git -o -name .venv \\) -prune -o "
+        "-type f \\( -iname 'index.html' -o -iname 'index.htm' \\) -print 2>/dev/null | head -40); "
+        "if [ -n \"$found_list\" ]; then echo \"$found_list\" | sed 's/^/  found: /'; fi; "
+        "if [ -z \"$root_abs\" ] && [ -n \"$found_list\" ]; then "
+        "best=''; best_score=9999; "
+        "old_ifs=$IFS; IFS=$(printf '\\n'); "
+        "for f in $found_list; do rel=${f#$release_dir/}; dir=${rel%/*}; "
+        "[ \"$dir\" = \"$rel\" ] && dir=.; "
+        "depth=$(printf '%s' \"$dir\" | awk -F/ '{print NF}'); score=$((depth * 10)); "
+        "case \"/$dir/\" in */dist/*|*/build/*|*/out/*|*/public/*) score=$((score - 5));; esac; "
+        "for a in assets static _next js css; do "
+        "[ -d \"$release_dir/$dir/$a\" ] && score=$((score - 3)); done; "
+        "if [ \"$score\" -lt \"$best_score\" ]; then best_score=$score; best=$f; fi; done; "
+        "IFS=$old_ifs; "
+        "if [ -n \"$best\" ]; then rel=${best#$release_dir/}; root_rel=${rel%/*}; "
+        "[ \"$root_rel\" = \"$rel\" ] && root_rel=.; index_name=${rel##*/}; "
+        "root_abs=$(cd \"$release_dir/$root_rel\" 2>/dev/null && pwd -P); fi; fi; "
+        "if [ -z \"$root_abs\" ] || [ ! -f \"$root_abs/$index_name\" ]; then "
+        "echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html anywhere in the release tree' >&2; "
+        "echo 'release tree (depth 3):' >&2; "
+        "find \"$release_dir\" -maxdepth 3 \\( -name node_modules -o -name .git \\) -prune -o -print >&2 2>/dev/null | head -60; "
+        "ls -la \"$release_dir\" >&2 2>/dev/null || true; exit 1; fi; "
+        "echo \"[launchforge] document root: $root_rel (index: $index_name)\"; "
+        # Service user must traverse parents and read the tree: a 750
+        # root-owned release made caddy answer 404 for every route.
+        "chmod a+rx \"$release_dir\" 2>/dev/null || true; "
+        "d=\"$root_abs\"; while [ \"$d\" != \"$release_dir\" ] && [ \"$d\" != / ]; do "
+        "chmod a+rx \"$d\" 2>/dev/null || true; d=$(dirname \"$d\"); done; "
+        "chmod -R a+rX \"$root_abs\" 2>/dev/null || true; "
+        "if [ \"$index_name\" != index.html ] && [ ! -e \"$root_abs/index.html\" ]; then "
+        "ln -s \"$index_name\" \"$root_abs/index.html\" 2>/dev/null || true; fi; "
+    )
+
+
+static_root_finder_shell = _static_root_finder_shell
+
+
+def _build_static_output(params, plan):
+    """Run the project's own build script to produce missing output.
+
+    Approved fixed template: manager chosen by lockfile, script name is
+    the literal 'build' from package.json (never caller-supplied shell).
+    """
+    release = params["release"]
+    return (
+        f"cd {quote(release)} || {{ echo 'release directory missing' >&2; exit 1; }}; "
+        "if [ ! -f package.json ]; then "
+        "echo 'LAUNCHFORGE_BUILD_NOT_AVAILABLE: no package.json in release' >&2; exit 1; fi; "
+        "if ! grep -q '\"build\"[[:space:]]*:' package.json; then "
+        "echo 'LAUNCHFORGE_BUILD_NOT_AVAILABLE: package.json has no build script' >&2; exit 1; fi; "
+        "export CI=true; "
+        "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then mgr='pnpm run build'; "
+        "elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then mgr='yarn build'; "
+        "elif [ -f bun.lockb ] && command -v bun >/dev/null 2>&1; then mgr='bun run build'; "
+        "else mgr='npm run build'; fi; "
+        "echo \"[launchforge] AI Doctor rebuilding static output: $mgr\"; "
+        "$mgr 2>&1 | tail -40; status=${PIPESTATUS[0]}; "
+        "if [ \"$status\" != 0 ]; then "
+        "echo \"LAUNCHFORGE_BUILD_FAILED: build script exited $status (tail above)\" >&2; exit 1; fi; "
+        "echo '[launchforge] build finished; index.html candidates now:'; "
+        "find . -maxdepth 4 \\( -name node_modules -o -name .git \\) -prune -o "
+        "-type f -iname 'index.html' -print 2>/dev/null | head -20; "
+        "echo 'LAUNCHFORGE_FIX_VERIFIED build-static-output'"
+    )
+
+
 def _serve_static_fallback(params: dict[str, Any], plan: dict[str, Any]) -> str:
     """Last-resort serving: python3 http.server over the real static root
     on the assigned port, as the owned service. ExecStart is rewritten
@@ -675,21 +758,16 @@ def _serve_static_fallback(params: dict[str, Any], plan: dict[str, Any]) -> str:
     service, release, port = params["service"], params["release"], int(params["port"])
     unit = f"/etc/systemd/system/{service}.service"
     return (
-        f"root=''; for d in dist build out public .; do "
-        f"if [ -f {quote(release)}/$d/index.html ]; then root=$d; break; fi; done; "
-        f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: "
-        f"no index.html under dist/build/out/public in release' >&2; "
-        f"find {quote(release)} -maxdepth 3 -name index.html >&2 2>/dev/null | head -20; exit 1; fi; "
-        f"python_bin=$(command -v python3 || echo /usr/bin/python3); "
-        f"if [ ! -x \"$python_bin\" ]; then echo 'python3 not found for static fallback' >&2; exit 1; fi; "
-        f"chmod a+rX {quote(release)}/\"$root\" 2>/dev/null || true; "
+        _static_root_finder_shell(release)
+        + "python_bin=$(command -v python3 || echo /usr/bin/python3); "
+        "if [ ! -x \"$python_bin\" ]; then echo 'python3 not found for static fallback' >&2; exit 1; fi; "
         + _execstart_rewrite_shell(
             unit,
             f"$python_bin -m http.server {port} --bind 0.0.0.0 "
-            f"--directory {release}/$root")
+            "--directory $root_abs")
         + _static_root_probe_shell(service, port, "fallback static")
-        + f"echo \"AI Doctor fallback: serving $root via python3 http.server on {port}\"; "
-        f"echo 'LAUNCHFORGE_FIX_VERIFIED static-fallback'")
+        + f"echo \"AI Doctor fallback: serving $root_rel via python3 http.server on {port}\"; "
+        "echo 'LAUNCHFORGE_FIX_VERIFIED static-fallback'")
 
 
 def _repair_nginx_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
@@ -819,37 +897,34 @@ def _rollback_to_previous_release(params: dict[str, Any], plan: dict[str, Any]) 
 
 
 def _repair_static_root(params, plan):
-    """Point generated serving config at real build output (dist/build/out/public).
+    """Point generated serving config at the real document root.
 
-    Only LaunchForge-generated unit/config is rewritten; user code
-    untouched. SPA fallback via generated Caddyfile try_files.
-    ExecStart is rewritten inside [Service] (appending after [Install]
-    made systemd ignore it), config validated before restart, and the
-    fix is verified by HTTP probe before LAUNCHFORGE_FIX_VERIFIED.
+    Recursive index.html discovery (nested/case-variant output),
+    candidate evidence on failure, permissions repaired for the
+    service user, ExecStart inside [Service], config validated,
+    HTTP-probe verified before LAUNCHFORGE_FIX_VERIFIED.
     """
     service = params["service"]; release = params["release"]; port = int(params["port"])
     unit = f"/etc/systemd/system/{service}.service"
     cfg = release + "/deploy/launchforge-static.Caddyfile"
     return (
-        f"root=''; for d in dist build out public .; do "
-        f"if [ -f {quote(release)}/$d/index.html ]; then root=$d; break; fi; done; "
-        f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html under dist/build/out/public in release' >&2; "
-        f"find {quote(release)} -maxdepth 3 -name index.html >&2 2>/dev/null | head -20; exit 1; fi; "
-        f"caddy_bin=$(command -v caddy || echo /usr/bin/caddy); "
-        f"if [ ! -x \"$caddy_bin\" ]; then echo 'caddy binary not found for static serving' >&2; exit 1; fi; "
+        _static_root_finder_shell(release)
+        + "caddy_bin=$(command -v caddy || echo /usr/bin/caddy); "
+        "if [ ! -x \"$caddy_bin\" ]; then echo 'caddy binary not found for static serving' >&2; exit 1; fi; "
         f"mkdir -p {quote(release + '/deploy')}; "
-        f"printf ':%s {{\n\troot * %s/%s\n\t@spa not file\n\trewrite @spa /index.html\n\tfile_server\n}}\n' "
-        f"{quote(str(port))} {quote(release)} \"$root\" > {quote(cfg)}; "
+        f"printf ':%s {{\\n\\troot * %s\\n\\t@spa not file\\n\\trewrite @spa /%s\\n\\tfile_server\\n}}\\n' "
+        f"{quote(str(port))} \"$root_abs\" \"$index_name\" > {quote(cfg)}; "
         f"\"$caddy_bin\" validate --config {quote(cfg)} --adapter caddyfile "
         f">/tmp/lf-static-validate.log 2>&1 || "
         f"{{ echo 'LAUNCHFORGE_CADDY_CONFIG_INVALID: generated static config rejected:' >&2; "
         f"cat /tmp/lf-static-validate.log >&2; cat -n {quote(cfg)} >&2; exit 1; }}; "
-        f"chmod a+rX {quote(release)}/\"$root\" {quote(cfg)} 2>/dev/null || true; "
+        f"chmod a+r {quote(cfg)} 2>/dev/null || true; "
         + _execstart_rewrite_shell(
             unit, f"$caddy_bin run --config {cfg} --adapter caddyfile")
         + _static_root_probe_shell(service, port, "static-root")
-        + f"echo \"AI Doctor repaired static serving root to $root with SPA fallback; health verified on port {port}\"; "
-        f"echo 'LAUNCHFORGE_FIX_VERIFIED static-root'")
+        + f"echo \"AI Doctor repaired static serving root to $root_rel with SPA fallback; health verified on port {port}\"; "
+        "echo 'LAUNCHFORGE_FIX_VERIFIED static-root'")
+
 
 INSTALL_REPAIR_MODES = frozenset({
     "legacy-peer-deps", "clean-cache", "registry-retry",
@@ -1496,6 +1571,10 @@ REMEDIATIONS: dict[str, RemediationSpec] = {
                         "(dist/build/out/public) with SPA fallback and restart",
                         True, {"service": "service", "release": "path", "port": "port"},
                         _repair_static_root),
+        RemediationSpec("BUILD_STATIC_OUTPUT",
+                        "Run the project's own build script (manager by lockfile) "
+                        "to produce missing static output, then re-serve",
+                        True, {"release": "path"}, _build_static_output),
         RemediationSpec("REPAIR_DEPENDENCY_INSTALL",
                         "Arm an approved dependency-install repair mode (legacy peer "
                         "deps, cache clean, registry retry, lockfile fallback, "
@@ -2637,6 +2716,20 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     signature="permission-denied",
                     next_action=(f"Grant '{user}' ownership/write access to the deployment data "
                                  "directory, then retry."))
+
+    # ── Static document root missing (pre-start or health) ───────────────
+    if "launchforge_static_root_not_found" in low or "launchforge_static_serve_failed" in low:
+        if service and _SAFE_SERVICE.match(service) and safe_release and host_port:
+            return diag("LAUNCHFORGE_ENGINE", "LAUNCHFORGE", 0.95, "REPAIR_STATIC_ROOT",
+                        {"service": service, "release": safe_release, "port": int(host_port)},
+                        root_cause=("No index.html was found in the serving document root; "
+                                    "the build output is missing, nested, or unreadable by "
+                                    "the service user (candidate evidence in the excerpt)."),
+                        signature="static-root-not-found",
+                        next_action=("AI Doctor searches the whole release for index.html, "
+                                     "rebuilds the output if absent, repairs permissions, "
+                                     "serves it with SPA fallback and verifies health in "
+                                     "the same run; no manual action is needed."))
 
     # ── Health-check specific: wrong port / wrong path ────────────────────
     if step_id == "VERIFY_HEALTH":

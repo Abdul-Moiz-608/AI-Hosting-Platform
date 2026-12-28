@@ -33,7 +33,8 @@ try:
     from .deployment_resources import system_identity
     from .command_policy import (
         PolicyViolation, audit_entry, classify_failure,
-        placeholder_normalization_shell, render_command, validate_request,
+        placeholder_normalization_shell, render_command, static_root_finder_shell,
+        validate_request,
     )
     from .doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
@@ -59,7 +60,8 @@ except ImportError:  # Supports the existing direct `python main.py` entrypoint.
     from deployment_resources import system_identity
     from command_policy import (
         PolicyViolation, audit_entry, classify_failure,
-        placeholder_normalization_shell, render_command, validate_request,
+        placeholder_normalization_shell, render_command, static_root_finder_shell,
+        validate_request,
     )
     from doctor_tools import (
         build_step_diagnostics, collect_service_diagnostics, collect_step_diagnostics, diagnostics_text,
@@ -995,7 +997,22 @@ def _start_service(ctx: StepContext) -> str:
     unit_file = quote(f"/etc/systemd/system/{ctx.service}.service")
     port = ctx.host_port or ctx.app_port
     launcher = quote(ctx.release + "/deploy/start.sh") if ctx.release else ""
+    # Pre-start document-root verification for static/SPA serving:
+    # index.html must exist in the real root BEFORE the service starts,
+    # so Doctor repairs (or rebuilds) here instead of at health check.
+    framework = str(ctx.detection.get("framework") or "").lower()
+    start_cmd = str(ctx.detection.get("start_command") or "")
+    staticish = bool(ctx.detection.get("static_output_dir")) or "file-server" in start_cmd \
+        or framework.startswith(("react", "vue", "angular", "svelte", "static"))
+    root_check = ""
+    if staticish and ctx.release:
+        root_check = (
+            "( " + static_root_finder_shell(ctx.release)
+            + "echo \"[launchforge] static document root verified before start: $root_rel\"; "
+            ") || { echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html in the "
+            "release before start; AI Doctor will rebuild/repair in this run' >&2; exit 1; }; ")
     return (
+        root_check + (
         # Normalize the *installed* unit and generated launcher on every
         # start, not only at install time: a resume/retry that skips
         # INSTALL_SERVICE_UNIT (e.g. resuming from START_SERVICE or
@@ -1042,7 +1059,7 @@ def _start_service(ctx: StepContext) -> str:
         f"echo 'LAUNCHFORGE_SERVICE_START_FAILED: {ctx.service} did not become active; "
         f"the journal lines above are the root-cause evidence.' >&2; "
         f"exit 1"
-    )
+    ))
 
 
 def _verify_health(ctx: StepContext) -> str:
@@ -1711,7 +1728,13 @@ def run_plan(
                 same_id_tried = sum(
                     1 for fix in tried_fixes
                     if fix.get("remediation_id") == cand.remediation_id)
-                if cand_sig not in tried_remediations and same_id_tried < 2:
+                # A fix may be retried after a DIFFERENT intervening
+                # strategy changed the state (static-root -> build ->
+                # static-root); identical consecutive repeats stay banned.
+                intervening = bool(tried_fixes) and tried_fixes[-1].get(
+                    "remediation_id") != cand.remediation_id
+                if same_id_tried < 2 and (
+                        cand_sig not in tried_remediations or intervening):
                     diagnosis = cand
                     break
             evidence_lines = [ln.strip()[:200] for ln in evidence.text.splitlines()
@@ -1798,7 +1821,11 @@ def run_plan(
                     timeout=settings.execution_remediation_timeout_seconds,
                 )
                 fix_ok = bool(fix_result.ok)
-                fix_detail = (fix_result.stderr or fix_result.stdout or "").strip()[-500:]
+                # Full repair output is evidence: why a repair failed
+                # (candidate roots, validate error, probe result) must
+                # reach the diagnostics panel, not vanish.
+                fix_detail = ((fix_result.stdout or "") + "\n"
+                              + (fix_result.stderr or "")).strip()[-2000:]
             except Exception as exc:  # transport drop etc.
                 fix_ok, fix_detail = False, str(exc)
             # A fix command exiting 0 is not proof: it is APPLIED until

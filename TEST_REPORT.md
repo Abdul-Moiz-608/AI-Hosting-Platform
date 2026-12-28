@@ -845,3 +845,13 @@ visible) plus 15 new tests. Suites: 543 Python + 80 Doctor passing.
 - Proof: corrupt generated Caddyfile shell E2E with real caddy validate
   regenerated minimal http-only config and verified; 550 Python +
   80 Doctor tests passing. His Linode retry remains final proof.
+
+## 2026-12-28 static-root chain continuation
+
+REPAIR_STATIC_ROOT failing once no longer ends the deployment: the
+fallback chain (python http.server -> BUILD_STATIC_OUTPUT rebuild ->
+reinstall unit -> restart) is unconditional, a fix may retry after an
+intervening strategy, repair failure output is surfaced as evidence,
+document root is discovered recursively (nested/case-variant) with
+candidate evidence, permissions repaired, and index.html is verified
+before service start. Python suite: 564 passed; Doctor TS: 80 passed.

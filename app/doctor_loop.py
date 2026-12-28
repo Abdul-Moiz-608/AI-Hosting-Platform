@@ -243,12 +243,20 @@ def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagno
             add("REINSTALL_SERVICE_UNIT",
                 {"release": release, "service": service, "slug": slug},
                 "reinstall the generated unit, then restart")
-        # Static/SPA serving: journal may show caddy "serving static
-        # files" while every route 404s (wrong root) - repair root,
-        # then python fallback, each HTTP-probe verified.
+        # Static/SPA serving chain. REPAIR_STATIC_ROOT as primary is
+        # itself proof this is static serving - gating the fallback on
+        # detection flags (staticish) ended the deployment after ONE
+        # failed repair in the 2026-12-28 screenshot. Chain is
+        # unconditional: python fallback -> rebuild output -> reinstall
+        # unit -> restart, each HTTP-probe verified, until health 200.
         start_cmd = str(det.get("start_command") or "")
-        staticish = bool(det.get("static_output_dir")) or "file-server" in start_cmd \
-            or str(det.get("framework") or "") in {"React", "Vue", "Angular", "Static"}
+        staticish = rid == "REPAIR_STATIC_ROOT" or bool(det.get("static_output_dir")) \
+            or "file-server" in start_cmd \
+            or str(det.get("framework") or "").lower().startswith(
+                ("react", "vue", "angular", "svelte", "static"))
+        service = service or str(params.get("service") or "")
+        release = release or str(params.get("release") or "")
+        port = port or (params.get("port") if isinstance(params.get("port"), int) else 0)
         if staticish and service and release and port:
             if rid != "REPAIR_STATIC_ROOT":
                 add("REPAIR_STATIC_ROOT",
@@ -257,6 +265,14 @@ def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagno
             add("SERVE_STATIC_FALLBACK",
                 {"service": service, "release": release, "port": int(port)},
                 "python3 http.server fallback, HTTP-verified")
+            add("BUILD_STATIC_OUTPUT", {"release": release},
+                "run the project build script to produce missing output, then re-serve")
+            if slug:
+                add("REINSTALL_SERVICE_UNIT",
+                    {"release": release, "service": service, "slug": slug},
+                    "reinstall the generated unit, then restart")
+            add("RESTART_OWNED_SERVICE", {"service": service},
+                "restart the owned service and re-probe health")
     elif rid == "REPAIR_CADDY_CONFIG":
         # Relentless chain: minimal known-good config -> bypass proxy
         # (direct IP:port live link) -> static-root repair -> python
@@ -281,6 +297,17 @@ def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagno
                 {"service": service, "release": rel, "port": int(port)},
                 "python3 http.server fallback, HTTP-verified")
         add("RELOAD_PROXY", {}, "reload the managed proxy")
+    elif rid == "BUILD_STATIC_OUTPUT":
+        service = str(resources.get("service_name") or "")
+        port = resources.get("host_port") if isinstance(resources.get("host_port"), int) else 0
+        rel = str(params.get("release") or release)
+        if service and rel and port:
+            add("REPAIR_STATIC_ROOT",
+                {"service": service, "release": rel, "port": int(port)},
+                "serve the freshly built output with SPA fallback")
+            add("SERVE_STATIC_FALLBACK",
+                {"service": service, "release": rel, "port": int(port)},
+                "python3 http.server over the freshly built output")
     elif rid == "REPAIR_NGINX_CONFIG":
         add("RELOAD_PROXY", {}, "reload the managed proxy")
     elif rid == "REPAIR_ENTRYPOINT":
