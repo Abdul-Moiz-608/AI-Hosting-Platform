@@ -1083,7 +1083,7 @@ def _verify_health(ctx: StepContext) -> str:
     )
     return (
         f"dead=0; attempt=0; last_code=000; "
-        f"probe() {{ curl -sS -m 5 -o /dev/null -w '%{{http_code}}' \"{base}$1\" 2>/dev/null || echo 000; }}; "
+        f"probe() {{ c=$(curl -s -m 5 -o /dev/null -w '%{{http_code}}' \"{base}$1\" 2>/dev/null); echo \"${{c:-000}}\"; }}; "
         f"for attempt in $(seq 1 30); do "
         f"code=$(probe {quote(ctx.health_path)}); last_code=$code; "
         f"case \"$code\" in "
@@ -1107,7 +1107,7 @@ def _verify_health(ctx: StepContext) -> str:
         f"if [ -n \"$found\" ]; then "
         f"echo \"healthy after $attempt attempt(s) on $found; "
         f"LAUNCHFORGE_HEALTH_PATH_DISCOVERED=$found\"; exit 0; fi; "
-        f"if [ \"$saw_client_error\" = 1 ] && [ \"$saw_server_error\" = 0 ] && {service_active}; then "
+        f"if [ \"$saw_client_error\" = 1 ] && [ \"$saw_server_error\" = 0 ] && {service_active} && [ \"$attempt\" -ge 5 ]; then "
         f"echo \"AI Doctor fixing: application is running but every probed route returned 404 "
         f"(probed: {' '.join(ctx.health_candidates)}); diagnosing serving root/routes. "
         f"LAUNCHFORGE_HEALTH_NO_ROUTE=1\"; "
@@ -1704,7 +1704,14 @@ def run_plan(
                 if not cand.remediation_id:
                     continue
                 cand_sig = f"{cand.remediation_id}:{sorted(cand.params.items())}"
-                if cand_sig not in tried_remediations:
+                # No-progress detection: same remediation applied twice
+                # without the step passing is banned for this run (the
+                # screenshot looped REPAIR_CADDY_CONFIG 3x); Doctor must
+                # move to the next hypothesis instead.
+                same_id_tried = sum(
+                    1 for fix in tried_fixes
+                    if fix.get("remediation_id") == cand.remediation_id)
+                if cand_sig not in tried_remediations and same_id_tried < 2:
                     diagnosis = cand
                     break
             evidence_lines = [ln.strip()[:200] for ln in evidence.text.splitlines()
@@ -1801,6 +1808,11 @@ def run_plan(
             verified = fix_ok and "LAUNCHFORGE_FIX_VERIFIED" in (
                 (fix_result.stdout or "") + (fix_result.stderr or "")) \
                 if 'fix_result' in locals() else False
+            if step_id == "VERIFY_HEALTH":
+                # Health-step fixes are FIXED only when the retried
+                # health probe passes (upgraded on step success), never
+                # on a config-validate marker alone.
+                verified = False
             tried_fixes.append({
                 "remediation_id": spec.id,
                 "classification": diagnosis.classification,

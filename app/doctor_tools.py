@@ -494,6 +494,22 @@ def build_step_diagnostics(plan: dict, step_id: str, step_output: str,
                          else properties.get("WorkingDirectory", ""))
 
     lines = root_cause_lines(combined)
+    # Exact health evidence first: probe URL/result, service state,
+    # listening socket, and positive serving lines - never only
+    # "logs name no specific error".
+    exact_health = []
+    for line in combined.splitlines():
+        low_line = line.lower()
+        if any(k in low_line for k in (
+                "no healthy response from", "launchforge_service_inactive",
+                "launchforge_service_crash_loop", "launchforge_health_no_route",
+                "nothing is listening on port", "caddy serving static files",
+                "server running", "active: ", "main pid:")):
+            clean = line.strip()[:200]
+            if clean and clean not in exact_health:
+                exact_health.append(clean)
+    if exact_health:
+        lines = exact_health[-4:] + [ln for ln in lines if ln not in exact_health]
     # The step's own log tail and the resource snapshot travel as their
     # own bounded fields: context for the dashboard/Doctor, never mixed
     # into root_cause_lines where a df row once posed as the exact error.

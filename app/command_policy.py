@@ -625,34 +625,71 @@ def _repair_caddy_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
         "echo 'LAUNCHFORGE_FIX_VERIFIED caddy-config'")
 
 
+def _execstart_rewrite_shell(unit: str, exec_line_shell: str) -> str:
+    """Shell that replaces ExecStart INSIDE the unit's [Service] section.
+
+    Screenshot bug: both static repairs appended ExecStart at end of
+    file, after [Install]; systemd ignores unknown keys there, so the
+    service had no ExecStart and could never start - the fallback
+    "failed" for a LaunchForge-generated reason. exec_line_shell is a
+    shell expression (may reference $root/$caddy_bin variables).
+    """
+    return (
+        f"tmp=$(mktemp); grep -v '^ExecStart=' {quote(unit)} > \"$tmp\" 2>/dev/null || true; "
+        f"if grep -q '^\\[Service\\]' \"$tmp\"; then "
+        f"awk -v exec=\"{exec_line_shell}\" "
+        "'/^\\[Service\\]/{print; print \"ExecStart=\" exec; next} {print}' "
+        f"\"$tmp\" > \"$tmp.new\" && mv \"$tmp.new\" \"$tmp\"; "
+        f"else printf '\\n[Service]\\nExecStart=%s\\n' \"{exec_line_shell}\" >> \"$tmp\"; fi; "
+        f"install -m 644 \"$tmp\" {quote(unit)}; rm -f \"$tmp\"; "
+    )
+
+
+def _static_root_probe_shell(service: str, port: int, label: str) -> str:
+    """Stop own service, wait port free, restart, HTTP-probe verify."""
+    return (
+        f"systemctl daemon-reload; systemctl reset-failed {quote(service)} "
+        f">/dev/null 2>&1 || true; systemctl stop {quote(service)} >/dev/null 2>&1 || true; "
+        f"for i in $(seq 1 10); do ss -ltn 2>/dev/null | grep -qE '[:.]{port}\\b' || break; sleep 1; done; "
+        f"systemctl restart {quote(service)} || "
+        f"{{ echo '{label} service would not start' >&2; "
+        f"systemctl status {quote(service)} --no-pager -l >&2 2>&1 || true; "
+        f"journalctl --unit={quote(service)} -n 40 --no-pager >&2 2>&1 || true; exit 1; }}; "
+        f"healthy=0; code=000; for attempt in $(seq 1 15); do "
+        f"code=$(curl -s -o /dev/null -w '%{{http_code}}' -m 5 "
+        f"{quote(f'http://127.0.0.1:{port}/')} 2>/dev/null || echo 000); "
+        f"case \"$code\" in 2*|3*) healthy=1; break;; esac; sleep 2; done; "
+        f"if [ \"$healthy\" != 1 ]; then "
+        f"echo \"LAUNCHFORGE_STATIC_SERVE_FAILED: {label} did not answer HTTP 200 "
+        f"on http://127.0.0.1:{port}/ (last HTTP $code)\" >&2; "
+        f"systemctl status {quote(service)} --no-pager -l >&2 2>&1 || true; "
+        f"(ss -ltnp 2>/dev/null || ss -ltn) | grep -E '[:.]{port}\\b' >&2 "
+        f"|| echo 'nothing is listening on port {port}' >&2; "
+        f"journalctl --unit={quote(service)} -n 40 --no-pager >&2 2>&1 || true; exit 1; fi; "
+    )
+
 def _serve_static_fallback(params: dict[str, Any], plan: dict[str, Any]) -> str:
     """Last-resort serving: python3 http.server over the real static root
-    on the assigned port, as the owned service. Verified by HTTP probe;
-    only then LAUNCHFORGE_FIX_VERIFIED."""
+    on the assigned port, as the owned service. ExecStart is rewritten
+    inside [Service]; verified by HTTP probe before FIXED."""
     service, release, port = params["service"], params["release"], int(params["port"])
     unit = f"/etc/systemd/system/{service}.service"
     return (
         f"root=''; for d in dist build out public .; do "
         f"if [ -f {quote(release)}/$d/index.html ]; then root=$d; break; fi; done; "
         f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: "
-        f"no index.html to serve' >&2; exit 1; fi; "
-        f"tmp=$(mktemp); grep -v '^ExecStart=' {quote(unit)} > \"$tmp\" 2>/dev/null || true; "
-        f"printf 'ExecStart=/usr/bin/python3 -m http.server %s --bind 0.0.0.0 "
-        f"--directory %s/%s\\n' {quote(str(port))} {quote(release)} \"$root\" >> \"$tmp\"; "
-        f"install -m 644 \"$tmp\" {quote(unit)}; rm -f \"$tmp\"; "
-        f"systemctl daemon-reload && systemctl reset-failed {quote(service)} "
-        f">/dev/null 2>&1 || true; systemctl restart {quote(service)} || "
-        f"{{ echo 'fallback static service would not start' >&2; "
-        f"journalctl --unit={quote(service)} -n 30 --no-pager >&2 2>&1 || true; exit 1; }}; "
-        f"healthy=0; for attempt in $(seq 1 15); do "
-        f"code=$(curl -s -o /dev/null -w '%{{http_code}}' -m 5 "
-        f"{quote(f'http://127.0.0.1:{port}/')} || echo 000); "
-        f"case \"$code\" in 2*|3*) healthy=1; break;; esac; sleep 2; done; "
-        f"if [ \"$healthy\" != 1 ]; then echo 'fallback static serving did not "
-        f"answer HTTP 200 on port {port}' >&2; exit 1; fi; "
-        f"echo \"AI Doctor fallback: serving $root via python3 http.server on {port}\"; "
+        f"no index.html under dist/build/out/public in release' >&2; "
+        f"find {quote(release)} -maxdepth 3 -name index.html >&2 2>/dev/null | head -20; exit 1; fi; "
+        f"python_bin=$(command -v python3 || echo /usr/bin/python3); "
+        f"if [ ! -x \"$python_bin\" ]; then echo 'python3 not found for static fallback' >&2; exit 1; fi; "
+        f"chmod a+rX {quote(release)}/\"$root\" 2>/dev/null || true; "
+        + _execstart_rewrite_shell(
+            unit,
+            f"$python_bin -m http.server {port} --bind 0.0.0.0 "
+            f"--directory {release}/$root")
+        + _static_root_probe_shell(service, port, "fallback static")
+        + f"echo \"AI Doctor fallback: serving $root via python3 http.server on {port}\"; "
         f"echo 'LAUNCHFORGE_FIX_VERIFIED static-fallback'")
-
 
 
 def _repair_nginx_config(params: dict[str, Any], plan: dict[str, Any]) -> str:
@@ -784,27 +821,35 @@ def _rollback_to_previous_release(params: dict[str, Any], plan: dict[str, Any]) 
 def _repair_static_root(params, plan):
     """Point generated serving config at real build output (dist/build/out/public).
 
-    Only LaunchForge-generated unit/config is rewritten; user code untouched.
-    SPA fallback via generated Caddyfile try_files.
+    Only LaunchForge-generated unit/config is rewritten; user code
+    untouched. SPA fallback via generated Caddyfile try_files.
+    ExecStart is rewritten inside [Service] (appending after [Install]
+    made systemd ignore it), config validated before restart, and the
+    fix is verified by HTTP probe before LAUNCHFORGE_FIX_VERIFIED.
     """
-    service = params["service"]; release = params["release"]; port = params["port"]
+    service = params["service"]; release = params["release"]; port = int(params["port"])
     unit = f"/etc/systemd/system/{service}.service"
+    cfg = release + "/deploy/launchforge-static.Caddyfile"
     return (
         f"root=''; for d in dist build out public .; do "
         f"if [ -f {quote(release)}/$d/index.html ]; then root=$d; break; fi; done; "
-        f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html under dist/build/out/public in release' >&2; exit 1; fi; "
+        f"if [ -z \"$root\" ]; then echo 'LAUNCHFORGE_STATIC_ROOT_NOT_FOUND: no index.html under dist/build/out/public in release' >&2; "
+        f"find {quote(release)} -maxdepth 3 -name index.html >&2 2>/dev/null | head -20; exit 1; fi; "
+        f"caddy_bin=$(command -v caddy || echo /usr/bin/caddy); "
+        f"if [ ! -x \"$caddy_bin\" ]; then echo 'caddy binary not found for static serving' >&2; exit 1; fi; "
         f"mkdir -p {quote(release + '/deploy')}; "
         f"printf ':%s {{\n\troot * %s/%s\n\t@spa not file\n\trewrite @spa /index.html\n\tfile_server\n}}\n' "
-        f"{quote(str(port))} {quote(release)} \"$root\" > {quote(release + '/deploy/launchforge-static.Caddyfile')}; "
-        f"tmp=$(mktemp); grep -v '^ExecStart=' {quote(unit)} > \"$tmp\" || true; "
-        f"printf 'ExecStart=/usr/bin/caddy run --config %s --adapter caddyfile\n' "
-        f"{quote(release + '/deploy/launchforge-static.Caddyfile')} >> \"$tmp\"; "
-        f"install -m 644 \"$tmp\" {quote(unit)}; rm -f \"$tmp\"; "
-        f"systemctl daemon-reload && systemctl reset-failed {quote(service)} >/dev/null 2>&1 || true; "
-        f"systemctl restart {quote(service)}; "
-        f"echo \"AI Doctor repaired static serving root to $root with SPA fallback; service restarted\""
-    )
-
+        f"{quote(str(port))} {quote(release)} \"$root\" > {quote(cfg)}; "
+        f"\"$caddy_bin\" validate --config {quote(cfg)} --adapter caddyfile "
+        f">/tmp/lf-static-validate.log 2>&1 || "
+        f"{{ echo 'LAUNCHFORGE_CADDY_CONFIG_INVALID: generated static config rejected:' >&2; "
+        f"cat /tmp/lf-static-validate.log >&2; cat -n {quote(cfg)} >&2; exit 1; }}; "
+        f"chmod a+rX {quote(release)}/\"$root\" {quote(cfg)} 2>/dev/null || true; "
+        + _execstart_rewrite_shell(
+            unit, f"$caddy_bin run --config {cfg} --adapter caddyfile")
+        + _static_root_probe_shell(service, port, "static-root")
+        + f"echo \"AI Doctor repaired static serving root to $root with SPA fallback; health verified on port {port}\"; "
+        f"echo 'LAUNCHFORGE_FIX_VERIFIED static-root'")
 
 INSTALL_REPAIR_MODES = frozenset({
     "legacy-peer-deps", "clean-cache", "registry-retry",
@@ -2396,9 +2441,17 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     next_action="Fix the manifest/lockfile in the project and commit it, then retry.")
 
     # ── Caddy / proxy configuration ───────────────────────────────────────
+    # Positive evidence only: a static app's unit legitimately contains
+    # "caddy ... --config ..." and "StandardError=journal"; the loose
+    # caddy+config+error match misclassified every such health failure
+    # as a proxy config rejection and looped the proxy repair while the
+    # app service itself was not answering.
     if any(m in low for m in ("adapting config using caddyfile", "parsing caddyfile",
-                               "caddyfile:", "error: adapting config")) or (
-            "caddy" in low and "config" in low and ("error" in low or "invalid" in low)):
+                               "error: adapting config", "launchforge_caddy_config_invalid",
+                               "launchforge_user_caddyfile_invalid",
+                               "invalid caddyfile", "unrecognized directive",
+                               "caddyfile input is not formatted")) or (
+            "caddyfile:" in low and ("error" in low or "invalid" in low)):
         if safe_release:
             return diag("REVERSE_PROXY_FAILURE", "LAUNCHFORGE", 0.88, "REPAIR_CADDY_CONFIG",
                         {"release": safe_release, "slug": slug, "mode": "validate"},
@@ -2700,15 +2753,37 @@ def classify_failure(step_id: str, output: str, plan: dict[str, Any]) -> Diagnos
                     next_action=("Fix the file and line named in the traceback/error lines, commit "
                                  "the fix, and retry. LaunchForge never modifies application code."))
 
-    if step_id == "VERIFY_HEALTH" and ("no healthy response" in low or "health" in low and "timed out" in low):
-            return diag("APPLICATION_STARTUP_FAILURE", "INFRA", 0.82, "WAIT_AND_RETRY", {},
-                        root_cause=("The application never answered its health check in time; the "
-                                    "journal excerpt shows whether it crashed, is still starting, "
-                                    "or is listening on another port."),
-                        signature="health-timeout",
-                        next_action=("Read the journal excerpt: fix the crash it shows, or make the "
-                                     f"app listen on port {host_port or 'the assigned port'} and answer "
-                                     f"{resources.get('health_check_path') or '/'} with 200, then retry."))
+    if step_id == "VERIFY_HEALTH" and ("no healthy response" in low
+                                       or "launchforge_service_inactive" in low
+                                       or "launchforge_service_crash_loop" in low
+                                       or "nothing is listening" in low
+                                       or "health" in low and "timed out" in low):
+        probe = re.search(r"no healthy response from (\S+) after \d+ attempts "
+                          r"\(last HTTP (\d+)\)", text)
+        probe_url = probe.group(1) if probe else (
+            f"http://127.0.0.1:{host_port}{resources.get('health_check_path') or '/'}"
+            if host_port else "the health endpoint")
+        last_code = probe.group(2) if probe else "000"
+        state = ("crash-looping" if "launchforge_service_crash_loop" in low
+                 else "inactive/failed" if "launchforge_service_inactive" in low
+                 else "not listening on the assigned port"
+                 if "nothing is listening" in low else "not answering")
+        cause = (f"Health probe {probe_url} got no healthy response "
+                 f"(last HTTP {last_code}); service '{service or 'app'}' is {state}. "
+                 "This is the application service itself, not the reverse proxy.")
+        if service and _SAFE_SERVICE.match(service):
+            return diag("APPLICATION_STARTUP_FAILURE", "INFRA", 0.86,
+                        "RESTART_OWNED_SERVICE", {"service": service},
+                        root_cause=cause, signature="health-service-not-answering",
+                        next_action=("AI Doctor restarts the owned service, and if it still "
+                                     "does not answer, reinstalls the generated unit and "
+                                     "repairs static serving, verifying the health probe "
+                                     "after each strategy in the same run; no manual "
+                                     "action is needed."))
+        return diag("APPLICATION_STARTUP_FAILURE", "INFRA", 0.82, "WAIT_AND_RETRY", {},
+                    root_cause=cause, signature="health-timeout",
+                    next_action=("AI Doctor retries health verification in the same run; "
+                                 "the journal excerpt shows the service state."))
 
 
     # ── Generic systemd failure: one bounded restart of the owned service ─

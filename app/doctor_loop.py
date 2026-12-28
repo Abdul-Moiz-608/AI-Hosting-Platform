@@ -234,13 +234,29 @@ def _fallback_diagnoses(primary: Diagnosis, plan: dict[str, Any]) -> list[Diagno
             if mode != params.get("mode"):
                 add("REPAIR_DEPENDENCY_INSTALL", {"release": release, "mode": mode},
                     f"install repair mode {mode}")
-    elif rid in {"RESTART_OWNED_SERVICE", "RESET_FAILED_SERVICE"}:
+    elif rid in {"RESTART_OWNED_SERVICE", "RESET_FAILED_SERVICE",
+                 "REPAIR_STATIC_ROOT"}:
         service = str(params.get("service") or resources.get("service_name") or "")
         slug = str(resources.get("app_slug") or resources.get("slug") or "")
-        if service and release and slug:
+        port = resources.get("host_port") if isinstance(resources.get("host_port"), int) else 0
+        if rid != "REPAIR_STATIC_ROOT" and service and release and slug:
             add("REINSTALL_SERVICE_UNIT",
                 {"release": release, "service": service, "slug": slug},
                 "reinstall the generated unit, then restart")
+        # Static/SPA serving: journal may show caddy "serving static
+        # files" while every route 404s (wrong root) - repair root,
+        # then python fallback, each HTTP-probe verified.
+        start_cmd = str(det.get("start_command") or "")
+        staticish = bool(det.get("static_output_dir")) or "file-server" in start_cmd \
+            or str(det.get("framework") or "") in {"React", "Vue", "Angular", "Static"}
+        if staticish and service and release and port:
+            if rid != "REPAIR_STATIC_ROOT":
+                add("REPAIR_STATIC_ROOT",
+                    {"service": service, "release": release, "port": int(port)},
+                    "repair static serving root with SPA fallback")
+            add("SERVE_STATIC_FALLBACK",
+                {"service": service, "release": release, "port": int(port)},
+                "python3 http.server fallback, HTTP-verified")
     elif rid == "REPAIR_CADDY_CONFIG":
         # Relentless chain: minimal known-good config -> bypass proxy
         # (direct IP:port live link) -> static-root repair -> python

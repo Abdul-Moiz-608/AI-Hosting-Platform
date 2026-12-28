@@ -320,8 +320,13 @@ def test_repair_rounds_bounded_per_step():
     session = FakeSession(journals, fixes_needed=99)
     report, events = run_steps(session, ("VERIFY_HEALTH",))
     assert report.outcome is CheckOutcome.FAIL
-    assert len(session.fix_commands) == 8  # relentless budget: bounded, never loops forever
-    assert sum(1 for k, _, _ in events if k == "doctor.fixing") == 8
+    # Bounded and no-progress aware: never loops forever, and no single
+    # remediation is applied more than twice without the step passing.
+    assert 0 < len(session.fix_commands) <= 8
+    assert sum(1 for k, _, _ in events if k == "doctor.fixing") <= 8
+    from collections import Counter
+    tried = report.steps[0].diagnostics.tried_fixes
+    assert all(n <= 2 for n in Counter(f["remediation_id"] for f in tried).values())
     assert report.steps[0].diagnostics is not None  # panel, not bare failure
 
 
